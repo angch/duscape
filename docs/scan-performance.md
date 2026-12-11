@@ -2151,8 +2151,8 @@ vanished, and the walk runs at benchmark speed inside the app. **App: 0.46–0.4
 
 On completion the finished tree is swapped in (`App::finish_scan`) and the user stays where they
 were: `adopt_navigation_from` carries the current folder over, which is always valid because
-every outline folder came from a real directory group. The outline is leaked, deliberately, the way
-the main tree already was.
+every outline folder came from a real directory group. The measurements below were taken when the
+outline was leaked. The terminal now hands the replaced outline to a background thread for cleanup.
 
 Observed under `tmux` on `/data`:
 

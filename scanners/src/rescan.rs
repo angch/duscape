@@ -300,6 +300,7 @@ enum Kind {
 }
 
 /// What a finished rescan did to the tree.
+#[derive(Default)]
 pub struct Finished {
     /// The folder rescanned, from the scan root; empty for everything.
     pub relative: Vec<OsString>,
@@ -314,9 +315,8 @@ pub struct Finished {
     /// For a fill pass's batch: the folders filled in, and how many are still to come
     /// (`None` when the pass has finished and the tree is whole).
     pub filled: Option<(Vec<PathBuf>, Option<usize>)>,
-    /// The folder the rescanned one replaced. Dropping it walks everything in it, so the viewer
-    /// decides: leak it (the terminal viewer, which quits soon enough), or drop it on a thread of
-    /// its own (a window, which may live for hours of rescans).
+    /// The folder the rescanned one replaced. The viewer can pass it to
+    /// [`libduscape::model::drop_later`] to free it off the drawing thread.
     pub old: Option<Folder>,
 }
 
@@ -720,14 +720,7 @@ impl Rescans {
             return self.archives_read(id, batch, tree);
         }
         let index = self.under_way.iter().position(|rescan| rescan.id == id)?;
-        let mut finished = Finished {
-            changed: false,
-            whole: None,
-            refined_folder: None,
-            old: None,
-            relative: Vec::new(),
-            filled: None,
-        };
+        let mut finished = Finished::default();
         // A fill reports batch after batch under its id, and is done when it says so.
         if let Outcome::Filled(batch, left) = outcome {
             let mut done = Vec::with_capacity(batch.len());
@@ -804,27 +797,12 @@ impl Rescans {
         batch: Vec<crate::archives::Read>,
         tree: &mut FileTree,
     ) -> Option<Finished> {
-        if self.archive_pass.as_ref().is_none_or(|pass| pass.id != id) {
-            return None;
-        }
-        let mut finished = Finished {
-            changed: false,
-            whole: None,
-            refined_folder: None,
-            old: None,
-            relative: Vec::new(),
-            filled: None,
-        };
+        let pass = self.archive_pass.as_ref().filter(|pass| pass.id == id)?;
+        let mut finished = Finished::default();
         let mut folders: HashSet<PathBuf> = HashSet::new();
-        let wanted = self
-            .archive_pass
-            .as_ref()
-            .map(|pass| Arc::clone(&pass.wanted));
         for (relative, read) in batch {
             self.unread_archives.remove(&relative);
-            if let Some(wanted) = &wanted {
-                wanted.done(&relative);
-            }
+            pass.wanted.done(&relative);
             let Ok(index) = read else {
                 continue;
             };

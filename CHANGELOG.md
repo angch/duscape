@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The terminal viewer releases replaced scan trees in the background. Repeated rescans can
+  reclaim memory while the viewer stays open.
 - A folder of one entry says "1 item", and a scan of one entry "1 entry", not "1 items" and
   "1 entries".
 - On Windows a mapped network drive is listed by its share and protocol (`\\server\share ·

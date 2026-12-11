@@ -1494,6 +1494,7 @@ fn the_first_preview_is_asked_for_once() {
 
 mod rescans {
     use super::*;
+    use crate::app::Focus;
     use ::std::sync::Arc;
     use ::std::sync::atomic::AtomicBool;
     use ::std::time::{Duration, Instant};
@@ -1582,6 +1583,30 @@ mod rescans {
         finish(&mut app, &rx);
         assert_eq!(app.file_tree.get_total_size(), 200);
         assert!(app.board.listing().iter().any(|entry| entry.name == "b"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_rescan_keeps_the_selected_tile_when_sizes_reorder_it() {
+        let dir = temp_app_dir("rescan_tile_selection");
+        write(&dir.join("a"), 2000);
+        write(&dir.join("b"), 1000);
+        let (mut app, rx) = app_with_rescans(&dir);
+        app.focus = Focus::Treemap;
+        let selected = app
+            .board
+            .tiles
+            .iter()
+            .position(|tile| tile.name == "a")
+            .unwrap();
+        app.board.set_selected_index(&selected);
+
+        write(&dir.join("b"), 3000);
+        app.rescan_all();
+        finish(&mut app, &rx);
+
+        assert_ne!(app.board.get_selected_index(), Some(selected));
+        assert_eq!(app.board.currently_selected().unwrap().name, "a");
         let _ = fs::remove_dir_all(&dir);
     }
 

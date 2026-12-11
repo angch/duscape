@@ -5,8 +5,7 @@
 **Duscape** is an interactive terminal disk space navigator (TUI) written in Rust. It visualizes
 disk usage via a squarify treemap, supports live scanning, and allows deleting large files in-place.
 
-**Workspace layout** (Rust 2024 edition, version 0.2.1; duscape, a fork of diskonaut renamed after
-0.2.0 so as not to clash with upstream's command — see README):
+**Workspace layout** (Rust 2024 edition). See the root `Cargo.toml` for the current version.
 ```
 duscape/
 ├── common/            # libduscape: what every viewer shares — model, treemap, scan protocol,
@@ -45,6 +44,13 @@ window crate, by its `gui` feature (default): the window crates are libraries (`
 delete changes) goes in `viewers/shared`, so the three desktop viewers behave alike. The scan protocol types (`ScanOptions`, `EntryMeta`, `DirEntries`,
 `Outline`, `Found`) are in `common` because the model consumes them; `duscape-scan` re-exports
 them, so `duscape_scan::X` works for either kind.
+
+Workspace crate paths and dependency versions are declared in the root `Cargo.toml`. Members
+inherit those declarations and specify the target, features, and optional status they need.
+In the terminal viewer, `app/scan.rs` owns scan updates, rescans, and refinement, while
+`app/mod.rs` owns input, rendering, and navigation. Desktop panel geometry and treemap
+coordinates live in `viewers/shared/src/state/layout.rs`. Platform painters import those
+types and constants through `duscape_viewer::state`.
 
 ### Performance goals (a soft spec)
 
@@ -159,7 +165,7 @@ out and painting.
 | `loading_loop` | Toggles loading indicator while scanning |
 | `ticker` | Sends `Instruction::Tick` with `try_send` (late ticks are dropped): every `ui::FRAME` (16 ms) while `App::ticker_pace` says the help line is sliding, else every `ui::IDLE_TICK` (250 ms), looking again one frame after each resting tick since a slide begins on one — twice per resting interval, not at frame rate. `App::tick` moves the help line (`ui::Ticker`/`Strip`) |
 | `refine_N` | The second pass (`duscape_scan::rescan::Refiner` → `refine::refine`, a few `refine_*` workers): FIEMAP on the small files the walk noted (`SmallFiles`, 4–64 KiB, `nlink == 1`, XFS/btrfs), directories under `App::scan_focus` (the folder shown) first → `Instruction::Refined(generation, Found, left)`; `FileTree::apply_found` charges them to the ledger. A new whole tree cancels it; folders rescanned meanwhile are skipped (`refine_skip`), since a folder rescan refines its own tree before grafting |
-| `rescan_N` | One per `r`/`R` (`duscape_scan::rescan::Rescanner`). A folder the whole scan would not enter (`walk_would_enter`: pseudo, network, `-x`, bind duplicate) or past `--max-depth` (counted from the scan root) is not rescanned (`Outcome::NotWalked`); a delete inside a folder being rescanned restarts that rescan. `parallel::build_tree` on the folder → `Instruction::Rescanned(id, Outcome)`. `App::rescan_done` grafts it (`FileTree::graft`, ancestors corrected by the difference) and leaks the old folder like `finish_scan` does. A rescan that another under way covers is not started; one the new rescan covers is cancelled and its result dropped |
+| `rescan_N` | One per `r`/`R` (`duscape_scan::rescan::Rescanner`). A folder the whole scan would not enter (`walk_would_enter`: pseudo, network, `-x`, bind duplicate) or past `--max-depth` (counted from the scan root) is not rescanned (`Outcome::NotWalked`); a delete inside a folder being rescanned restarts that rescan. `parallel::build_tree` on the folder → `Instruction::Rescanned(id, Outcome)`. `App::rescan_done` grafts it (`FileTree::graft`, ancestors corrected by the difference) and drops the old folder in the background like `finish_scan` does. A rescan that another under way covers is not started; one the new rescan covers is cancelled and its result dropped |
 | `scan_recorder` | macOS: deflates and writes the scan's stream, trimmed, to the saved-scan file as it goes (`cache::Recorder`), one record a directory over a bounded channel, so the walk pays the encoding alone; the recorder renames the file into place when the stream ends, and removes it if the scan stops |
 | `rescan_N` as the catch-up | macOS, after a tree read from the saved scan as it was is on screen: a whole-tree rescan through `Cache::CatchUp` (`Rescans::start_catch_up`), whose tree replaces it by `graft` as `R`'s would; the status line says "the saved scan, being brought up to date" |
 | `fill_N` | macOS, once the catch-up's tree has landed: lists the folders the saved scan trimmed, the one in view first, and reports batches of 256 (or every 100 ms) as `Outcome::Filled` under one id until `left` is `None` (`Rescanner::spawn_fill`, `fill::fill`); a delete does not restart it, and a fill adds only what the tree lacks |
@@ -179,6 +185,9 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   `deferring_shared_blocks` / `merge_from` / `replay_deferred` for the parallel build;
   `add_summary` for the outline; `graft`, `apply_found`
 - `model/file_to_delete.rs` — `FileToDelete::in_current_folder`, what both viewers confirm
+- `model/mod.rs` — `drop_later`: a replaced tree or folder freed on a thread of its own, for
+  every viewer (dropping one walks every folder in it); should the thread not start, the
+  value is leaked, never dropped on the drawing thread
 - `scan/mod.rs` — the scan protocol: `ScanOptions`, `EntryMeta`, `DirEntries` (its `later` and
   `extent_space` are filled by the Linux walker for the second pass; a failure is counted with
   `DirEntries::fail(action, name, error)`, never `failed += 1`, so that `--issues` can say why:
@@ -1076,8 +1085,8 @@ Exiting { app_loaded: bool }
   `stx_mnt_id` (`NETWORK_FUSE`: sshfs, rclone, s3fs…), since FUSE also serves local filesystems.
   macOS skips a mount point without `MNT_LOCAL`. Another machine's files are not this disk's space.
 - **ManuallyDrop on FileTree**: Avoids slow recursive drop on exit: freeing millions of nodes is
-  work nobody waits for, so quitting is immediate; the TUI leaks a replaced tree, a desktop
-  viewer hands it to `drop_later`'s thread.
+  work nobody waits for, so quitting is immediate. During a session, viewers pass replaced
+  trees and folders to `drop_later` for background cleanup.
 - **Threads are not joined at quit**: the TUI's `start` lets its threads go when the app's
   loop ends, and the process's exit ends them. Joined, a quit during the scan waited for the
   walk to stop (a worker checks `stop` between directories, so each finished the one it was in,
@@ -1207,8 +1216,9 @@ Exiting { app_loaded: bool }
 `make test-fs` (root or the `docker` group) makes ext4, XFS, btrfs, f2fs, tmpfs, FAT32, exFAT and
 NTFS on loopback images, fills them with hard links, sparse files, reflinks, snapshots and
 compression, builds mount layouts (nested, `proc`, `tmpfs`, bind mounts, loopback NFS,
-`fuse.rclone`), runs both test suites on
-each with `TMPDIR` there, and checks totals against oracles that share no code with duscape.
+`fuse.rclone`), and checks totals against independent oracles. On POSIX filesystems it runs
+the `libduscape`, `duscape-scan`, and `duscape` suites with their working directory and
+`TMPDIR` on the filesystem under test.
 See `fixtures/fs/README.md`. Any change to the walkers, `EntryMeta`, the hard-link/reflink ledger
 or mount handling must pass it, and a behaviour that depends on the filesystem or the mount table
 gets a fixture there. CI runs it (`fs-fixtures.yml`). Remember: every btrfs subvolume and snapshot
@@ -1373,11 +1383,13 @@ Regenerated by hand from `wc -l` when this file is touched; `make quality` print
 | File | Purpose |
 |------|---------|
 | `viewers/tui/src/lib.rs` | ~480 lines — which viewer (`front`), terminal setup, thread/channel setup |
-| `viewers/tui/src/app/mod.rs` | ~1420 lines — the TUI's state machine |
+| `viewers/tui/src/app/mod.rs` | ~1170 lines — TUI state, navigation, input, and rendering |
+| `viewers/tui/src/app/scan.rs` | ~305 lines — the TUI's initial scan, rescans and refinement |
 | `viewers/tui/src/preview.rs` | ~1300 lines — preview thread, kitty/sixel/half-block output, detection |
 | `viewers/windows/src/win/mod.rs` | ~1440 lines — the Windows window: input → `Viewer`, threads, messages, the start-up timeline |
 | `viewers/windows/src/win/paint.rs` | ~1320 lines — drawing by `Viewer::layout`: pixels into a DIB section, GDI text |
-| `viewers/shared/src/state.rs` | ~2580 lines — the desktop viewers' shared state, no toolkit; the free-space view and its toggle |
+| `viewers/shared/src/state.rs` | ~2640 lines — the desktop viewers' shared state, no toolkit; the free-space view and its toggle |
+| `viewers/shared/src/state/layout.rs` | ~225 lines — desktop panel geometry and treemap coordinates |
 | `viewers/shared/src/deleting.rs` | ~300 lines — a delete on a thread of its own: its outcome, its box's words and layout |
 | `viewers/shared/src/state/tween.rs` | ~180 lines — tiles sliding from one steady layout to the next |
 | `viewers/macos/src/mac/view.rs` | ~1610 lines — the macOS viewer's view, events and commands |

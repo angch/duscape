@@ -160,13 +160,16 @@ make_dataset() {
 # Per filesystem: the test suites on it, then the generic tree against the inode oracle
 
 run_suites() { # fs, dir for TMPDIR
-  local fs=$1 tmp=$2/tmp extra=()
+  local fs=$1 tmp=$2/tmp bin extra=()
   mkdir -p "$tmp" && chown "$U:$U" "$tmp"
+  tmp=$(cd "$tmp" && pwd)
+  bin=$(cd "$W/bin" && pwd)
   case $fs in xfs | btrfs) extra+=(DUSCAPE_TEST_REFLINK_DIR="$tmp") ;; esac
   [ "$fs" = btrfs ] && extra+=(DUSCAPE_TEST_BTRFS_DIR="$tmp")
   for suite in libduscape duscape-scan duscape; do
     local out
-    out=$(as_user env TMPDIR="$tmp" "${extra[@]}" "$W/bin/tests-$suite" --test-threads=4 2>&1)
+    # Tests that use relative paths should also write to the filesystem under test.
+    out=$(cd "$tmp" && as_user env TMPDIR="$tmp" "${extra[@]}" "$bin/tests-$suite" --test-threads=4 2>&1)
     local summary
     summary=$(grep -E '^test result' <<<"$out" | tail -1)
     if grep -q 'test result: ok' <<<"$summary"; then

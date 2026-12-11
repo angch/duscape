@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Windows GUI viewer for duscape: the shared model and native walker, drawn with GDI."
 
 [lints]
@@ -17,14 +16,14 @@ path = "src/main.rs"
 
 [dependencies]
 libduscape = { workspace = true }
-duscape-scan = { workspace = true }
-duscape-viewer = { path = "../shared", version = "0.3.0-rc.8" }
 clap = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+duscape-scan = { workspace = true }
+duscape-viewer = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",

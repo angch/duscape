@@ -27,9 +27,9 @@ For each of **ext4, XFS, btrfs, f2fs, tmpfs, FAT32, exFAT, NTFS** (`ntfs3`):
   names with spaces, non-ASCII and a newline — whatever the filesystem accepts
 - duscape's total against an **inode oracle**: blocks (or, with `-a`, lengths) of every
   non-directory, counted once per `(device, inode)` by `find` — independent of duscape's code
-- on the POSIX ones, the whole `libduscape` and `duscape` test suites with `TMPDIR` on
-  that filesystem, so every test that makes a temp tree makes it there; `DUSCAPE_TEST_REFLINK_DIR`
-  is set on XFS and btrfs and `DUSCAPE_TEST_BTRFS_DIR` on btrfs, which enables their tests
+- on POSIX filesystems, the `libduscape`, `duscape-scan`, and `duscape` test suites run with
+  their working directory and `TMPDIR` on the test volume. The harness sets
+  `DUSCAPE_TEST_REFLINK_DIR` on XFS and btrfs and `DUSCAPE_TEST_BTRFS_DIR` on btrfs.
 - the disk usage again as a kernel without `statx` reads it (`DUSCAPE_NO_STATX=1`, `fstatat`
   standing in: Linux before 4.11, Synology's DSM 4.4)
 - on XFS and btrfs, **copy-on-write**: whole reflink clones held once, a clone rewritten in part

@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Linux GUI viewer for duscape: the shared model and native walker, drawn straight onto an X11 window with no toolkit."
 
 [lints]
@@ -15,15 +14,13 @@ workspace = true
 name = "duscape-linux"
 path = "src/main.rs"
 
-[dependencies]
-libduscape = { workspace = true }
-duscape-scan = { workspace = true }
-duscape-viewer = { path = "../shared", version = "0.3.0-rc.8" }
-image = { workspace = true }
-
 # The window is Linux and FreeBSD only (`lib.rs`; FreeBSD type-checks but has never been run);
 # elsewhere `run` is a stub that says so, and these (Unix-only) crates are not built at all.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+libduscape = { workspace = true }
+duscape-scan = { workspace = true }
+duscape-viewer = { workspace = true }
+image = { workspace = true }
 # 0.13 too: Debian packages 0.13.2 (2026-10-04), and the window builds and runs on it (an X11
 # snapshot under WSLg). Our own builds lock 0.14. docs/packaging.md, "Getting into Debian itself".
 x11rb = { version = ">=0.13.2, <0.15", features = ["image", "resource_manager"] }

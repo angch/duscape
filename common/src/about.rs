@@ -16,11 +16,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What it is, in a line.
 pub const SUMMARY: &str = "Where your disk space went: a treemap that fills in while it scans.";
 
-/// The project's home.
-pub const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
+/// The project's home: the repository, which every crate takes from the workspace. Not
+/// `CARGO_PKG_HOMEPAGE`, which Cargo sets to the empty string for a manifest without a
+/// `homepage` — the About box then showed no home and "Report a problem: /issues".
+pub const HOMEPAGE: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// Where to report a problem.
-pub const ISSUES: &str = concat!(env!("CARGO_PKG_HOMEPAGE"), "/issues");
+pub const ISSUES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
 
 /// duscape's licence, `LICENSE` as shipped.
 pub const LICENSE: &str = include_str!("../../LICENSE");
@@ -93,6 +95,8 @@ mod tests {
         assert!(lines.iter().any(|line| line.starts_with("MIT licence")));
         assert!(lines.iter().any(|line| line.ends_with("/issues")));
         assert!(lines.contains(&HOMEPAGE.to_string()));
+        assert!(HOMEPAGE.starts_with("https://"), "no home: {HOMEPAGE:?}");
+        assert!(ISSUES.starts_with("https://"), "no issues link: {ISSUES:?}");
     }
 
     #[test]

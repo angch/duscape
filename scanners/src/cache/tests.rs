@@ -626,20 +626,34 @@ fn the_sweep_keeps_the_saved_scans_within_the_room() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The id of a process that has ended: a fork of this one that exits at once. No program
+/// is run, so it needs neither `true` on the `PATH` nor an executable the host can start:
+/// under `qemu-user` (`docs/probes/cross-arch-tests.sh`, no binfmt) `execve` of this test
+/// binary, a guest ELF, fails with `ENOEXEC`, and `fork` alone is emulated fine.
+#[cfg(unix)]
+fn exited_pid() -> i32 {
+    // SAFETY: the child does nothing but `_exit`, which is async-signal-safe, so forking a
+    // multi-threaded test process is sound; the parent reaps it with `waitpid`.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // SAFETY: ends the child without running destructors or atexit handlers.
+        unsafe { libc::_exit(0) };
+    }
+    let mut status = 0;
+    // SAFETY: `status` is a valid out-pointer for the call's duration.
+    let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(reaped, pid, "waitpid: {}", std::io::Error::last_os_error());
+    pid
+}
+
 /// A recording whose process is gone is removed; one this process or another live one is
 /// making is left to finish.
 #[cfg(unix)]
 #[test]
 fn the_sweep_removes_recordings_cut_short() {
     let dir = temp_dir("sweep-parts");
-    let mut gone = std::process::Command::new("true")
-        .spawn()
-        .expect("run true");
-    let gone = {
-        let pid = gone.id();
-        gone.wait().expect("wait for true");
-        pid
-    };
+    let gone = exited_pid();
     let cut_short = dir.join(format!("abc.scan.{gone}.part"));
     let mine = dir.join(format!("abc.scan.{}.part", std::process::id()));
     // Process 1 is always there, and not ours to signal: alive all the same.

@@ -12,7 +12,7 @@ use ::std::sync::atomic::{AtomicBool, Ordering};
 use libduscape::format::{DisplayCount, copied_path};
 use libduscape::model::SizeKind;
 use libduscape::tiles::Board;
-use libduscape::{DirSummary, FileOrFolder, FileToDelete, FileTree, Folder};
+use libduscape::{FileOrFolder, FileToDelete, FileTree, Folder};
 use ratatui::crossterm::event::MouseButton;
 
 use crate::Event;
@@ -26,8 +26,9 @@ use crate::state::UiEffects;
 use crate::ui::side_panel::{self, picture_area};
 use crate::ui::{Display, Strip};
 use duscape_scan::Focus as ScanFocus;
-use duscape_scan::refine::{Found, SmallFiles};
-use duscape_scan::rescan::{Outcome, Refiner, Rescanner, Rescans};
+use duscape_scan::rescan::{Refiner, Rescanner, Rescans};
+
+mod scan;
 
 /// Which panel the arrow keys, Enter, Esc and delete act on: the list beside the treemap, or the
 /// treemap itself. It follows the last click, Tab, and Left off the treemap's left edge.
@@ -70,6 +71,7 @@ where
     pub loaded: bool,
     pub ui_mode: UiMode,
     board: Board,
+    // The live tree is reclaimed by the OS at exit, avoiding a recursive drop on the UI thread.
     file_tree: ManuallyDrop<FileTree>,
     display: Display<B>,
     event_sender: SyncSender<Event>,
@@ -177,7 +179,6 @@ where
         let base_folder = Folder::new(&path_in_filesystem);
         let mut file_tree = ManuallyDrop::new(FileTree::new(base_folder, path_in_filesystem));
         file_tree.shown = shown;
-        // we use ManuallyDrop here because otherwise the app takes forever to exit
         let ui_effects = UiEffects::new();
         App {
             is_running: true,
@@ -235,10 +236,6 @@ where
         self.pictures = pictures;
         self.graphics = graphics;
     }
-    /// Allow rescans, which `rescanner` runs.
-    pub fn enable_rescans(&mut self, rescanner: Rescanner) {
-        self.rescanner = Some(rescanner);
-    }
     /// Set while the help line is sliding and wants ticks every frame, rather than a few a second.
     pub fn ticker_pace(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.ticker_fast)
@@ -265,56 +262,6 @@ where
             self.render();
         }
     }
-    /// Scan the selected folder again — or the folder shown, when what is selected is a file or
-    /// nothing — and put what is on disk now in place of what the tree says.
-    pub fn rescan_selected(&mut self) {
-        let mut relative = self.file_tree.current_folder_names.clone();
-        if let Some(entry) = self.selected_entry()
-            && entry.file_type == libduscape::tiles::FileType::Folder
-        {
-            relative.push(entry.name);
-        }
-        self.start_rescan(relative);
-    }
-    /// Scan everything again.
-    pub fn rescan_all(&mut self) {
-        self.start_rescan(Vec::new());
-    }
-    /// Start rescanning the folder at `relative`, from the scan root. Not while the first scan
-    /// runs, which is reading all of it anyway; and not when a rescan under way already covers
-    /// it. One that it covers is stopped, as this one brings that folder back as well.
-    fn start_rescan(&mut self, relative: Vec<OsString>) {
-        if !self.loaded {
-            return;
-        }
-        let Some(rescanner) = &self.rescanner else {
-            return;
-        };
-        if self.rescans.start(rescanner, &self.file_tree, relative) {
-            self.describe_rescans();
-            self.render();
-        }
-    }
-    /// Start again every rescan whose folder holds one of `files`: one that listed a file before
-    /// it was deleted would otherwise put it back, counted as present and as freed both.
-    fn restart_rescans_under(&mut self, files: &[FileToDelete]) {
-        let Some(rescanner) = &self.rescanner else {
-            return;
-        };
-        let restarted = self
-            .rescans
-            .restart_under(rescanner, &self.file_tree, files);
-        // Deleting a partial archive clears its notice even when no rescan was running.
-        self.describe_rescans();
-        if restarted {
-            self.render();
-        }
-    }
-    /// Say in the status line what is being rescanned.
-    fn describe_rescans(&mut self) {
-        self.ui_effects.rescanning = self.rescans.describe(&self.file_tree.path_in_filesystem);
-        self.ui_effects.archive_notice = self.rescans.archive_notice();
-    }
     /// Switch between sizes on disk and apparent sizes. The tree holds both, so nothing is scanned
     /// again: the board is laid out anew and the entry in hand stays in hand.
     pub fn toggle_size(&mut self) {
@@ -322,154 +269,8 @@ where
         self.file_tree.shown = kind;
         self.show_apparent_size = kind == SizeKind::Apparent;
         self.board.show(kind);
-        let selected = self
-            .board
-            .currently_selected()
-            .map(|tile| tile.name.clone());
-        let current_folder = self.file_tree.get_current_folder();
-        self.board.change_files(current_folder);
-        if let Some(tile) =
-            selected.and_then(|name| self.board.tiles.iter().position(|tile| tile.name == name))
-        {
-            self.board.set_selected_index(&tile);
-        }
-        self.render();
-    }
-    /// Allow the second pass, which `refiner` runs.
-    pub fn enable_refining(&mut self, refiner: Refiner) {
-        self.refiner = Some(refiner);
-    }
-    /// Start the second pass over the whole tree's small files, stopping any already under way:
-    /// a new whole tree has just replaced the one it was refining.
-    pub fn start_refining(&mut self, small: SmallFiles) {
-        if let Some(cancel) = self.refine_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-        self.refine_generation += 1;
-        self.refine_skip.clear();
-        self.refining = None;
-        let Some(refiner) = &self.refiner else {
-            return;
-        };
-        if small.is_empty() {
-            return;
-        }
-        self.refining = Some(small.len());
-        let cancel = Arc::new(AtomicBool::new(false));
-        refiner.spawn(
-            self.refine_generation,
-            small,
-            self.scan_focus.clone(),
-            Arc::clone(&cancel),
-        );
-        self.refine_cancel = Some(cancel);
-    }
-    /// Findings of the second pass: fold them in and redraw, keeping the entry in hand.
-    pub fn refined(&mut self, generation: u64, mut found: Vec<Found>, left: Option<usize>) {
-        if generation != self.refine_generation {
-            return;
-        }
-        self.refining = left;
-        if left.is_none() {
-            self.refine_cancel = None;
-        }
-        found.retain(|found| {
-            !self
-                .refine_skip
-                .iter()
-                .any(|skipped| found.dir.starts_with(skipped))
-        });
-        let here = self.file_tree.get_current_path();
-        let on_screen = found.iter().any(|found| found.dir.starts_with(&here));
-        // Findings elsewhere change only totals above the folder shown, which the title draws.
-        if self.file_tree.apply_found(&found) > 0 && on_screen {
-            let selected = self
-                .board
-                .currently_selected()
-                .map(|tile| tile.name.clone());
-            let current_folder = self.file_tree.get_current_folder();
-            self.board.change_files(current_folder);
-            if let Some(tile) =
-                selected.and_then(|name| self.board.tiles.iter().position(|tile| tile.name == name))
-            {
-                self.board.set_selected_index(&tile);
-            }
-        }
-        self.render();
-    }
-    /// A rescan has finished: put what it found in the tree. One stopped in the meantime is
-    /// dropped.
-    pub fn rescan_done(&mut self, id: u64, outcome: Outcome) {
-        let selected = self
-            .board
-            .currently_selected()
-            .map(|tile| tile.name.clone());
-        let navigated_to = self.file_tree.current_folder_names.clone();
-        let Some(finished) = self.rescans.finish(id, outcome, &mut self.file_tree) else {
-            return;
-        };
-        // Leaked, for the reason `file_tree` is `ManuallyDrop`: dropping a folder walks
-        // everything in it, here on the thread that draws the screen.
-        ::std::mem::forget(finished.old);
-        self.describe_rescans();
-        // A fill's batch changes no size and moves nothing: only the folder shown, if it was
-        // among those filled, is laid out again, and the file in hand is left as it is.
-        if let Some((filled, left)) = finished.filled {
-            let here = self.file_tree.get_current_path();
-            // The last batch is the fill's end, and the snapshots' folder may come next.
-            let idle = left.is_none() && self.start_idle();
-            if filled.contains(&here) || idle {
-                let current_folder = self.file_tree.get_current_folder();
-                self.board.change_files(current_folder);
-                if let Some(tile) = selected
-                    .and_then(|name| self.board.tiles.iter().position(|tile| tile.name == name))
-                {
-                    self.board.set_selected_index(&tile);
-                }
-            }
-            self.render();
-            return;
-        }
-        if let Some((duration, small)) = finished.whole {
-            self.scan_duration = Some(duration);
-            self.start_refining(small);
-        }
-        if let Some(folder) = finished.refined_folder {
-            self.refine_skip.push(folder);
-        }
-        // The tree is current now: what the saved scan trimmed is put back behind it, or the
-        // volume's snapshots read, if nothing else is under way.
-        let changed = self.start_idle() | finished.changed;
-        if changed {
-            // A whole rescan puts the user back at the root if their folder has gone; what was
-            // chosen there, and the way back up from it, belong to the old place.
-            if self.file_tree.current_folder_names != navigated_to {
-                self.board.previous_indices_and_zoom_level.clear();
-                self.board.reset_zoom_index();
-                self.list_cursor = None;
-                self.cursor_chosen = false;
-                self.clear_marks();
-            }
-            // Out of a folder that is no longer there, to the nearest one that is.
-            while !self.file_tree.current_folder_exists() && self.file_tree.leave_folder() {
-                self.board.pop_previous_index_and_zoom_level();
-                self.board.reset_zoom_index();
-                self.list_cursor = None;
-                self.cursor_chosen = false;
-                self.clear_marks();
-            }
-            // The file in hand may have changed on disk too.
-            self.preview_key = None;
-            self.board.reset_selected_index();
-            let current_folder = self.file_tree.get_current_folder();
-            self.board.change_files(current_folder);
-            // The same entry stays in hand, wherever the new sizes put its tile.
-            if let Some(tile) =
-                selected.and_then(|name| self.board.tiles.iter().position(|tile| tile.name == name))
-            {
-                self.board.set_selected_index(&tile);
-            }
-        }
+        let selected = self.selected_tile_name();
+        self.rebuild_board_with_selection(selected.as_deref());
         self.render();
     }
     /// A preview has been read. Kept only if it answers the latest request.
@@ -582,10 +383,19 @@ where
         handle_instructions(self, receiver);
         self.display.clear();
     }
-    /// The folder shown, as the scan and the second pass follow it.
-    #[must_use]
-    pub fn scan_focus(&self) -> ScanFocus {
-        self.scan_focus.clone()
+    fn selected_tile_name(&self) -> Option<OsString> {
+        self.board
+            .currently_selected()
+            .map(|tile| tile.name.clone())
+    }
+
+    fn rebuild_board_with_selection(&mut self, selected: Option<&OsStr>) {
+        self.board.change_files(self.file_tree.get_current_folder());
+        if let Some(index) =
+            selected.and_then(|name| self.board.tiles.iter().position(|tile| tile.name == name))
+        {
+            self.board.set_selected_index(&index);
+        }
     }
 
     pub fn render_and_update_board(&mut self) {
@@ -656,105 +466,6 @@ where
     }
     pub fn reset_current_path_color(&mut self) {
         self.ui_effects.current_path_is_red = false;
-    }
-    pub fn start_ui(&mut self) {
-        self.ui_mode = UiMode::Normal;
-        self.loaded = true;
-        // The volume's snapshots, named before the first frame with the tree.
-        self.start_idle();
-        self.render_and_update_board();
-        // A tree read from the saved scan as it was is brought up to date behind itself.
-        if self.file_tree.from_saved_scan {
-            self.start_catch_up();
-        }
-    }
-    /// The saved scan the tree came from, brought up to date by the volume's change log on a
-    /// thread of its own; its tree replaces this one when it lands (`rescan_done`).
-    fn start_catch_up(&mut self) {
-        let Some(rescanner) = &self.rescanner else {
-            return;
-        };
-        if self.rescans.start_catch_up(rescanner, &self.file_tree) {
-            self.describe_rescans();
-        }
-    }
-    /// Tell the archive pass which unread archives are on screen, the biggest tile first: one of
-    /// at least 18×9 cells — room inside for two of the least (8×3) tiles each way, under the
-    /// nesting's label rows and within its margin — then a row of the list on screen. Only those
-    /// are read; the rest wait for a folder, a zoom or the list to show them.
-    fn want_visible_archives(&self) {
-        if !self.rescans.has_unread_archives() {
-            return;
-        }
-        let here: PathBuf = self.file_tree.current_folder_names.iter().collect();
-        let is_archive =
-            |name: &OsStr| libduscape::archive::is_archive_name(name.as_encoded_bytes());
-        let mut wanted: Vec<(u32, PathBuf)> = self
-            .board
-            .tiles
-            .iter()
-            .filter(|tile| {
-                tile.file_type == libduscape::tiles::FileType::File
-                    && tile.width >= 18
-                    && tile.height >= 9
-                    && is_archive(&tile.name)
-            })
-            .map(|tile| {
-                (
-                    u32::from(tile.width) * u32::from(tile.height),
-                    here.join(&tile.name),
-                )
-            })
-            .collect();
-        if let Some(panel) = self.display.areas().side_panel {
-            let listing = self.board.listing();
-            let shown =
-                side_panel::shown_entries(listing.len(), self.highlighted_listing_index(), panel);
-            for entry in &listing[shown] {
-                if entry.file_type == libduscape::tiles::FileType::File && is_archive(&entry.name) {
-                    wanted.push((0, here.join(&entry.name)));
-                }
-            }
-        }
-        wanted.sort_by_key(|(area, _)| ::std::cmp::Reverse(*area));
-        self.rescans
-            .want_archives(wanted.into_iter().map(|(_, path)| path));
-    }
-    /// What is owed once nothing else reads the disk (`Rescans::start_idle`): the fill of
-    /// what a saved scan trimmed, the folder in view first, or the volume's local snapshots.
-    /// Returns whether the tree changed, for the caller to lay out again.
-    fn start_idle(&mut self) -> bool {
-        let Some(rescanner) = &self.rescanner else {
-            return false;
-        };
-        let changed =
-            self.rescans
-                .start_idle(rescanner, &mut self.file_tree, self.scan_focus.clone());
-        self.describe_rescans();
-        changed
-    }
-    /// Add the outlines of several scanned directories to the live view.
-    pub fn add_scanned_summaries(&mut self, summaries: Vec<DirSummary>) {
-        let mut failed = 0;
-        let mut last_path = None;
-        for summary in summaries {
-            failed += summary.dirs.failed;
-            last_path = Some(Arc::clone(&summary.dirs.path));
-            self.file_tree.add_summary(summary);
-        }
-        self.file_tree.failed_to_read += failed;
-        if let Some(path) = last_path {
-            self.ui_effects.last_read_path = Some(path.to_path_buf());
-        }
-    }
-    /// Replace the live view's outline with the finished tree, keeping the user where they are.
-    pub fn finish_scan(&mut self, mut tree: FileTree) {
-        tree.adopt_navigation_from(&self.file_tree);
-        // Dropping a `ManuallyDrop` runs no destructor, so the outline is leaked on purpose — for
-        // the same reason the field is `ManuallyDrop` at all: nobody is waiting for its memory
-        // back, and dropping a tree is a recursive walk of every folder in it.
-        let _outline = std::mem::replace(&mut self.file_tree, ManuallyDrop::new(tree));
-        self.scan_duration = Some(self.scan_start.elapsed());
     }
     pub fn reset_ui_mode(&mut self) {
         match self.ui_mode {
