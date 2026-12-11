@@ -24,7 +24,7 @@ duscape/
 ├── docs/              # features.md (every feature, per viewer), sizes.md (how sizes are counted),
 │                      #   security.md (defenses against malicious/bad files), terminal.md, viewers.md,
 │                      #   benchmarking.md, scan-performance.md (the measurements),
-│                      #   verification.md (the Kani proofs and proptest properties, and where each pays),
+│                      #   verification.md (the Kani proofs, proptest properties and Shuttle thread checks, and where each pays),
 │                      #   packaging.md (static binary first; deb/rpm, Flatpak, Snap weighed),
 │                      #   probes/ (bench-matrix.sh and .ps1, drop-cache.ps1, bench-diskus.sh, cross-arch-tests.sh
 │                      #   (32-bit and big-endian under QEMU), the C/Python probes behind the measurements)
@@ -1369,7 +1369,12 @@ prints the live figures; `make coverage` the test coverage.
   independence of arrival order, the extent ranges — has a `#[cfg(test)] mod properties` (`proptest`,
   against an oracle that shares no code), run by `cargo test`. A change to one of those
   files keeps its proofs green; a new parser of what the disk hands over gets a proof that no
-  input panics it.
+  input panics it. A thread protocol — a lock and condition variable, a generation counter,
+  a channel drained for the latest — has a `#[cfg(all(test, feature = "shuttle"))] mod
+  shuttle_tests` beside it, its `std` types swapped for Shuttle's behind that feature, run
+  over every interleaving by `make verify-threads` (the archives' `Wanted`, the scan
+  `Focus`, the shared previewer). Shuttle has no time: a protocol that needs a timeout to
+  notice a stop deadlocks there, as `Wanted::wake` did.
 - **Speed.** The performance goals at the top are a quality measure like the others: a change
   that touches the walk, the layout or the paint says what it measured (`--benchmark`,
   `tests/layout_speed.rs`, `DUSCAPE_PAINT_TIMES`) in its commit, and one that makes a frame
@@ -1379,7 +1384,7 @@ prints the live figures; `make coverage` the test coverage.
 
 - `cargo test --workspace`
 - `cargo test -p libduscape -p duscape --target x86_64-unknown-linux-musl`
-- `make verify` (`verify.yml`: the Kani proofs, on a push touching `common`, `scanners` or the manifests)
+- `make verify` and `make verify-threads` (`verify.yml`: the Kani proofs and the Shuttle thread checks, on a push touching `common`, `scanners`, `viewers/shared` or the manifests)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --all -- --check`
 - `cargo deny check`

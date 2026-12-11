@@ -57,6 +57,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 unicode-width = "0.2"
 # Property tests (docs/verification.md): what Kani cannot bound, sampled widely. In Debian.
 proptest = { version = "1", default-features = false, features = ["std"] }
+shuttle = "0.9"
 # The picture formats a preview decodes (`libduscape::preview`), measured on the Windows window
 # (2026-10-06): PNG, JPEG and WebP 1.68 MB; with the formats `image` holds itself (BMP, ICO, HDR,
 # PNM, DDS) +104 KB; with QOI, GIF and TIFF +344 KB. Left out: OpenEXR (+442 KB more, a niche

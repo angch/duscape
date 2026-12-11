@@ -1,4 +1,4 @@
-.PHONY: build run install test test-fs verify quality coverage setup-ubuntu setup-windows installer third-party static static-aarch64 static-linux-gui static-linux-gui-aarch64 static-windows mac-universal mac-app pgo dos dos-tools dos-run
+.PHONY: build run install test test-fs verify verify-threads quality coverage setup-ubuntu setup-windows installer third-party static static-aarch64 static-linux-gui static-linux-gui-aarch64 static-windows mac-universal mac-app pgo dos dos-tools dos-run
 
 build:
 	cargo build --workspace
@@ -21,6 +21,11 @@ test:
 verify:
 	cargo kani -p libduscape $${HARNESS:+--harness $$HARNESS}
 	cargo kani -p duscape-scan $${HARNESS:+--harness $$HARNESS}
+
+# The Shuttle model checker over the thread protocols (docs/verification.md): the crates
+# built with their locks and channels swapped for Shuttle's, and only the `shuttle_` tests run.
+verify-threads:
+	cargo test -p libduscape -p duscape-scan -p duscape-viewer --features libduscape/shuttle,duscape-scan/shuttle,duscape-viewer/shuttle --lib shuttle_
 
 # The source's measurements (AGENTS.md, "Quality"): lines, tests and `unsafe` per crate, every
 # `unsafe` block's SAFETY comment accounted for, the register of functions over clippy's size

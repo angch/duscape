@@ -4,9 +4,17 @@
 
 use ::std::ffi::{OsStr, OsString};
 use ::std::path::{Path, PathBuf};
-use ::std::sync::atomic::{AtomicU64, Ordering};
-use ::std::sync::{Arc, Mutex};
+use ::std::sync::Arc;
+use ::std::sync::atomic::Ordering;
 use ::std::time::{Duration, Instant};
+
+// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the focus's lock and
+// counter are the Shuttle model checker's, so a viewer moving and a walker watching are run
+// in every order.
+#[cfg(not(feature = "shuttle"))]
+use ::std::sync::{Mutex, atomic::AtomicU64};
+#[cfg(feature = "shuttle")]
+use shuttle::sync::{Mutex, atomic::AtomicU64};
 
 mod places;
 pub use places::Places;
@@ -986,6 +994,61 @@ impl FocusWatch {
         self.current
             .as_deref()
             .is_some_and(|focus| path.starts_with(focus) || focus.starts_with(path))
+    }
+}
+
+/// The focus under the Shuttle model checker: a viewer moving it while a walker watches, in
+/// every order (`make verify-threads`).
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use ::std::path::{Path, PathBuf};
+
+    use shuttle::thread;
+
+    use super::Focus;
+
+    /// A watcher only ever sees a folder the viewer set (under the root, or none), sees the
+    /// last one once the viewer is done, and then sees no move.
+    fn a_viewer_moves_while_a_walker_watches() {
+        let focus = Focus::new();
+        let root = PathBuf::from("/r");
+        let (a, b) = (PathBuf::from("/r/a"), PathBuf::from("/r/b"));
+        let viewer = {
+            let (focus, a, b) = (focus.clone(), a.clone(), b.clone());
+            thread::spawn(move || {
+                focus.set(Some(a));
+                focus.set(Some(PathBuf::from("/elsewhere")));
+                focus.set(Some(b));
+            })
+        };
+        let mut watch = focus.watch_under(&root);
+        for _ in 0..3 {
+            watch.refresh();
+            let current = watch.current();
+            assert!(
+                current.is_none() || current == Some(a.as_path()) || current == Some(b.as_path()),
+                "{current:?}"
+            );
+            if let Some(current) = current {
+                assert!(watch.toward(current));
+                assert!(watch.toward(&root));
+            }
+        }
+        viewer.join().unwrap();
+        watch.refresh();
+        assert_eq!(watch.current(), Some(Path::new("/r/b")));
+        assert!(!watch.refresh());
+        assert_eq!(focus.generation(), 3);
+    }
+
+    #[test]
+    fn shuttle_a_watcher_sees_what_the_viewer_set() {
+        shuttle::check_random(a_viewer_moves_while_a_walker_watches, 1000);
+    }
+
+    #[test]
+    fn shuttle_a_watcher_sees_what_the_viewer_set_depth_first() {
+        shuttle::check_dfs(a_viewer_moves_while_a_walker_watches, Some(20_000));
     }
 }
 

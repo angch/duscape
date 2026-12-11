@@ -12,6 +12,9 @@ readme = "../README.md"
 workspace = true
 
 [dependencies]
+# The Shuttle model checker over the thread protocols (`make verify-threads`,
+# docs/verification.md): a lock, a counter or a channel is Shuttle's instead of std's.
+shuttle = { workspace = true, optional = true }
 # Zip archives' entries unpacked for a preview (`archive`): deflate.
 flate2 = { workspace = true }
 # Previews (`preview`): the formats `Cargo.toml`'s `image` features name.
@@ -45,6 +48,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ioctl",
     "Win32_Storage_FileSystem",
 ] }
+
+[features]
+shuttle = ["dep:shuttle"]
 
 [dev-dependencies]
 proptest = { workspace = true }

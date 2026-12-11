@@ -3,8 +3,21 @@
 //! with the system's own image support.
 
 use ::std::path::{Path, PathBuf};
-use ::std::sync::mpsc::{Sender, channel};
 use ::std::time::Duration;
+
+// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the thread and the
+// channel are the Shuttle model checker's, so a window asking faster than the previewer reads
+// is run in every order.
+#[cfg(not(feature = "shuttle"))]
+use ::std::{
+    sync::mpsc::{Sender, channel},
+    thread,
+};
+#[cfg(feature = "shuttle")]
+use shuttle::{
+    sync::mpsc::{Sender, channel},
+    thread,
+};
 
 use libduscape::preview::{Contents, describe_picture, read};
 
@@ -38,24 +51,35 @@ pub enum Loaded {
 /// The thread that reads files for the preview. A newer request supersedes any still waiting.
 pub struct Previewer {
     requests: Sender<(u64, PathBuf)>,
+    /// The thread, for the Shuttle test to wait for; a window lets it end with the window.
+    #[cfg(feature = "shuttle")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Previewer {
     /// Start the thread. `deliver` gets each request's number and what was read, on that thread.
     pub fn spawn(deliver: impl Fn(u64, Loaded) + Send + 'static) -> Self {
         let (requests, inbox) = channel::<(u64, PathBuf)>();
-        let _ = ::std::thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("previewer".to_string())
             .spawn(move || {
                 while let Ok(mut request) = inbox.recv() {
-                    ::std::thread::sleep(DEBOUNCE);
+                    thread::sleep(DEBOUNCE);
                     while let Ok(newer) = inbox.try_recv() {
                         request = newer;
                     }
                     deliver(request.0, load(&request.1));
                 }
-            });
-        Previewer { requests }
+            })
+            .ok();
+        #[cfg(not(feature = "shuttle"))]
+        drop(thread);
+        Previewer {
+            requests,
+            #[cfg(feature = "shuttle")]
+            thread,
+        }
     }
 
     pub fn request(&self, generation: u64, path: PathBuf) {
@@ -192,5 +216,44 @@ mod tests {
         );
         assert_eq!(other_picture(Path::new("a/b.bin")), None);
         assert_eq!(other_picture(Path::new("a/heic")), None);
+    }
+}
+
+/// The previewer under the Shuttle model checker: a window asking for one file after another,
+/// in every order against the thread that reads them (`make verify-threads`).
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use ::std::path::PathBuf;
+
+    use shuttle::sync::{Arc, Mutex};
+
+    use super::Previewer;
+
+    /// What is delivered comes in the order asked, never twice, and the last request asked
+    /// is always delivered: a newer request supersedes an older one waiting, never the reverse.
+    fn a_window_asks_faster_than_the_previewer_reads() {
+        let delivered = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let mut previewer = {
+            let delivered = Arc::clone(&delivered);
+            Previewer::spawn(move |generation, _| delivered.lock().unwrap().push(generation))
+        };
+        for generation in 1..=4 {
+            previewer.request(generation, PathBuf::from("/nonexistent/for-the-previewer"));
+        }
+        let thread = previewer.thread.take().unwrap();
+        // The thread ends when its sender is gone.
+        drop(previewer);
+        thread.join().unwrap();
+        let delivered = delivered.lock().unwrap().clone();
+        assert!(
+            delivered.windows(2).all(|pair| pair[0] < pair[1]),
+            "{delivered:?}"
+        );
+        assert_eq!(delivered.last(), Some(&4), "{delivered:?}");
+    }
+
+    #[test]
+    fn shuttle_the_last_request_is_delivered_in_order() {
+        shuttle::check_random(a_window_asks_faster_than_the_previewer_reads, 1000);
     }
 }

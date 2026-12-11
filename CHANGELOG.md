@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Thread checks under the Shuttle model checker (`make verify-threads`, CI): every
+  interleaving of the archive pass's workers and the viewer asking (`Wanted`), of a viewer
+  moving the scan focus while a walker watches, and of a window asking the previewer faster
+  than it reads; the crates' locks and channels swapped for Shuttle's behind the `shuttle`
+  feature (`docs/verification.md`).
 - Proofs and property tests (`docs/verification.md`): the Kani model checker proves, over
   every input within a bound, that no NTFS record, run list or Zip64 field makes its
   parser panic, that the two walks of a run list agree, that a file's two sizes pack and
@@ -71,6 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A title or path cut in its middle is never wider than the room it was given: at an even
   width it came out one cell over, and a row was measured in bytes rather than cells, so a
   Korean name that fit was cut anyway.
+- The archive pass's workers end at once when the pass is stopped: `Wanted::wake` notified
+  them, and a waiting worker, seeing no timeout, waited again, so a stop (a whole rescan, a
+  closed window's pass) was noticed when the one-second backstop ran out. Found by Shuttle,
+  which has no timeouts and reported the deadlock.
 - The NTFS table reader's fast count of a record's clusters stops where the full decoder
   stops, at a run list going below cluster zero; it counted on past it.
 - The terminal viewer releases replaced scan trees in the background. Repeated rescans can

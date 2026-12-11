@@ -10,9 +10,16 @@
 use ::std::collections::HashSet;
 use ::std::path::{Path, PathBuf};
 use ::std::sync::mpsc;
-use ::std::sync::{Condvar, Mutex};
 use ::std::thread;
 use ::std::time::{Duration, Instant};
+
+// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the lock and the
+// condition variable are the Shuttle model checker's, which explores the workers' and the
+// viewer's interleavings; `run` itself, with its disk reads, is not run there.
+#[cfg(not(feature = "shuttle"))]
+use ::std::sync::{Condvar, Mutex};
+#[cfg(feature = "shuttle")]
+use shuttle::sync::{Condvar, Mutex};
 
 use libduscape::archive::Index;
 
@@ -34,6 +41,8 @@ struct WantedState {
     /// asks at every relayout), it is not read twice. Kept only until it is reported — kept for
     /// good, an archive a folder's rescan brought back as a file was never read again.
     reading: HashSet<PathBuf>,
+    /// The pass is over: a worker waiting returns at once, and nothing is handed out again.
+    stopped: bool,
 }
 
 impl Wanted {
@@ -58,18 +67,29 @@ impl Wanted {
             .remove(path);
     }
 
-    /// Wake the workers waiting for something to read, to see that they are to stop.
-    pub fn wake(&self) {
+    /// End the pass: every worker waiting in [`next`](Self::next) returns at once, and nothing
+    /// is handed out again. Until 2026-12-11 this only notified, and a waiting worker, seeing
+    /// no timeout, waited again: a stop was noticed when the one-second backstop ran out.
+    /// Shuttle, which has no timeouts, showed it as a deadlock (`shuttle_tests`).
+    pub fn stop(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+            .stopped = true;
         self.changed.notify_all();
     }
 
-    /// The next archive to read, waiting up to `wait` for one to be asked for.
+    /// The next archive to read, waiting up to `wait` for one to be asked for. `None` when
+    /// the pass is stopped, or nothing was asked for within the wait.
     fn next(&self, wait: Duration) -> Option<PathBuf> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(::std::sync::PoisonError::into_inner);
         loop {
+            if state.stopped {
+                return None;
+            }
             while !state.queue.is_empty() {
                 let path = state.queue.remove(0);
                 if state.reading.insert(path.clone()) {
@@ -122,8 +142,8 @@ pub fn run(
             let going = &going;
             scope.spawn(move || {
                 while going() {
-                    // Woken when asked for more and when stopped (`Wanted::wake`); the timeout
-                    // only a backstop, so an idle pass costs nothing.
+                    // Woken when asked for more and ended by `Wanted::stop`; the timeout only
+                    // a backstop for `keep_going`, so an idle pass costs nothing.
                     let Some(relative) = wanted.next(Duration::from_secs(1)) else {
                         continue;
                     };
@@ -168,6 +188,95 @@ pub fn run(
             }
         }
         stop.store(true, ::std::sync::atomic::Ordering::Release);
-        wanted.wake();
+        wanted.stop();
     });
+}
+
+/// The workers' protocol under the Shuttle model checker: every interleaving of two workers
+/// taking from [`Wanted`] and a viewer asking twice, then stopping (`make verify-threads`).
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use ::std::collections::HashSet;
+    use ::std::path::PathBuf;
+    use ::std::time::Duration;
+
+    use shuttle::sync::{Arc, Condvar, Mutex};
+    use shuttle::thread;
+
+    use super::Wanted;
+
+    /// What the workers read, and a signal for the viewer that waits for a read.
+    #[derive(Default)]
+    struct Reads {
+        done: Mutex<Vec<PathBuf>>,
+        in_flight: Mutex<HashSet<PathBuf>>,
+        changed: Condvar,
+    }
+
+    fn worker(wanted: &Wanted, reads: &Reads) {
+        while let Some(path) = wanted.next(Duration::from_secs(1)) {
+            assert!(
+                reads.in_flight.lock().unwrap().insert(path.clone()),
+                "{path:?} read by two workers at once"
+            );
+            reads.done.lock().unwrap().push(path.clone());
+            reads.changed.notify_all();
+            assert!(reads.in_flight.lock().unwrap().remove(&path));
+            wanted.done(&path);
+        }
+    }
+
+    /// A path is read by one worker at a time; what is asked while it is being read is not
+    /// read again; what is asked after it was reported is; a stop ends every worker, and
+    /// nothing is left marked as being read.
+    fn two_workers_and_a_viewer() {
+        let wanted = Arc::new(Wanted::default());
+        let reads = Arc::new(Reads::default());
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (wanted, reads) = (Arc::clone(&wanted), Arc::clone(&reads));
+                thread::spawn(move || worker(&wanted, &reads))
+            })
+            .collect();
+        let a = PathBuf::from("a.zip");
+        let b = PathBuf::from("b.zip");
+        let c = PathBuf::from("c.zip");
+        wanted.set(vec![a.clone(), b.clone()]);
+        wanted.set(vec![b.clone(), c.clone()]);
+        // Wait for `c`, the last asked, to be read; `a` was dropped by the second ask unless
+        // taken before it, and `b` is read once or twice.
+        let mut done = reads.done.lock().unwrap();
+        while !done.contains(&c) {
+            done = reads.changed.wait(done).unwrap();
+        }
+        drop(done);
+        wanted.stop();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let done = reads.done.lock().unwrap();
+        let count = |path: &PathBuf| done.iter().filter(|read| *read == path).count();
+        assert!(count(&a) <= 1, "{done:?}");
+        assert!((1..=2).contains(&count(&b)), "{done:?}");
+        assert_eq!(count(&c), 1, "{done:?}");
+        assert_eq!(done.len(), count(&a) + count(&b) + count(&c), "{done:?}");
+        assert!(reads.in_flight.lock().unwrap().is_empty());
+        let state = wanted.state.lock().unwrap();
+        assert!(
+            state.reading.is_empty(),
+            "left marked as being read: {:?}",
+            state.reading
+        );
+        assert!(state.stopped);
+    }
+
+    #[test]
+    fn shuttle_the_workers_read_each_archive_once_at_a_time() {
+        shuttle::check_random(two_workers_and_a_viewer, 2000);
+    }
+
+    #[test]
+    fn shuttle_the_workers_read_each_archive_once_at_a_time_depth_first() {
+        shuttle::check_dfs(two_workers_and_a_viewer, Some(20_000));
+    }
 }

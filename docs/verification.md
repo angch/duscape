@@ -74,11 +74,11 @@ beside it, so the case stays named once the property is green again.
 
 - The walkers and the window: they wait on the disk and the display, and what they decide
   is tested by fixtures (`make test-fs`) and snapshots instead.
-- The threads: `loom` would need the channels and atomics written against its types. The
-  thread model is held by its tests' timing and by the design in AGENTS.md ("Thread Model").
+- The threads at large: Shuttle covers the three protocols above; the rest of the thread
+  model is held by its tests and by the design in AGENTS.md ("Thread Model").
 - The DOS port: a port by hand, checked against `TreeMap` by `viewers/dos/test.py`.
 
 2026-12-11, Kani 0.68 on a 27 GB desktop, one harness at a time (six at once were killed
 for memory): the two sizes 0.5 s, the retrieval sum 2.6 s, the record 38 s, the run list
 107 s, the Zip64 field 212 s — `make verify` about six minutes with the build. A harness
-past 15 minutes was re-bounded or sampled, never left to run.
+past 15 minutes was re-bounded or sampled, never left to run. `make verify-threads`: 6 s.

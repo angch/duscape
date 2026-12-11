@@ -1,21 +1,26 @@
 name: Verify
 
-# The Kani proofs (docs/verification.md): `make verify`, on every push that can change what
-# they hold — the two crates with proofs, their manifests, and the proofs' own tooling.
+# The Kani proofs and the Shuttle thread checks (docs/verification.md): `make verify` and
+# `make verify-threads`, on every push that can change what they hold — the three crates
+# with proofs or checks, their manifests, the Makefile that runs them, and this file.
 on:
   push:
     paths:
       - "common/**"
       - "scanners/**"
+      - "viewers/shared/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "Makefile"
       - ".github/workflows/verify.yml"
   pull_request:
     paths:
       - "common/**"
       - "scanners/**"
+      - "viewers/shared/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "Makefile"
       - ".github/workflows/verify.yml"
 
 permissions:
@@ -34,3 +39,10 @@ jobs:
         uses: model-checking/kani-github-action@v1.1
         with:
           args: -p duscape-scan
+  shuttle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the thread protocols
+        run: make verify-threads

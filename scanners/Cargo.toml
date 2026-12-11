@@ -12,6 +12,9 @@ readme = "../README.md"
 workspace = true
 
 [dependencies]
+# The Shuttle model checker over the thread protocols (`make verify-threads`,
+# docs/verification.md): a lock, a counter or a channel is Shuttle's instead of std's.
+shuttle = { workspace = true, optional = true }
 libduscape = { workspace = true }
 # The saved scan (`cache`) is deflated: miniz_oxide, which `image` already brings, and what a
 # zip reader would build on.
@@ -20,6 +23,9 @@ flate2 = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 rustix = { workspace = true }
+
+[features]
+shuttle = ["dep:shuttle", "libduscape/shuttle"]
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -11,7 +11,15 @@ description = "What the duscape desktop viewers share: the window's state and la
 workspace = true
 
 [dependencies]
+# The Shuttle model checker over the thread protocols (`make verify-threads`,
+# docs/verification.md): a lock, a counter or a channel is Shuttle's instead of std's.
+shuttle = { workspace = true, optional = true }
 libduscape = { workspace = true }
 duscape-scan = { workspace = true }
 # The icon's PNGs (`icon::png`); already linked by libduscape for decoding previews.
 image = { workspace = true }
+
+[features]
+shuttle = ["dep:shuttle", "libduscape/shuttle", "duscape-scan/shuttle"]
+
+[dev-dependencies]

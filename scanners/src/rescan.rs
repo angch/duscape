@@ -639,7 +639,7 @@ impl Rescans {
     fn end_archive_pass(&mut self) {
         if let Some(pass) = self.archive_pass.take() {
             pass.cancel.store(true, Ordering::Release);
-            pass.wanted.wake();
+            pass.wanted.stop();
         }
     }
 
