@@ -59,7 +59,7 @@ impl Entry {
     #[must_use]
     pub fn chosen(&self) -> Option<Action> {
         match self {
-            Entry::Item {
+            Self::Item {
                 action,
                 enabled: true,
                 ..

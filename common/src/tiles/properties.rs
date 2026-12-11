@@ -2,6 +2,8 @@
 //! and the area, every tile is inside the area, no two overlap, and every entry is either
 //! given a tile or counted in the "small files" corner — never both, never neither.
 
+use ::std::path::PathBuf;
+
 use ::proptest::prelude::*;
 
 use crate::model::{Folder, SizeKind};
@@ -10,7 +12,7 @@ use crate::tiles::{Area, Grid, TreeMap, files_in_folder};
 fn folder(sizes: &[u64]) -> Folder {
     let mut folder = Folder::default();
     for (index, &size) in sizes.iter().enumerate() {
-        folder.add_file(format!("f{index}").into(), u128::from(size));
+        folder.add_file(&PathBuf::from(format!("f{index}")), u128::from(size));
     }
     folder
 }
@@ -19,7 +21,7 @@ fn check(sizes: &[u64], area: Area, grid: Grid) -> Result<(), TestCaseError> {
     let folder = folder(sizes);
     let files = files_in_folder(&folder, 0, SizeKind::Disk);
     let mut treemap = TreeMap::with_grid(&area, grid);
-    treemap.populate_tiles(files.iter().collect());
+    treemap.populate_tiles(&files.iter().collect::<Vec<_>>());
 
     let right = u32::from(area.x) + u32::from(area.width);
     let bottom = u32::from(area.y) + u32::from(area.height);

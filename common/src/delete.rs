@@ -7,7 +7,7 @@
 
 use ::std::fs;
 use ::std::io;
-use ::std::path::{Path, PathBuf};
+use ::std::path::Path;
 use ::std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::FileToDelete;
@@ -24,8 +24,7 @@ pub fn refused(files: &[FileToDelete]) -> Option<String> {
     let name = |file: &FileToDelete| {
         file.path_to_file
             .last()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|name| name.to_string_lossy().into_owned())
     };
     if let Some(file) = files
         .iter()
@@ -112,7 +111,7 @@ pub fn remove_counting(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
     let path = file.full_path();
     let file_type = fs::symlink_metadata(&path)?.file_type();
     if file_type.is_dir() {
-        remove_tree(path, tally)
+        remove_tree(&path, tally)
     } else {
         remove_entry(&path, file_type)?;
         tally.add(1);
@@ -124,8 +123,8 @@ pub fn remove_counting(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
 mod unix;
 
 #[cfg(unix)]
-fn remove_tree(root: PathBuf, tally: &Tally) -> io::Result<()> {
-    unix::remove_tree(&root, tally)
+fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
+    unix::remove_tree(root, tally)
 }
 
 /// Everything in the folder at `root`, and then the folder. A walk of our own, not
@@ -138,11 +137,11 @@ fn remove_tree(root: PathBuf, tally: &Tally) -> io::Result<()> {
 /// Windows (2026-10-05, NTFS, 20 folders of 1000 files): 2.9 s against 3.0 s for
 /// `remove_dir_all`. The locking path still needs a native Windows measurement.
 #[cfg(not(unix))]
-fn remove_tree(root: PathBuf, tally: &Tally) -> io::Result<()> {
+fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "stopped");
     #[cfg(windows)]
-    let _ancestors = lock_ancestors(&root)?;
-    let mut stack = vec![(root, None)];
+    let _ancestors = lock_ancestors(root)?;
+    let mut stack = vec![(root.to_path_buf(), None)];
     while let Some((folder, locked)) = stack.pop() {
         if tally.stopped() {
             return Err(stopped());

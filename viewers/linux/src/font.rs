@@ -52,12 +52,12 @@ pub struct Face {
 }
 
 impl Face {
-    pub fn load(bytes: Vec<u8>) -> Result<Face, String> {
+    pub fn load(bytes: Vec<u8>) -> Result<Self, String> {
         let font = FontVec::try_from_vec(bytes)
             .map_err(|error| format!("could not read the font: {error}"))?;
         let em = font.units_per_em().unwrap_or(1000.0);
         let em_to_height = font.height_unscaled() / em;
-        Ok(Face {
+        Ok(Self {
             font,
             em_to_height,
             cache: RefCell::new(HashMap::new()),
@@ -187,7 +187,7 @@ impl Fonts {
     /// The system's sans-serif, its bold, and its monospace, by fontconfig; without fontconfig,
     /// the usual files. `DUSCAPE_FONT`, `DUSCAPE_FONT_BOLD` and `DUSCAPE_FONT_MONO` name
     /// files to use instead.
-    pub fn system() -> Result<Fonts, String> {
+    pub fn system() -> Result<Self, String> {
         let sans_path = find_font(
             "DUSCAPE_FONT",
             "sans-serif",
@@ -235,7 +235,7 @@ impl Fonts {
                 .and_then(Face::load)
                 .map_err(|error| format!("{}: {error}", path.display()))
         };
-        Ok(Fonts {
+        Ok(Self {
             sans: load(&sans_path)?,
             bold: load(&bold_path)?,
             mono: load(&mono_path)?,
@@ -288,9 +288,7 @@ fn fc_match(pattern: &str) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_ascii_lowercase())?;
+    let extension = path.extension().map(std::ffi::OsStr::to_ascii_lowercase)?;
     let readable = ["ttf", "otf", "ttc"]
         .iter()
         .any(|ok| extension == ::std::ffi::OsStr::new(ok));

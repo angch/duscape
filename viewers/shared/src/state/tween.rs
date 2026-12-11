@@ -106,7 +106,7 @@ impl Viewer {
     }
 
     /// Before a relayout that is to slide: where every tile is now, part way or not.
-    pub(super) fn tween_from(&mut self) -> Option<HashMap<u64, Area, FastBuildHasher>> {
+    pub(super) fn tween_from(&self) -> Option<HashMap<u64, Area, FastBuildHasher>> {
         if !self.animation {
             return None;
         }

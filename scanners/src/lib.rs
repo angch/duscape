@@ -542,13 +542,13 @@ fn macos_cached<'a>(
     options: ScanOptions,
     walk: impl FnMut(&Path, usize) -> Box<dyn Iterator<Item = DirEntries> + 'a> + 'a,
 ) -> Option<cache::CachedScan<'a>> {
+    const WALK_ENTRIES_PER_SECOND: u64 = 300_000;
     let timing = std::env::var_os("DUSCAPE_CACHE_TIMES").is_some();
     let started = std::time::Instant::now();
     let then = cache::peek(dir, key)?;
     if !stamp_holds(&then, now) {
         return None;
     }
-    const WALK_ENTRIES_PER_SECOND: u64 = 300_000;
     let (saved, replay) = std::thread::scope(|scope| {
         let replay = scope.spawn(|| {
             // The saved entry count is in the footer; the file's size stands in for it here.
@@ -690,8 +690,8 @@ impl Iterator for LinuxScan {
     type Item = DirEntries;
     fn next(&mut self) -> Option<DirEntries> {
         match self {
-            LinuxScan::Device(walk) => walk.next(),
-            LinuxScan::Kernel(walk) => walk.next(),
+            Self::Device(walk) => walk.next(),
+            Self::Kernel(walk) => walk.next(),
         }
     }
 }

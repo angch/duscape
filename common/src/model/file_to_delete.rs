@@ -23,11 +23,10 @@ impl FileToDelete {
     pub fn in_current_folder(tree: &FileTree, entry: FileMetadata) -> Self {
         let sizes = tree
             .item_in_current_folder(&entry.name)
-            .map(FileOrFolder::sizes)
-            .unwrap_or_default();
+            .map_or_default(FileOrFolder::sizes);
         let mut path_to_file = tree.current_folder_names.clone();
         path_to_file.push(entry.name);
-        FileToDelete {
+        Self {
             path_in_filesystem: tree.path_in_filesystem.clone(),
             path_to_file,
             file_type: entry.file_type,
@@ -43,11 +42,10 @@ impl FileToDelete {
         let sizes = tree
             .get_current_folder()
             .path(relative.to_vec())
-            .map(FileOrFolder::sizes)
-            .unwrap_or_default();
+            .map_or_default(FileOrFolder::sizes);
         let mut path_to_file = tree.current_folder_names.clone();
         path_to_file.extend(relative.iter().cloned());
-        FileToDelete {
+        Self {
             path_in_filesystem: tree.path_in_filesystem.clone(),
             path_to_file,
             file_type: entry.file_type,

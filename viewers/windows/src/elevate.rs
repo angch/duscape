@@ -149,9 +149,10 @@ pub fn relaunch(args: &[OsString]) -> Result<(), Refused> {
     let parameters = wide(&command_line(args));
     // The new process starts in this one's directory, so a folder given relative to it — the
     // arguments are passed on as given — names the same place.
-    let directory: Vec<u16> = ::std::env::current_dir()
-        .map(|dir| dir.as_os_str().encode_wide().chain(Some(0)).collect())
-        .unwrap_or_else(|_| vec![0]);
+    let directory: Vec<u16> = ::std::env::current_dir().map_or_else(
+        |_| vec![0],
+        |dir| dir.as_os_str().encode_wide().chain(Some(0)).collect(),
+    );
     // SAFETY: every string is NUL-terminated and outlives the call; no window is needed.
     let started = unsafe {
         ShellExecuteW(
@@ -267,7 +268,7 @@ mod tests {
 
     #[test]
     fn the_command_line_is_quoted_as_the_shell_reads_it() {
-        assert_eq!(command_line(&args(&["-a", r"C:\"])), r#"-a C:\"#);
+        assert_eq!(command_line(&args(&["-a", r"C:\"])), r"-a C:\");
         assert_eq!(
             command_line(&args(&["--no-elevate", r"C:\My Files\"])),
             r#"--no-elevate "C:\My Files\\""#

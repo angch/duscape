@@ -48,13 +48,13 @@ const UTF8: u32 = 0x0800_0100;
 const UP_THE_TREE: u32 = 0x1 | 0x2;
 
 impl Api {
-    fn load() -> Option<&'static Api> {
+    fn load() -> Option<&'static Self> {
         use ::std::sync::OnceLock;
         static API: OnceLock<Option<Api>> = OnceLock::new();
-        API.get_or_init(Api::open).as_ref()
+        API.get_or_init(Self::open).as_ref()
     }
 
-    fn open() -> Option<Api> {
+    fn open() -> Option<Self> {
         let open = |path: &CStr| {
             // SAFETY: a NUL-terminated path; dlopen returns null on failure.
             let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
@@ -75,7 +75,7 @@ impl Api {
                 unsafe { ::std::mem::transmute::<*mut c_void, $signature>(pointer) }
             }};
         }
-        Some(Api {
+        Some(Self {
             bsd_name_matching: function!(
                 iokit,
                 c"IOBSDNameMatching",

@@ -218,8 +218,7 @@ impl Deletion {
             .files
             .get(on)
             .and_then(|file| file.path_to_file.last())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         let (removed, total) = self.progress();
         let count = format!(
             "{} of {} removed",

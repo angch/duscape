@@ -17,7 +17,7 @@ pub fn volume_id(path: &::std::path::Path) -> Option<u64> {
 }
 
 pub fn link_count(path: &::std::path::Path) -> u64 {
-    ::std::fs::metadata(path).map(|m| m.nlink()).unwrap_or(1)
+    ::std::fs::metadata(path).map_or(1, |m| m.nlink())
 }
 
 /// Bytes free on the filesystem mounted at `path`, as `df` counts them (what root may use, not

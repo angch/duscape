@@ -113,12 +113,9 @@ fn run_window(opts: &Opt) {
 /// The terminal viewer.
 pub fn run_terminal() {
     if let Err(err) = try_main() {
-        println!("Error: {}", err);
+        println!("Error: {err}");
         process::exit(2);
     }
-}
-fn get_stdout() -> io::Result<io::Stdout> {
-    Ok(io::stdout())
 }
 
 /// Put the terminal back the way it was found: cooked mode, mouse released, main screen, cursor
@@ -201,34 +198,32 @@ fn try_main() -> Result<(), Error> {
         return Ok(());
     }
 
-    match get_stdout() {
-        Ok(stdout) => {
-            enable_raw_mode()?;
-            // The guard restores the terminal on every ordinary way out; the panic hook does it
-            // before the message prints, so a panic in any thread cannot leave the shell wedged.
-            let _guard = TerminalGuard;
-            execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
-            // Asked now, in raw mode and before anything reads stdin, because it may query the
-            // terminal and read the answer; on the alternate screen, so a terminal that prints
-            // the query instead of answering it leaves nothing behind once `App::new` clears it.
-            preview::graphics_protocol();
-            let default_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                restore_terminal();
-                default_hook(info);
-            }));
-            let terminal_backend = CrosstermBackend::new(stdout);
-            let terminal_events = TerminalEvents {};
-            let folder = opts.resolve_folder()?;
-            start(
-                terminal_backend,
-                Box::new(terminal_events),
-                folder,
-                scan_options,
-                keybinds,
-            );
-        }
-        Err(_) => return Err(Error::NoStdout),
+    {
+        let stdout = io::stdout();
+        enable_raw_mode()?;
+        // The guard restores the terminal on every ordinary way out; the panic hook does it
+        // before the message prints, so a panic in any thread cannot leave the shell wedged.
+        let _guard = TerminalGuard;
+        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        // Asked now, in raw mode and before anything reads stdin, because it may query the
+        // terminal and read the answer; on the alternate screen, so a terminal that prints
+        // the query instead of answering it leaves nothing behind once `App::new` clears it.
+        preview::graphics_protocol();
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            default_hook(info);
+        }));
+        let terminal_backend = CrosstermBackend::new(stdout);
+        let terminal_events = TerminalEvents {};
+        let folder = opts.resolve_folder()?;
+        start(
+            terminal_backend,
+            Box::new(terminal_events),
+            folder,
+            scan_options,
+            keybinds,
+        );
     }
     // The terminal is the shell's again: a save still being written finishes before the
     // process ends, or it is lost and a part file left (`cache::wait_for_saves`).
@@ -272,7 +267,7 @@ fn start<B>(
     let threads = [
         spawn("event_executer", {
             let instruction_sender = instruction_sender.clone();
-            move || handle_events(event_receiver, instruction_sender)
+            move || handle_events(&event_receiver, &instruction_sender)
         }),
         spawn(
             "stdin_handler",
@@ -304,7 +299,7 @@ fn start<B>(
         ),
     ];
 
-    app.start(instruction_receiver);
+    app.start(&instruction_receiver);
     running.store(false, Ordering::Release);
 
     // Not joined: the process is ending, and its exit ends them. Joined, a quit during the scan

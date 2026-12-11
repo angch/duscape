@@ -9,9 +9,10 @@ use super::mounts;
 /// For `duscape --issues`: the kernel, whether its `statx` answers (and what stands in when it
 /// does not), the filesystem `root` is on, and whether the scan runs as root.
 pub fn environment(root: &Path) -> Vec<(&'static str, String)> {
-    let kernel = ::std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|release| release.trim().to_string())
-        .unwrap_or_else(|error| format!("unknown ({error})"));
+    let kernel = ::std::fs::read_to_string("/proc/sys/kernel/osrelease").map_or_else(
+        |error| format!("unknown ({error})"),
+        |release| release.trim().to_string(),
+    );
     let asked = ::rustix::fs::statx(
         rustix::fs::CWD,
         root,

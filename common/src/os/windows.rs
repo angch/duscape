@@ -43,7 +43,7 @@ pub fn is_user_admin() -> bool {
     // SAFETY: `auth` and `admin_sid` are valid for the call; the SID is freed below.
     let alloc_success = unsafe {
         AllocateAndInitializeSid(
-            &auth,
+            &raw const auth,
             2,
             SECURITY_BUILTIN_DOMAIN_RID,
             DOMAIN_ALIAS_RID_ADMINS,
@@ -53,7 +53,7 @@ pub fn is_user_admin() -> bool {
             0,
             0,
             0,
-            &mut admin_sid,
+            &raw mut admin_sid,
         )
     };
 
@@ -64,7 +64,7 @@ pub fn is_user_admin() -> bool {
     let mut is_member: i32 = 0;
     let check_success =
         // SAFETY: a null token means the calling thread's; `admin_sid` is the SID just allocated; `is_member` is a valid out-pointer.
-        unsafe { CheckTokenMembership(core::ptr::null_mut(), admin_sid, &mut is_member) };
+        unsafe { CheckTokenMembership(core::ptr::null_mut(), admin_sid, &raw mut is_member) };
 
     // SAFETY: the SID was allocated above and is freed once.
     unsafe {
@@ -144,7 +144,7 @@ unsafe extern "system" {
 struct InfoHandle(*mut core::ffi::c_void);
 
 impl InfoHandle {
-    fn open(path: &::std::path::Path) -> Option<InfoHandle> {
+    fn open(path: &::std::path::Path) -> Option<Self> {
         use ::std::os::windows::ffi::OsStrExt;
         const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_WRITE: u32 = 2;
@@ -167,13 +167,13 @@ impl InfoHandle {
                 core::ptr::null_mut(),
             )
         };
-        (handle != INVALID_HANDLE_VALUE).then_some(InfoHandle(handle))
+        (handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
     }
 
     fn file_info(&self) -> Option<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle is open, and `info` is a valid out-pointer.
-        let ok = unsafe { GetFileInformationByHandle(self.0, &mut info) };
+        let ok = unsafe { GetFileInformationByHandle(self.0, &raw mut info) };
         (ok != 0).then_some(info)
     }
 
@@ -402,9 +402,7 @@ pub fn volume_id(path: &::std::path::Path) -> Option<u64> {
 }
 
 pub fn link_count(path: &::std::path::Path) -> u64 {
-    query_file_info(path)
-        .map(|info| u64::from(info.nNumberOfLinks))
-        .unwrap_or(1)
+    query_file_info(path).map_or(1, |info| u64::from(info.nNumberOfLinks))
 }
 
 /// A file as a walk whose listing does not say it (`std::fs`, duscape-scan's portable walk) needs

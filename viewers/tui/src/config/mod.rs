@@ -103,7 +103,7 @@ impl DuscapeConfig {
 
     fn read_file(path: &Path) -> Result<Self, ConfigError> {
         let contents = fs::read_to_string(path)?;
-        let config: DuscapeConfig = toml::from_str(&contents)?;
+        let config: Self = toml::from_str(&contents)?;
         if config.version != CONFIG_VERSION {
             return Err(ConfigError::UnsupportedVersion(config.version));
         }

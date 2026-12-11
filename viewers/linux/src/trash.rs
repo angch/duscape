@@ -4,6 +4,7 @@
 //! file came from so it can be put back.
 
 use ::std::ffi::OsString;
+use ::std::fmt::Write as _;
 use ::std::io::Write;
 use ::std::os::unix::fs::MetadataExt;
 use ::std::path::{Path, PathBuf};
@@ -195,7 +196,9 @@ fn percent_encode(bytes: &[u8]) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char);
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
         }
     }
     out
@@ -206,8 +209,7 @@ fn percent_encode(bytes: &[u8]) -> String {
 fn iso8601(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |since| since.as_secs());
     let days = (seconds / 86_400) as i64;
     let rest = seconds % 86_400;
     // Days to civil date (Howard Hinnant's algorithm).

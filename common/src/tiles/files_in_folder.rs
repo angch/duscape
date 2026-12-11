@@ -4,7 +4,7 @@ use ::std::ffi::OsStr;
 
 use crate::model::{FileOrFolder, Folder, SizeKind};
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FileType {
     File,
     Folder,
@@ -205,8 +205,8 @@ pub fn files_in_folder(folder: &Folder, offset: usize, kind: SizeKind) -> Vec<Fi
             };
             let percentage = calculate_percentage(size, total_size, folder.contents.len());
             FileMetadata {
-                size,
                 name,
+                size,
                 descendants,
                 percentage,
                 file_type,

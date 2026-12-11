@@ -129,7 +129,7 @@ fn human_size(bytes: u128) -> String {
 }
 
 fn new_tree(path: &Path) -> FileTree {
-    FileTree::new(Folder::new(path), path.to_path_buf())
+    FileTree::new(Folder::new(path), path)
 }
 
 /// Finish a tree-building stage.
@@ -361,7 +361,7 @@ fn bench_ext4_raw(path: &Path) -> StageResult {
                 survey.groups,
                 human_size(u128::from(survey.bytes_read)),
                 survey.elapsed.as_secs_f64(),
-                survey.bytes_read as f64 / 1048576.0 / survey.elapsed.as_secs_f64().max(1e-9),
+                survey.bytes_read as f64 / 1_048_576.0 / survey.elapsed.as_secs_f64().max(1e-9),
                 survey.files,
                 survey.directories,
                 human_size(u128::from(survey.apparent)),

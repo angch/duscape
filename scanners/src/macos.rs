@@ -747,8 +747,7 @@ pub fn walk_macos(
     // Which filesystem the scan starts on. A mount point leading back to it is a second route to
     // files the scan already reaches, rather than somewhere new.
     let root_device = ::std::fs::metadata(root)
-        .map(|metadata| ::std::os::unix::fs::MetadataExt::dev(&metadata))
-        .unwrap_or_default();
+        .map_or_default(|metadata| ::std::os::unix::fs::MetadataExt::dev(&metadata));
     // The root as it is on its volume, to tell whether a disk image is inside the scan.
     let real_root: Arc<Path> =
         Arc::from(crate::disk_image::real_path(root).unwrap_or_else(|| root.to_path_buf()));
@@ -1017,7 +1016,7 @@ mod tests {
         // Registered before anything that can panic, so the volume is detached either way.
         let _attached = Attached {
             device: attached_device(&attached.stdout).expect("hdiutil attach reported a disk"),
-            image: image.clone(),
+            image,
         };
         // Read the mount point back rather than assuming it: a FAT label longer than eleven
         // characters is silently replaced with "NO NAME", so a name-derived path can be wrong.

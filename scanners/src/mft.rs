@@ -356,7 +356,7 @@ impl Catalog {
                 }
             }
         }
-        Catalog {
+        Self {
             children,
             cluster_bytes,
         }
@@ -479,7 +479,7 @@ impl Charges {
     /// it is named in, hard links counted in full as the outline counts them; NTFS's own files
     /// by their clusters as the listing sizes them.
     #[must_use]
-    pub fn of(chunk: &[Option<Parsed>], cluster_bytes: u64) -> Charges {
+    pub fn of(chunk: &[Option<Parsed>], cluster_bytes: u64) -> Self {
         let mut files: FastMap<u32, Unlisted> = FastMap::default();
         let mut dirs = Vec::new();
         let mut spilled = Vec::new();
@@ -519,7 +519,7 @@ impl Charges {
                 slot.count += 1;
             }
         }
-        Charges {
+        Self {
             files: files.into_iter().collect(),
             dirs,
             spilled,
@@ -879,7 +879,7 @@ mod volume {
 
     impl Volume {
         /// Open the volume `root` is on. `None` unelevated, or off NTFS.
-        fn open(root: &Path) -> Option<Volume> {
+        fn open(root: &Path) -> Option<Self> {
             let Some(Component::Prefix(prefix)) = root.components().next() else {
                 return None;
             };
@@ -911,7 +911,7 @@ mod volume {
                 && cluster_bytes > 0
                 && cluster_bytes % 512 == 0
                 && valid_bytes > 0)
-                .then_some(Volume {
+                .then_some(Self {
                     file,
                     writable,
                     flushed: false,
@@ -1220,7 +1220,7 @@ mod volume {
     /// the read between chunks.
     fn read_table(
         volume: &Volume,
-        runs: Vec<(u64, u64)>,
+        runs: &[(u64, u64)],
         threads: usize,
         stop: &AtomicBool,
         mut live: impl FnMut(Charges),
@@ -1278,7 +1278,7 @@ mod volume {
             // neither side waits on the other for long.
             let mut read_all = || -> Result<(), String> {
                 let mut first = 0usize;
-                for &(offset, length) in &runs {
+                for &(offset, length) in runs {
                     let mut at = 0u64;
                     while at < length {
                         if stop.load(Ordering::Acquire) {
@@ -1429,9 +1429,9 @@ mod volume {
     /// last totals, every place known by then.
     fn live_totals(
         mut running: Running,
-        charges: ::std::sync::mpsc::Receiver<Charges>,
-        seeds: ::std::sync::mpsc::Receiver<Vec<Seed>>,
-        sender: ::std::sync::mpsc::SyncSender<Report>,
+        charges: &::std::sync::mpsc::Receiver<Charges>,
+        seeds: &::std::sync::mpsc::Receiver<Vec<Seed>>,
+        sender: &::std::sync::mpsc::SyncSender<Report>,
         started: Instant,
     ) -> LiveReport {
         let mut seeded = 0usize;
@@ -1529,7 +1529,7 @@ mod volume {
                 let sender = self.sender.clone();
                 ::std::thread::Builder::new()
                     .name("mft_live".to_string())
-                    .spawn(move || live_totals(running, charges, seeds, sender, started))
+                    .spawn(move || live_totals(running, &charges, &seeds, &sender, started))
                     .ok()
             };
             // The flush, then the read, whose first chunk pays the handle's first-read cost
@@ -1539,7 +1539,7 @@ mod volume {
             let runs = ::std::mem::take(&mut self.runs);
             self.volume.flushed = self.volume.flush();
             let flush_took = started.elapsed();
-            let read = read_table(&self.volume, runs, self.threads, &self.stop, |charges| {
+            let read = read_table(&self.volume, &runs, self.threads, &self.stop, |charges| {
                 let _ = charges_sender.send(charges);
             });
             // The live thread's cue that the table is read, and the seeder's.

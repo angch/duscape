@@ -22,8 +22,7 @@ fn file_name(file_to_delete: &FileToDelete) -> String {
         &file_to_delete
             .path_to_file
             .last()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default(),
+            .map_or_default(|name| name.to_string_lossy()),
     )
 }
 
@@ -117,7 +116,7 @@ fn question_line(files: &[FileToDelete], max_len: u16) -> String {
 /// Draw `text` centred across `rect` on row `y`.
 fn centred(buf: &mut Buffer, rect: &Rect, y: u16, text: &str, style: Style) {
     let width = UnicodeWidthStr::width(text) as u16;
-    let x = rect.x + (rect.width.saturating_sub(width) as f64 / 2.0).ceil() as u16;
+    let x = rect.x + (f64::from(rect.width.saturating_sub(width)) / 2.0).ceil() as u16;
     buf.set_string(x, y, text, style);
 }
 
@@ -186,8 +185,8 @@ impl<'a> Widget for MessageBox<'a> {
         };
 
         // position self in the middle of the rect
-        let x = ((area.x + area.width) / 2) - width / 2;
-        let y = ((area.y + area.height) / 2) - height / 2;
+        let x = u16::midpoint(area.x, area.width) - width / 2;
+        let y = u16::midpoint(area.y, area.height) - height / 2;
 
         let message_rect = Rect {
             x,

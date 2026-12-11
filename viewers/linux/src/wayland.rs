@@ -80,7 +80,10 @@ struct Shared {
 
 impl Shared {
     fn deliver_size(&self, deliver: &Deliver) {
-        let (width, height) = *self.size.lock().unwrap_or_else(|e| e.into_inner());
+        let (width, height) = *self
+            .size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         deliver(Input::Resized {
             width,
             height,
@@ -157,7 +160,7 @@ impl State {
             .max(1)
     }
 
-    fn rescale(&mut self) {
+    fn rescale(&self) {
         let scale = self.scale();
         let shared = self.shared();
         if shared.scale.swap(scale, Ordering::AcqRel) != scale && self.configured {
@@ -196,12 +199,12 @@ impl State {
 
 impl Dispatch<WlRegistry, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         registry: &WlRegistry,
         event: wl_registry::Event,
         _: &(),
         _: &Connection,
-        qh: &QueueHandle<State>,
+        qh: &QueueHandle<Self>,
     ) {
         let (name, interface, version) = match event {
             wl_registry::Event::Global {
@@ -253,12 +256,12 @@ impl Dispatch<WlRegistry, ()> for State {
 
 impl Dispatch<XdgWmBase, ()> for State {
     fn event(
-        _: &mut State,
+        _: &mut Self,
         wm_base: &XdgWmBase,
         event: xdg_wm_base::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
             wm_base.pong(serial);
@@ -268,12 +271,12 @@ impl Dispatch<XdgWmBase, ()> for State {
 
 impl Dispatch<XdgSurface, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         xdg_surface: &XdgSurface,
         event: xdg_surface::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         let xdg_surface::Event::Configure { serial } = event else {
             return;
@@ -287,7 +290,10 @@ impl Dispatch<XdgSurface, ()> for State {
             && w > 0
             && h > 0
         {
-            let mut size = shared.size.lock().unwrap_or_else(|e| e.into_inner());
+            let mut size = shared
+                .size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = (f64::from(w), f64::from(h));
             changed = *size != now;
             *size = now;
@@ -301,12 +307,12 @@ impl Dispatch<XdgSurface, ()> for State {
 
 impl Dispatch<XdgToplevel, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         _: &XdgToplevel,
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             xdg_toplevel::Event::Configure {
@@ -331,12 +337,12 @@ impl Dispatch<XdgToplevel, ()> for State {
 
 impl Dispatch<ZxdgToplevelDecorationV1, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         _: &ZxdgToplevelDecorationV1,
         event: zxdg_toplevel_decoration_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             let decorated = mode == WEnum::Value(Mode::ServerSide);
@@ -350,12 +356,12 @@ impl Dispatch<ZxdgToplevelDecorationV1, ()> for State {
 
 impl Dispatch<WlSurface, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         _: &WlSurface,
         event: wl_surface::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             wl_surface::Event::Enter { output } => state.on_outputs.push(output.id()),
@@ -371,12 +377,12 @@ impl Dispatch<WlSurface, ()> for State {
 
 impl Dispatch<WlOutput, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         output: &WlOutput,
         event: wl_output::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Scale { factor } = event {
             for (_, known, scale) in &mut state.outputs {
@@ -393,12 +399,12 @@ impl Dispatch<WlOutput, ()> for State {
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         seat: &WlSeat,
         event: wl_seat::Event,
         _: &(),
         _: &Connection,
-        qh: &QueueHandle<State>,
+        qh: &QueueHandle<Self>,
     ) {
         let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(capabilities),
@@ -417,19 +423,18 @@ impl Dispatch<WlSeat, ()> for State {
 
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         _: &WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
                 if format == WEnum::Value(KeymapFormat::XkbV1) {
                     state.xkb = read_keymap(&fd, size as usize)
-                        .map(|text| Xkb::parse(&text))
-                        .unwrap_or_else(Xkb::empty);
+                        .map_or_else(Xkb::empty, |text| Xkb::parse(&text));
                 }
             }
             wl_keyboard::Event::Enter { .. } => (state.deliver)(Input::Focus(true)),
@@ -491,12 +496,12 @@ impl Dispatch<WlKeyboard, ()> for State {
 
 impl Dispatch<WlPointer, ()> for State {
     fn event(
-        state: &mut State,
+        state: &mut Self,
         pointer: &WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             wl_pointer::Event::Enter {
@@ -599,12 +604,12 @@ impl State {
 
 impl Dispatch<WlBuffer, Arc<AtomicBool>> for State {
     fn event(
-        _: &mut State,
+        _: &mut Self,
         _: &WlBuffer,
         event: wl_buffer::Event,
         busy: &Arc<AtomicBool>,
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
             busy.store(false, Ordering::Release);
@@ -614,12 +619,12 @@ impl Dispatch<WlBuffer, Arc<AtomicBool>> for State {
 
 impl Dispatch<WlDataSource, Arc<Vec<u8>>> for State {
     fn event(
-        _: &mut State,
+        _: &mut Self,
         source: &WlDataSource,
         event: wl_data_source::Event,
         text: &Arc<Vec<u8>>,
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             wl_data_source::Event::Send { fd, .. } => {
@@ -634,12 +639,12 @@ impl Dispatch<WlDataSource, Arc<Vec<u8>>> for State {
 
 impl Dispatch<WlDataDevice, ()> for State {
     fn event(
-        _: &mut State,
+        _: &mut Self,
         _: &WlDataDevice,
         _: wl_data_device::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<State>,
+        _: &QueueHandle<Self>,
     ) {
         // Offers from other clients: this window never pastes.
     }
@@ -701,7 +706,7 @@ const MAX_BUFFERS: usize = 4;
 unsafe impl Send for Pool {}
 
 impl Pool {
-    fn new(shm: &WlShm, qh: &QueueHandle<State>, width: u32, height: u32) -> Result<Pool, String> {
+    fn new(shm: &WlShm, qh: &QueueHandle<State>, width: u32, height: u32) -> Result<Self, String> {
         let one = Self::one(width, height);
         let len = one * 2;
         // SAFETY: memfd_create with a static name; the result is checked.
@@ -730,10 +735,10 @@ impl Pool {
             return Err("could not map the frame's memory".to_string());
         }
         let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
-        let mut this = Pool {
+        let mut this = Self {
             buffers: Vec::new(),
             fd,
-            map: map as *mut u8,
+            map: map.cast::<u8>(),
             len,
             pool,
             width,
@@ -785,8 +790,8 @@ impl Pool {
             if map == libc::MAP_FAILED {
                 return false;
             }
-            libc::munmap(self.map as *mut libc::c_void, self.len);
-            self.map = map as *mut u8;
+            libc::munmap(self.map.cast::<libc::c_void>(), self.len);
+            self.map = map.cast::<u8>();
         }
         self.len = len;
         self.pool.resize(len as i32);
@@ -811,7 +816,7 @@ impl Pool {
         // SAFETY: the mapping is `len` bytes and buffer `index` is `one` bytes within it, the
         // same size as the canvas whose pixels are copied.
         unsafe {
-            let dest = self.map.add(index * one) as *mut u32;
+            let dest = self.map.add(index * one).cast::<u32>();
             ::std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), dest, canvas.pixels.len());
         }
         self.buffers[index].1.store(true, Ordering::Release);
@@ -827,7 +832,7 @@ impl Drop for Pool {
         self.pool.destroy();
         // SAFETY: unmapping what `new` mapped, once.
         unsafe {
-            libc::munmap(self.map as *mut libc::c_void, self.len);
+            libc::munmap(self.map.cast::<libc::c_void>(), self.len);
         }
     }
 }
@@ -883,7 +888,7 @@ impl Wayland {
         size: (f64, f64),
         min: (f64, f64),
         deliver: impl Fn(Input) + Send + Sync + 'static,
-    ) -> Result<Wayland, String> {
+    ) -> Result<Self, String> {
         let conn = connect()?;
         let display = conn.display();
         let mut queue: EventQueue<State> = conn.new_event_queue();
@@ -949,7 +954,7 @@ impl Wayland {
         };
         let shared = Arc::new(Shared {
             conn: conn.clone(),
-            qh: qh.clone(),
+            qh,
             surface: surface.clone(),
             toplevel,
             seat,
@@ -980,7 +985,7 @@ impl Wayland {
                 while queue.blocking_dispatch(&mut state).is_ok() {}
                 deliver(Input::Close);
             });
-        Ok(Wayland {
+        Ok(Self {
             shared,
             shm,
             pool: None,
@@ -990,7 +995,11 @@ impl Wayland {
 
 impl Backend for Wayland {
     fn size(&self) -> (f64, f64, f64) {
-        let (w, h) = *self.shared.size.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = *self
+            .shared
+            .size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (w, h, f64::from(self.shared.scale.load(Ordering::Acquire)))
     }
 
@@ -1048,7 +1057,11 @@ impl Backend for Wayland {
             source.offer(mime.to_string());
         }
         device.set_selection(Some(&source), serial);
-        let mut held = self.shared.source.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self
+            .shared
+            .source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(old) = held.replace(source) {
             old.destroy();
         }

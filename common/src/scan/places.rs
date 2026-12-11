@@ -42,7 +42,7 @@ impl Places {
     }
 
     /// Another's failures added to these.
-    pub fn merge(&mut self, other: Places) {
+    pub fn merge(&mut self, other: Self) {
         for (path, count) in other.counts {
             self.add(&path, count);
         }
@@ -63,7 +63,8 @@ impl Places {
         let counts = ::std::mem::take(&mut self.counts);
         for (path, count) in counts {
             let path = if path.components().count() == deepest {
-                path.parent().map_or(path.clone(), Path::to_path_buf)
+                path.parent()
+                    .map_or_else(|| path.clone(), Path::to_path_buf)
             } else {
                 path
             };

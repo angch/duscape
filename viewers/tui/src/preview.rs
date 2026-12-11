@@ -90,8 +90,8 @@ impl Preview {
     /// What the picture is, for the caption, when it is one.
     pub fn picture_description(&self) -> Option<&str> {
         match self {
-            Preview::Image(image) => Some(&image.description),
-            Preview::Blocks(image) => Some(&image.description),
+            Self::Image(image) => Some(&image.description),
+            Self::Blocks(image) => Some(&image.description),
             _ => None,
         }
     }
@@ -396,7 +396,7 @@ impl Previewer {
                 );
             },
         );
-        Previewer { reader }
+        Self { reader }
     }
     pub fn request(&self, request: Request) {
         self.reader.request(request);
@@ -576,7 +576,7 @@ fn query_terminal(ask_kitty: bool) -> Option<Reply> {
             revents: 0,
         };
         // SAFETY: one valid pollfd, and a timeout under a second fits an int.
-        let ready = unsafe { libc::poll(&mut fd, 1, left.as_millis() as libc::c_int) };
+        let ready = unsafe { libc::poll(&raw mut fd, 1, left.as_millis() as libc::c_int) };
         if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }

@@ -99,7 +99,7 @@ impl Chooser {
                 target: Target::Dialog,
             });
         }
-        Chooser {
+        Self {
             choices,
             cursor: 0,
             hover: None,

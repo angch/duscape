@@ -142,8 +142,8 @@ fn a_folder_too_short_for_its_header_leaves_no_colour_on_its_entries_borders() {
     use ratatui::widgets::Widget;
 
     let mut root = Folder::new(Path::new("/tmp/example"));
-    root.add_file("short/a".into(), 600);
-    root.add_file("short/b".into(), 400);
+    root.add_file(Path::new("short/a"), 600);
+    root.add_file(Path::new("short/b"), 400);
     // Tall enough to hold its entries under its border, too short for the header row above.
     let tile = Tile {
         height: 8,
@@ -182,10 +182,10 @@ fn a_highlighted_file_folder_or_nesting_folder_is_framed_alike() {
     use ratatui::widgets::Widget;
 
     let mut root = Folder::new(Path::new("/tmp/example"));
-    root.add_file("holds/a".into(), 600);
-    root.add_file("holds/b".into(), 400);
-    root.add_file("empty/x".into(), 1);
-    root.add_file("file.txt".into(), 500);
+    root.add_file(Path::new("holds/a"), 600);
+    root.add_file(Path::new("holds/b"), 400);
+    root.add_file(Path::new("empty/x"), 1);
+    root.add_file(Path::new("file.txt"), 500);
     // A folder with room for its entries, a folder too small for them, and a file.
     let place = |name: &str, file_type, x, width, height| Tile {
         x,

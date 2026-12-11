@@ -6,6 +6,7 @@
 //! with `take_profile`. The counters that live below the tree — name comparisons in a folder, the
 //! ledger's ancestor walks — are process-wide, since a folder does not know which tree it is in.
 
+use ::std::fmt::Write as _;
 use ::std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::std::time::Duration;
 
@@ -125,29 +126,33 @@ impl BuildProfile {
         let per = |n: u64, of: u64| if of == 0 { 0.0 } else { n as f64 / of as f64 };
         let build = self.resolve + self.sizes + self.ledger + self.place;
         let mut out = String::new();
-        out += &format!(
-            "{indent}build profile: {} directories, {} entries, {:.3}s of builder time\n",
+        let _ = writeln!(
+            out,
+            "{indent}build profile: {} directories, {} entries, {:.3}s of builder time",
             self.directories,
             self.entries,
             secs(build)
         );
-        out += &format!(
-            "{indent}  resolve {:.3}s  {:.1} folders/dir  {:.1} name compares/dir  {} indexes built\n",
+        let _ = writeln!(
+            out,
+            "{indent}  resolve {:.3}s  {:.1} folders/dir  {:.1} name compares/dir  {} indexes built",
             secs(self.resolve),
             per(self.resolve_steps, self.directories),
             per(self.name_compares, self.directories),
             self.index_builds
         );
-        out += &format!(
-            "{indent}  place   {:.3}s  {:.0} ns/entry\n",
+        let _ = writeln!(
+            out,
+            "{indent}  place   {:.3}s  {:.0} ns/entry",
             secs(self.place),
             per(
                 self.place.as_nanos().try_into().unwrap_or(u64::MAX),
                 self.entries
             )
         );
-        out += &format!(
-            "{indent}  sizes   {:.3}s  {:.0} ns/entry over the {} directories with no shared blocks\n",
+        let _ = writeln!(
+            out,
+            "{indent}  sizes   {:.3}s  {:.0} ns/entry over the {} directories with no shared blocks",
             secs(self.sizes),
             per(
                 self.sizes.as_nanos().try_into().unwrap_or(u64::MAX),
@@ -155,8 +160,9 @@ impl BuildProfile {
             ),
             self.directories - self.ledger_directories
         );
-        out += &format!(
-            "{indent}  ledger  {:.3}s  {} directories, {} sightings  {:.1} link comparisons and {:.1} ancestor steps each\n",
+        let _ = writeln!(
+            out,
+            "{indent}  ledger  {:.3}s  {} directories, {} sightings  {:.1} link comparisons and {:.1} ancestor steps each",
             secs(self.ledger),
             self.ledger_directories,
             self.sightings,
@@ -170,8 +176,9 @@ impl BuildProfile {
             )
         );
         if self.replay_sightings > 0 {
-            out += &format!(
-                "{indent}  replay  {:.3}s  charge {:.3}s  take back {:.3}s  {} directories, {} sightings, {} taken back\n",
+            let _ = writeln!(
+                out,
+                "{indent}  replay  {:.3}s  charge {:.3}s  take back {:.3}s  {} directories, {} sightings, {} taken back",
                 secs(self.replay),
                 secs(self.replay_charge),
                 secs(self.replay_take_back),

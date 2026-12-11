@@ -59,7 +59,7 @@ pub enum Button {
 
 /// What a window reports. Coordinates and sizes are in points; the frame is `scale` pixels a
 /// point.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Input {
     /// The window's contents were lost, or the window first appeared: draw.
     Redraw,

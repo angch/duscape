@@ -321,9 +321,9 @@ fn a_mouse_press_event_reaches_the_board() {
         row,
         modifiers: KeyModifiers::NONE,
     });
-    crate::input::handle_keypress_normal_mode(press.clone(), &mut app);
+    crate::input::handle_keypress_normal_mode(&press, &mut app);
     assert_eq!(selected_name(&app), Some(OsString::from("small")));
-    crate::input::handle_keypress_normal_mode(press, &mut app);
+    crate::input::handle_keypress_normal_mode(&press, &mut app);
     assert_eq!(app.file_tree.get_current_path(), dir.join("small"));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -801,7 +801,7 @@ fn left_off_the_treemap_enters_the_list_and_right_comes_back() {
     assert_eq!(app.focus(), Focus::List);
     assert_eq!(
         list_cursor_name(&app),
-        Some(tile.clone()),
+        Some(tile),
         "same entry, now in the list"
     );
     app.move_selected_down();
@@ -1058,7 +1058,7 @@ fn ctrl_click_and_shift_arrow_events_reach_the_app() {
     let _recorder = recording(&mut app, &dir);
     let (column, row) = list_row_of(&app, "loose.txt");
     crate::input::handle_keypress_normal_mode(
-        Event::Mouse(MouseEvent {
+        &Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column,
             row,
@@ -1068,7 +1068,7 @@ fn ctrl_click_and_shift_arrow_events_reach_the_app() {
     );
     assert_eq!(marked(&app), vec!["loose.txt"]);
     crate::input::handle_keypress_normal_mode(
-        Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+        &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
         &mut app,
     );
     assert_eq!(marked(&app), vec!["loose.txt", "small"]);
@@ -1085,7 +1085,7 @@ fn a_shift_click_marks_the_range_from_the_entry_in_hand() {
     let _recorder = recording(&mut app, &dir);
     let shift_click = |app: &mut App<TestBackend>, (column, row): (u16, u16)| {
         crate::input::handle_keypress_normal_mode(
-            Event::Mouse(MouseEvent {
+            &Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column,
                 row,
@@ -1113,9 +1113,9 @@ fn press(app: &mut App<TestBackend>, c: char) {
     let evt = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     match app.ui_mode.clone() {
         UiMode::DeleteFiles(files) => {
-            crate::input::handle_keypress_delete_file_mode(evt, app, files);
+            crate::input::handle_keypress_delete_file_mode(&evt, app, &files);
         }
-        _ => crate::input::handle_keypress_normal_mode(evt, app),
+        _ => crate::input::handle_keypress_normal_mode(&evt, app),
     }
 }
 
@@ -1927,7 +1927,7 @@ fn a_folder_entered_during_the_scan_is_being_scanned_not_empty() {
     let (tx, _rx) = mpsc::sync_channel(1);
     let mut app = App::new(
         TestBackend::new(100, 30),
-        dir.to_path_buf(),
+        dir.clone(),
         tx,
         Keybinds::default(),
         true,

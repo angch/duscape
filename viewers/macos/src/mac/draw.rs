@@ -62,7 +62,7 @@ fn rounded(rect: Rect, radius: f64, color: &NSColor) {
 struct Pen(Retained<NSDictionary<NSAttributedStringKey, AnyObject>>);
 
 impl Pen {
-    fn new(font: &NSFont, color: &NSColor, align: NSTextAlignment, cut: NSLineBreakMode) -> Pen {
+    fn new(font: &NSFont, color: &NSColor, align: NSTextAlignment, cut: NSLineBreakMode) -> Self {
         let style = NSMutableParagraphStyle::new();
         style.setAlignment(align);
         style.setLineBreakMode(cut);
@@ -73,7 +73,7 @@ impl Pen {
             appkit::paragraph_style_attribute(),
         ];
         let values: [&AnyObject; 3] = [font, color, &style];
-        Pen(NSDictionary::from_slices(&keys, &values))
+        Self(NSDictionary::from_slices(&keys, &values))
     }
 
     fn draw(&self, text: &str, rect: Rect) {
@@ -114,7 +114,7 @@ struct Pens {
 }
 
 impl Pens {
-    fn new() -> Pens {
+    fn new() -> Self {
         let (tail, middle) = (
             NSLineBreakMode::ByTruncatingTail,
             NSLineBreakMode::ByTruncatingMiddle,
@@ -129,7 +129,7 @@ impl Pens {
         let small = system(11.0, regular);
         let white = NSColor::whiteColor();
         let selected_text = NSColor::alternateSelectedControlTextColor();
-        Pens {
+        Self {
             label: Pen::new(&body, &NSColor::labelColor(), left, middle),
             secondary: Pen::new(&small, &NSColor::secondaryLabelColor(), left, tail),
             secondary_right: Pen::new(&small, &NSColor::secondaryLabelColor(), right, tail),

@@ -64,7 +64,7 @@ struct Rules {
 
 impl Rules {
     fn new(root: &Path, options: ScanOptions) -> Self {
-        Rules {
+        Self {
             max_depth: options.max_depth,
             snapshots: options.snapshots,
             device: options

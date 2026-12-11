@@ -167,7 +167,7 @@ define_class!(
             let (x, y) = self.point(event);
             if self.deleting() {
                 let on_cancel = self.with(|viewer| {
-                    viewer.deleting().is_some_and(|d| d.shown())
+                    viewer.deleting().is_some_and(duscape_viewer::deleting::Deletion::shown)
                         && DeletionLayout::new(viewer.layout.bounds).cancel.contains(x, y)
                 });
                 if on_cancel == Some(true) {
@@ -197,7 +197,7 @@ define_class!(
                 viewer.free_toggle().is_some() && viewer.layout.free_toggle.contains(x, y)
             }) == Some(true)
             {
-                self.update(|viewer| viewer.toggle_free_space());
+                self.update(duscape_viewer::state::Viewer::toggle_free_space);
                 return;
             }
             let crumb = self
@@ -636,7 +636,7 @@ fn start_frames() {
                 while FRAMES.load(Ordering::Acquire) {
                     ::std::thread::sleep(::std::time::Duration::from_millis(16));
                     if !FRAME_QUEUED.swap(true, Ordering::AcqRel) {
-                        on_main(|view| view.frame());
+                        on_main(DiskView::frame);
                     }
                 }
                 FRAME_THREAD.store(false, Ordering::Release);
@@ -824,7 +824,7 @@ impl DiskView {
                 ::std::thread::sleep(due);
                 on_main(|view| {
                     PEEK_PENDING.store(false, Ordering::Release);
-                    if view.with(|viewer| viewer.peek_tick()) == Some(true) {
+                    if view.with(duscape_viewer::state::Viewer::peek_tick) == Some(true) {
                         view.changed();
                     }
                     view.arm_peek();
@@ -898,8 +898,7 @@ impl DiskView {
         let extend = flags.contains(NSEventModifierFlags::Shift);
         let characters = event
             .charactersIgnoringModifiers()
-            .map(|characters| characters.to_string())
-            .unwrap_or_default();
+            .map_or_default(|characters| characters.to_string());
         // Hardware key codes for the keys that type no character of their own.
         match event.keyCode() {
             123 => self.update(|viewer| viewer.arrow(Direction::Left, extend)),
@@ -1150,18 +1149,14 @@ impl DiskView {
         let window = self.window();
         let title = window
             .as_ref()
-            .map(|window| window.title().to_string())
-            .unwrap_or_default();
+            .map_or_default(|window| window.title().to_string());
         let app = NSApplication::sharedApplication(self.mtm());
-        let key_window = app
-            .keyWindow()
-            .map(|window| {
-                // Without the prefix of the subclass key-value observing makes at run time.
-                let class = window.class().name().to_string_lossy().into_owned();
-                let class = class.trim_start_matches("NSKVONotifying_").to_string();
-                format!("{} ({class})", window.title())
-            })
-            .unwrap_or_default();
+        let key_window = app.keyWindow().map_or_default(|window| {
+            // Without the prefix of the subclass key-value observing makes at run time.
+            let class = window.class().name().to_string_lossy().into_owned();
+            let class = class.trim_start_matches("NSKVONotifying_").to_string();
+            format!("{} ({class})", window.title())
+        });
         let key_window = format!("{key_window}, active {}", app.isActive());
         let lossy = |names: &[::std::ffi::OsString]| {
             names
@@ -1194,8 +1189,7 @@ impl DiskView {
             .collect();
         let cursor = viewer
             .cursor_entry()
-            .map(|row| row_path(&row.path))
-            .unwrap_or_default();
+            .map_or_default(|row| row_path(&row.path));
         let (status, totals) = viewer.status();
         [
             ("title", title),
@@ -1496,8 +1490,7 @@ fn confirmation(files: &[FileToDelete], permanently: bool) -> (String, &'static 
             "“{}”",
             one.path_to_file
                 .last()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|name| name.to_string_lossy().into_owned())
         ),
         many => format!("{} items", DisplayCount(many.len() as u64)),
     };

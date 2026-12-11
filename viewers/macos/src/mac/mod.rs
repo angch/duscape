@@ -184,16 +184,21 @@ pub fn run_with(folder: Option<PathBuf>, scan_options: ScanOptions) {
 
 /// The menu bar. Commands go to the first responder, which is the view; the standard ones
 /// (hide, quit, minimise, full screen) to the application and the window further along.
-#[allow(clippy::too_many_lines)] // quality debt: the AppKit menus, built in one place
 fn menu_bar(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
+    let bar = NSMenu::new(mtm);
+    app_menu(mtm, &bar, app);
+    file_menu(mtm, &bar);
+    edit_menu(mtm, &bar);
+    view_menu(mtm, &bar);
+    window_menu(mtm, &bar, app);
+    bar
+}
+
+/// The application menu: About, the licences, Services, hiding and quitting.
+fn app_menu(mtm: MainThreadMarker, bar: &NSMenu, app: &NSApplication) {
     let command = NSEventModifierFlags::Command;
     let option = NSEventModifierFlags::Option;
-    let control = NSEventModifierFlags::Control;
-    // U+F700 and U+F701 are AppKit's ↑ and ↓ keys; U+0008 is Backspace (⌫).
-    let (up, down, backspace) = ("\u{f700}", "\u{f701}", "\u{7f}");
-
-    let bar = NSMenu::new(mtm);
-    let app_menu = submenu(mtm, &bar, "duscape");
+    let app_menu = submenu(mtm, bar, "duscape");
     add(
         mtm,
         &app_menu,
@@ -242,8 +247,15 @@ fn menu_bar(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
         "q",
         command,
     );
+}
 
-    let file = submenu(mtm, &bar, "File");
+/// File: scanning a folder, opening and revealing the entry in hand, and deleting it.
+fn file_menu(mtm: MainThreadMarker, bar: &NSMenu) {
+    let command = NSEventModifierFlags::Command;
+    let option = NSEventModifierFlags::Option;
+    // U+F700 and U+F701 are AppKit's ↑ and ↓ keys; U+0008 is Backspace (⌫).
+    let (up, down, backspace) = ("\u{f700}", "\u{f701}", "\u{7f}");
+    let file = submenu(mtm, bar, "File");
     add(mtm, &file, "Scan Folder…", sel!(scanFolder:), "o", command);
     separator(mtm, &file);
     add(mtm, &file, "Open", sel!(openSelected:), down, command);
@@ -290,8 +302,13 @@ fn menu_bar(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
         "w",
         command,
     );
+}
 
-    let edit = submenu(mtm, &bar, "Edit");
+/// Edit: copying paths and marking everything.
+fn edit_menu(mtm: MainThreadMarker, bar: &NSMenu) {
+    let command = NSEventModifierFlags::Command;
+    let option = NSEventModifierFlags::Option;
+    let edit = submenu(mtm, bar, "Edit");
     add(mtm, &edit, "Copy Path", sel!(copy:), "c", command);
     add(
         mtm,
@@ -302,8 +319,13 @@ fn menu_bar(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
         command | option,
     );
     add(mtm, &edit, "Mark All", sel!(selectAll:), "a", command);
+}
 
-    let view = submenu(mtm, &bar, "View");
+/// View: the sizes shown, the zoom, rescans, the sidebar and full screen.
+fn view_menu(mtm: MainThreadMarker, bar: &NSMenu) {
+    let command = NSEventModifierFlags::Command;
+    let control = NSEventModifierFlags::Control;
+    let view = submenu(mtm, bar, "View");
     add(
         mtm,
         &view,
@@ -351,8 +373,12 @@ fn menu_bar(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
         "f",
         command | control,
     );
+}
 
-    let window = submenu(mtm, &bar, "Window");
+/// Window: minimise and zoom, and the list of windows AppKit keeps in it.
+fn window_menu(mtm: MainThreadMarker, bar: &NSMenu, app: &NSApplication) {
+    let command = NSEventModifierFlags::Command;
+    let window = submenu(mtm, bar, "Window");
     add(
         mtm,
         &window,
@@ -363,7 +389,6 @@ fn menu_bar(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
     );
     add(mtm, &window, "Zoom", sel!(performZoom:), "", command);
     app.setWindowsMenu(Some(&window));
-    bar
 }
 
 fn submenu(mtm: MainThreadMarker, parent: &NSMenu, title: &str) -> Retained<NSMenu> {

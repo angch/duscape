@@ -33,7 +33,7 @@ fn main() {
         })
         .collect();
     let mut treemap = TreeMap::new(&area);
-    treemap.populate_tiles(files.iter().collect());
+    treemap.populate_tiles(&files.iter().collect::<Vec<_>>());
     for tile in &treemap.tiles {
         println!(
             "{} {} {} {} {}",

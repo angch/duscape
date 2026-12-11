@@ -68,7 +68,7 @@ impl LabelBudget {
     /// For a paint starting now: `in_full`, every label.
     #[must_use]
     pub fn new(in_full: bool) -> Self {
-        LabelBudget {
+        Self {
             hurried: !in_full,
             spent: Cell::new(Duration::ZERO),
             skipped: Cell::new(false),

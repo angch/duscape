@@ -337,8 +337,7 @@ fn written_over(snapshot: &Path, live: &Path, counted: &Mutex<Ranges>) -> u64 {
 fn stream_root(volume: &Path) -> (PathBuf, Vec<(PathBuf, PathBuf)>) {
     if volume == Path::new(DATA_VOLUME) {
         let firmlinks = ::std::fs::read_to_string("/usr/share/firmlinks")
-            .map(|text| parse_firmlinks(&text))
-            .unwrap_or_default();
+            .map_or_default(|text| parse_firmlinks(&text));
         (PathBuf::from("/"), firmlinks)
     } else {
         (volume.to_path_buf(), Vec::new())

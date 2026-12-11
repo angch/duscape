@@ -1,6 +1,6 @@
 use ::std::collections::VecDeque;
 use ::std::ffi::{OsStr, OsString};
-use ::std::path::{Path, PathBuf};
+use ::std::path::Path;
 
 use crate::scan::{EntryMeta, NamedEntry};
 
@@ -22,8 +22,8 @@ impl FileOrFolder {
     /// Both of its sizes.
     pub fn sizes(&self) -> Sizes {
         match self {
-            FileOrFolder::Folder(folder) => folder.sizes,
-            FileOrFolder::File(file) => file.sizes(),
+            Self::Folder(folder) => folder.sizes,
+            Self::File(file) => file.sizes(),
         }
     }
     /// The size of the kind asked for.
@@ -46,8 +46,8 @@ impl SizeKind {
     #[must_use]
     pub fn other(self) -> Self {
         match self {
-            SizeKind::Disk => SizeKind::Apparent,
-            SizeKind::Apparent => SizeKind::Disk,
+            Self::Disk => Self::Apparent,
+            Self::Apparent => Self::Disk,
         }
     }
 }
@@ -60,7 +60,7 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    pub const ZERO: Sizes = Sizes {
+    pub const ZERO: Self = Self {
         disk: 0,
         apparent: 0,
     };
@@ -80,33 +80,33 @@ impl Sizes {
         }
     }
     #[must_use]
-    pub fn saturating_sub(self, other: Sizes) -> Sizes {
-        Sizes::new(
+    pub fn saturating_sub(self, other: Self) -> Self {
+        Self::new(
             self.disk.saturating_sub(other.disk),
             self.apparent.saturating_sub(other.apparent),
         )
     }
     pub fn is_zero(self) -> bool {
-        self == Sizes::ZERO
+        self == Self::ZERO
     }
 }
 
 impl ::std::ops::Add for Sizes {
-    type Output = Sizes;
-    fn add(self, other: Sizes) -> Sizes {
-        Sizes::new(self.disk + other.disk, self.apparent + other.apparent)
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self::new(self.disk + other.disk, self.apparent + other.apparent)
     }
 }
 
 impl ::std::ops::AddAssign for Sizes {
-    fn add_assign(&mut self, other: Sizes) {
+    fn add_assign(&mut self, other: Self) {
         *self = *self + other;
     }
 }
 
 impl ::std::iter::Sum for Sizes {
-    fn sum<I: Iterator<Item = Sizes>>(iter: I) -> Sizes {
-        iter.fold(Sizes::ZERO, |sum, sizes| sum + sizes)
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::ZERO, |sum, sizes| sum + sizes)
     }
 }
 
@@ -134,7 +134,7 @@ impl File {
     #[must_use]
     pub fn new(disk: u64, apparent: u64) -> Self {
         let difference = i128::from(apparent) - i128::from(disk);
-        File(match i32::try_from(difference) {
+        Self(match i32::try_from(difference) {
             Ok(apparent_minus_disk) => FileSizes::Near {
                 disk,
                 apparent_minus_disk,
@@ -425,7 +425,7 @@ impl Folder {
     ///
     /// Sizes and counts add, because each side counted disjoint groups of entries; where both
     /// sides hold a folder of the same name, that folder is merged in turn.
-    pub fn merge_from(&mut self, other: Folder) {
+    pub fn merge_from(&mut self, other: Self) {
         let mut ledger = HardLinks::default();
         let mut remap = Vec::new();
         self.merge_into(other, DirRef::NONE, &mut ledger, &mut remap);
@@ -438,7 +438,7 @@ impl Folder {
     /// carried over.
     pub fn merge_into(
         &mut self,
-        other: Folder,
+        other: Self,
         parent: DirRef,
         ledger: &mut HardLinks,
         remap: &mut [DirRef],
@@ -486,16 +486,16 @@ impl Folder {
         }
     }
 
-    pub fn add_folder(&mut self, path: PathBuf) {
+    pub fn add_folder(&mut self, path: &Path) {
         self.add_entry(
             EntryMeta {
                 is_dir: true,
                 ..EntryMeta::default()
             },
-            path.components().map(|component| component.as_os_str()),
+            path.components().map(std::path::Component::as_os_str),
         );
     }
-    pub fn add_file(&mut self, path: PathBuf, size: u128) {
+    pub fn add_file(&mut self, path: &Path, size: u128) {
         self.add_entry(
             EntryMeta {
                 size: u64::try_from(size).unwrap_or(u64::MAX),
@@ -504,11 +504,11 @@ impl Folder {
                 is_dir: false,
                 ..EntryMeta::default()
             },
-            path.components().map(|component| component.as_os_str()),
+            path.components().map(std::path::Component::as_os_str),
         );
     }
     /// The folder `names` below this one, to change; `None` where the path is not all folders.
-    pub fn folder_at_mut_path(&mut self, names: &[OsString]) -> Option<&mut Folder> {
+    pub fn folder_at_mut_path(&mut self, names: &[OsString]) -> Option<&mut Self> {
         let mut folder = self;
         for name in names {
             folder = match folder.contents.get_mut(name)? {

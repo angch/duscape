@@ -136,7 +136,7 @@ impl Layout {
             }
             None => (CELL_W, CELL_H),
         };
-        Layout {
+        Self {
             bounds: Rect::new(0.0, 0.0, width, height),
             chooser_button: Rect::new(0.0, top, CHOOSER_BUTTON.min(width), PATH_BAR),
             path_bar: Rect::new(

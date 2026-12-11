@@ -6,6 +6,7 @@
 //! Neither waits for the program it starts: a window calls them on its own thread. What is
 //! reported is whether the program could be started; what it then does is the desktop's.
 
+use ::std::fmt::Write as _;
 use ::std::path::Path;
 use ::std::process::{Child, Command, Stdio};
 
@@ -152,7 +153,7 @@ fn file_uri(path: &Path) -> String {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
             uri.push(byte as char);
         } else {
-            uri.push_str(&format!("%{byte:02X}"));
+            let _ = write!(uri, "%{byte:02X}");
         }
     }
     uri

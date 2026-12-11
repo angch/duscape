@@ -130,7 +130,7 @@ mod tests {
     /// `big/` (a 600, b 300, `sub/` (c 50)), `medium.txt` 400.
     fn tree() -> FileTree {
         let root = Path::new("/r");
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         for (path, size, is_dir) in [
             ("big", 0, true),
             ("big/a", 600, false),

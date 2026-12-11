@@ -645,7 +645,7 @@ impl Recording {
         if let Ok(mut count) = RECORDINGS.0.lock() {
             *count += 1;
         }
-        Recording
+        Self
     }
 }
 

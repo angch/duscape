@@ -303,7 +303,7 @@ pub struct Unlisted {
 }
 
 impl Unlisted {
-    pub const ZERO: Unlisted = Unlisted {
+    pub const ZERO: Self = Self {
         size: 0,
         apparent: 0,
         count: 0,
@@ -407,7 +407,7 @@ impl Issues {
     }
 
     /// Another's failures added to these.
-    pub fn merge(&mut self, other: Issues) {
+    pub fn merge(&mut self, other: Self) {
         for (kind, count) in other.kinds {
             self.count(kind, count);
         }
@@ -920,7 +920,11 @@ impl Focus {
 
     /// The folder shown now. Set to what it already is, nothing moves.
     pub fn set(&self, path: Option<PathBuf>) {
-        let mut current = self.inner.path.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self
+            .inner
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != path {
             *current = path;
             self.inner.generation.fetch_add(1, Ordering::Release);
@@ -932,7 +936,7 @@ impl Focus {
         self.inner
             .path
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 

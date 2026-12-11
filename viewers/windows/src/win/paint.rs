@@ -6,6 +6,7 @@
 //! other desktop viewers give them (`tile_color`), so a file's kind looks the same everywhere.
 
 use ::std::cell::Cell;
+use ::std::fmt::Write as _;
 use ::std::mem::{size_of, zeroed};
 use ::std::ptr::{null, null_mut};
 
@@ -104,7 +105,7 @@ impl Fonts {
             label_height -= 1;
         }
         let bold = base.lfWeight.max(FW_SEMIBOLD as i32);
-        Fonts {
+        Self {
             ui: make_font(&base, height, base.lfWeight, None),
             bold: make_font(&base, height, bold, None),
             mono: make_font(&base, height, base.lfWeight, Some(MONO)),
@@ -131,7 +132,7 @@ impl Fonts {
         } else {
             if !font.is_null() {
                 // SAFETY: made by `make_font`, and not selected into any DC between frames.
-                unsafe { DeleteObject(font as _) };
+                unsafe { DeleteObject(font.cast()) };
             }
             let font = make_font(&self.base, height, self.base.lfWeight, Some(MONO));
             self.hex.set((height, font));
@@ -188,12 +189,12 @@ fn line_height(base: &LOGFONTW, height: i32) -> i32 {
     // all-zero is a valid `TEXTMETRICW` for the call to fill.
     unsafe {
         let screen = GetDC(null_mut());
-        let old = SelectObject(screen, font as _);
+        let old = SelectObject(screen, font.cast());
         let mut metrics: TEXTMETRICW = zeroed();
-        let ok = GetTextMetricsW(screen, &mut metrics);
+        let ok = GetTextMetricsW(screen, &raw mut metrics);
         SelectObject(screen, old);
         ReleaseDC(null_mut(), screen);
-        DeleteObject(font as _);
+        DeleteObject(font.cast());
         if ok != 0 { metrics.tmHeight } else { height }
     }
 }
@@ -209,21 +210,21 @@ fn make_font(base: &LOGFONTW, height: i32, weight: i32, face: Option<&str>) -> H
         set_face(&mut font, face);
     }
     // SAFETY: the face name is NUL-terminated within the struct, alive for the call.
-    unsafe { CreateFontIndirectW(&font) }
+    unsafe { CreateFontIndirectW(&raw const font) }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
         // SAFETY: each font was made by `CreateFontW` and is deleted once, deselected by now.
         unsafe {
-            DeleteObject(self.ui as _);
-            DeleteObject(self.bold as _);
-            DeleteObject(self.mono as _);
-            DeleteObject(self.label as _);
-            DeleteObject(self.label_bold as _);
+            DeleteObject(self.ui.cast());
+            DeleteObject(self.bold.cast());
+            DeleteObject(self.mono.cast());
+            DeleteObject(self.label.cast());
+            DeleteObject(self.label_bold.cast());
             let (_, hex) = self.hex.get();
             if !hex.is_null() {
-                DeleteObject(hex as _);
+                DeleteObject(hex.cast());
             }
         }
     }
@@ -276,7 +277,7 @@ impl Canvas {
         }
         let mut dots = SIZE { cx: 0, cy: 0 };
         // SAFETY: `ELLIPSIS` and `dots` are alive for the call, the length is one.
-        unsafe { GetTextExtentPoint32W(self.dc, &ELLIPSIS, 1, &mut dots) };
+        unsafe { GetTextExtentPoint32W(self.dc, &ELLIPSIS, 1, &raw mut dots) };
         self.ellipsis.set((font, dots.cx));
         dots.cx
     }
@@ -358,9 +359,9 @@ impl Canvas {
                 wide.as_ptr(),
                 len,
                 room,
-                &mut fit,
+                &raw mut fit,
                 ends.as_mut_ptr(),
-                &mut size,
+                &raw mut size,
             );
             if fit < len {
                 // What fits beside an ellipsis, then the ellipsis, not splitting a pair.
@@ -385,7 +386,7 @@ impl Canvas {
                 x,
                 y,
                 ETO_CLIPPED,
-                &area,
+                &raw const area,
                 wide.as_ptr(),
                 u32::try_from(wide.len()).unwrap_or(u32::MAX),
                 null(),
@@ -397,7 +398,7 @@ impl Canvas {
         if self.font.get() != font {
             // SAFETY: the font is alive for the paint (the window's `Fonts`); the DC's first
             // font is put back before the DC is deleted.
-            unsafe { SelectObject(self.dc, font as _) };
+            unsafe { SelectObject(self.dc, font.cast()) };
             self.font.set(font);
         }
     }
@@ -416,7 +417,7 @@ impl Canvas {
                 self.dc,
                 wide.as_ptr(),
                 i32::try_from(wide.len()).unwrap_or(i32::MAX),
-                &mut size,
+                &raw mut size,
             );
         }
         f64::from(size.cx) / self.scale
@@ -469,15 +470,22 @@ impl BackBuffer {
                 ..::std::mem::zeroed()
             };
             let mut bits = null_mut();
-            let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let bitmap = CreateDIBSection(
+                screen,
+                &raw const info,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                null_mut(),
+                0,
+            );
             if bitmap.is_null() || bits.is_null() {
                 DeleteDC(dc);
                 return None;
             }
-            let old_bitmap = SelectObject(dc, bitmap as _);
+            let old_bitmap = SelectObject(dc, bitmap.cast());
             SetBkMode(dc, TRANSPARENT as i32);
             let first_font = GetCurrentObject(dc, OBJ_FONT as u32);
-            Some(BackBuffer {
+            Some(Self {
                 dc,
                 bitmap,
                 old_bitmap,
@@ -497,7 +505,7 @@ impl Drop for BackBuffer {
         unsafe {
             SelectObject(self.dc, self.first_font);
             SelectObject(self.dc, self.old_bitmap);
-            DeleteObject(self.bitmap as _);
+            DeleteObject(self.bitmap.cast());
             DeleteDC(self.dc);
         }
     }
@@ -516,7 +524,7 @@ pub fn paint(
     // alive for the paint, and drawn into only here.
     unsafe {
         let mut ps: PAINTSTRUCT = ::std::mem::zeroed();
-        let screen = BeginPaint(hwnd, &mut ps);
+        let screen = BeginPaint(hwnd, &raw mut ps);
         let client = client_rect(hwnd);
         let (width, height) = (
             (client.right - client.left).max(1),
@@ -531,7 +539,7 @@ pub fn paint(
             *back = BackBuffer::new(screen, width, height);
         }
         let Some(back) = back.as_ref() else {
-            EndPaint(hwnd, &ps);
+            EndPaint(hwnd, &raw const ps);
             return (Vec::new(), true);
         };
         let dc = back.dc;
@@ -556,7 +564,7 @@ pub fn paint(
             let rows = draw_chooser(&canvas, window, layout.bounds, chooser);
             GdiFlush();
             BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-            EndPaint(hwnd, &ps);
+            EndPaint(hwnd, &raw const ps);
             return (rows, true);
         }
         draw_treemap(&canvas, window, layout);
@@ -584,7 +592,7 @@ pub fn paint(
 
         GdiFlush();
         BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-        EndPaint(hwnd, &ps);
+        EndPaint(hwnd, &raw const ps);
         (crumbs, canvas.labels.complete())
     }
 }
@@ -925,9 +933,11 @@ fn draw_preview(canvas: &Canvas, window: &Window, info: Rect) {
         if entry.file_type == FileType::Folder {
             words.push('\\');
         }
-        words.push_str(&format!(" · {}", DisplaySize(entry.size as f64)));
+        let _ = write!(words, " · {}", DisplaySize(entry.size as f64));
         match &viewer.preview {
-            Preview::Picture(description) => words.push_str(&format!(" · {description}")),
+            Preview::Picture(description) => {
+                let _ = write!(words, " · {description}");
+            }
             Preview::Hex { .. } => words.push_str(" · binary"),
             _ => {}
         }
@@ -1054,7 +1064,7 @@ fn draw_picture(canvas: &Canvas, picture: &crate::preview::Picture, body: Rect) 
             0,
             picture.height,
             picture.bgra.as_ptr().cast(),
-            &info,
+            &raw const info,
             DIB_RGB_COLORS,
         );
     }

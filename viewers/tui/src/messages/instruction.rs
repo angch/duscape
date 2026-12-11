@@ -39,7 +39,7 @@ pub enum Instruction {
     Tick,
 }
 
-pub fn handle_instructions<B>(app: &mut App<B>, receiver: Receiver<Instruction>)
+pub fn handle_instructions<B>(app: &mut App<B>, receiver: &Receiver<Instruction>)
 where
     B: Backend,
 {
@@ -98,26 +98,26 @@ where
                 app.note_input();
                 match &app.ui_mode {
                     UiMode::Loading => {
-                        handle_keypress_loading_mode(evt, app);
+                        handle_keypress_loading_mode(&evt, app);
                     }
                     UiMode::Normal => {
-                        handle_keypress_normal_mode(evt, app);
+                        handle_keypress_normal_mode(&evt, app);
                     }
                     UiMode::ScreenTooSmall => {
-                        handle_keypress_screen_too_small(evt, app);
+                        handle_keypress_screen_too_small(&evt, app);
                     }
                     UiMode::DeleteFiles(files) => {
                         let files = files.clone();
-                        handle_keypress_delete_file_mode(evt, app, files);
+                        handle_keypress_delete_file_mode(&evt, app, &files);
                     }
                     UiMode::ErrorMessage(_) => {
-                        handle_keypress_error_message(evt, app);
+                        handle_keypress_error_message(&evt, app);
                     }
                     UiMode::Exiting { app_loaded: _ } => {
-                        handle_keypress_exiting_mode(evt, app);
+                        handle_keypress_exiting_mode(&evt, app);
                     }
                     UiMode::WarningMessage(_) => {
-                        handle_keypress_warning_message(evt, app);
+                        handle_keypress_warning_message(&evt, app);
                     }
                 }
                 if !app.is_running {

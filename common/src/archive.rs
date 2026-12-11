@@ -74,7 +74,7 @@ impl Member {
     #[doc(hidden)]
     #[must_use]
     pub fn for_test(path: &[&str], compressed: u64, is_dir: bool) -> Self {
-        Member {
+        Self {
             path: path.iter().map(|name| (*name).to_string()).collect(),
             compressed,
             uncompressed: compressed,
@@ -311,9 +311,6 @@ fn member_path(text: &str) -> Option<Vec<String>> {
 /// An entry's name as text: UTF-8 where the archive says so (or the bytes are), else the
 /// IBM PC's code page 437, which zip names were in before.
 fn name_text(name: &[u8], utf8: bool) -> String {
-    if utf8 || ::std::str::from_utf8(name).is_ok() {
-        return String::from_utf8_lossy(name).into_owned();
-    }
     /// Code page 437's upper half, 0x80 up, one `char` a byte: a table, not a string
     /// decoded on every call (and a proof over it would unwind the decoding 128 times).
     const HIGH: [char; 128] = [
@@ -326,6 +323,9 @@ fn name_text(name: &[u8], utf8: bool) -> String {
         '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
         '■', '\u{a0}',
     ];
+    if utf8 || ::std::str::from_utf8(name).is_ok() {
+        return String::from_utf8_lossy(name).into_owned();
+    }
     name.iter()
         .map(|&byte| {
             if byte < 0x80 {

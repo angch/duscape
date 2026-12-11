@@ -16,9 +16,9 @@ pub struct DirRef(pub(crate) u32);
 
 impl DirRef {
     /// No directory: a folder the ledger has not been told about yet.
-    pub const NONE: DirRef = DirRef(u32::MAX);
+    pub const NONE: Self = Self(u32::MAX);
     /// The scan root.
-    pub const ROOT: DirRef = DirRef(0);
+    pub const ROOT: Self = Self(0);
 }
 
 struct Dir {
@@ -69,41 +69,41 @@ enum Dirs {
 
 impl Dirs {
     fn one(dir: DirRef) -> Self {
-        Dirs::Few(1, [dir, DirRef::NONE, DirRef::NONE])
+        Self::Few(1, [dir, DirRef::NONE, DirRef::NONE])
     }
 
     fn len(&self) -> usize {
         match self {
-            Dirs::Few(count, _) => *count as usize,
-            Dirs::Many(dirs) => dirs.len(),
+            Self::Few(count, _) => *count as usize,
+            Self::Many(dirs) => dirs.len(),
         }
     }
 
     fn as_slice(&self) -> &[DirRef] {
         match self {
-            Dirs::Few(count, dirs) => &dirs[..*count as usize],
-            Dirs::Many(dirs) => dirs,
+            Self::Few(count, dirs) => &dirs[..*count as usize],
+            Self::Many(dirs) => dirs,
         }
     }
 
     fn push(&mut self, dir: DirRef) {
         match self {
-            Dirs::Few(count, dirs) if (*count as usize) < dirs.len() => {
+            Self::Few(count, dirs) if (*count as usize) < dirs.len() => {
                 dirs[*count as usize] = dir;
                 *count += 1;
             }
-            Dirs::Few(count, dirs) => {
+            Self::Few(count, dirs) => {
                 let mut many = dirs[..*count as usize].to_vec();
                 many.push(dir);
-                *self = Dirs::Many(Box::new(many));
+                *self = Self::Many(Box::new(many));
             }
-            Dirs::Many(dirs) => dirs.push(dir),
+            Self::Many(dirs) => dirs.push(dir),
         }
     }
 
     fn take(&mut self) -> Vec<DirRef> {
         let taken = self.as_slice().to_vec();
-        *self = Dirs::Few(0, [DirRef::NONE; 3]);
+        *self = Self::Few(0, [DirRef::NONE; 3]);
         taken
     }
 }

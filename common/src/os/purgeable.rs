@@ -40,12 +40,12 @@ unsafe impl Sync for Api {}
 const SINT64: isize = 4;
 
 impl Api {
-    fn load() -> Option<&'static Api> {
+    fn load() -> Option<&'static Self> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
-        API.get_or_init(Api::open).as_ref()
+        API.get_or_init(Self::open).as_ref()
     }
 
-    fn open() -> Option<Api> {
+    fn open() -> Option<Self> {
         let path = c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
         // SAFETY: a NUL-terminated path; dlopen returns null on failure.
         let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
@@ -63,7 +63,7 @@ impl Api {
         // SAFETY: each symbol is CoreFoundation's, with the signature `CFURL.h` and
         // `CFNumber.h` declare, and a function pointer transmutes from the address dlsym gave.
         unsafe {
-            Some(Api {
+            Some(Self {
                 url_from_path: ::std::mem::transmute::<*mut c_void, UrlFromPath>(sym(
                     c"CFURLCreateFromFileSystemRepresentation",
                 )?),

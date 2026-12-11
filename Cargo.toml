@@ -24,6 +24,43 @@ panic = "abort"
 [workspace.lints.clippy]
 too_many_lines = "warn"
 cognitive_complexity = "warn"
+# The pedantic lints kept on, chosen on 2026-12-11 from a sweep of the whole set (`-W
+# clippy::pedantic -W clippy::nursery`, ~1900 warnings): each of these is a habit a reader
+# trips on or a cost that adds up, and none is a matter of taste that would make the code
+# read worse. Left off, with the reason: `cast_*` (300 casts, nearly all screen coordinates:
+# audit by hand where a size from the disk meets a 32-bit `usize`, see
+# `docs/probes/cross-arch-tests.sh`), `missing_const_for_fn` (a `const` is a promise to
+# callers, not made by accident), `option_if_let_else` and `single_match_else` (the plain
+# form often reads better), `struct_excessive_bools` (the flags are options a user set, one
+# each), `too_long_first_doc_paragraph` (the docs say what a thing is in a paragraph),
+# `needless_collect` (it takes a `Vec` of thread handles collected before any is joined for
+# needless), `or_fun_call` (`unwrap_or(Path::new("."))` costs nothing), `large_stack_arrays`
+# (the walker's 64 KiB listing buffer is on a worker's stack by design).
+uninlined_format_args = "warn"
+format_push_string = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+needless_pass_by_value = "warn"
+needless_pass_by_ref_mut = "warn"
+manual_midpoint = "warn"
+derive_partial_eq_without_eq = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+semicolon_if_nothing_returned = "warn"
+use_self = "warn"
+unnecessary_wraps = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+unnecessary_semicolon = "warn"
+manual_let_else = "warn"
+unreadable_literal = "warn"
+needless_raw_string_hashes = "warn"
+cast_lossless = "warn"
+ptr_as_ptr = "warn"
+borrow_as_ptr = "warn"
+items_after_statements = "warn"
+inconsistent_struct_constructor = "warn"
+manual_string_new = "warn"
 
 # `cfg(kani)` is the Kani model checker's (`make verify`, docs/verification.md): the proof
 # harnesses are compiled only under it.

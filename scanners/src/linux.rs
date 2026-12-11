@@ -227,8 +227,89 @@ struct Inspected {
     loops_to: Option<PathBuf>,
 }
 
+/// Whether the walk goes down into the directory `name` of `job`, and the job that walks it:
+/// the one decision the walk makes at a mount point. `(None, Some(ancestor))` is a mount of
+/// a directory inside itself; `(None, None)` a bind mount's duplicate, a snapshot left out,
+/// a pseudo or network filesystem, or `-x`'s boundary.
+fn descend_into(
+    dir: BorrowedFd<'_>,
+    name: &::std::ffi::CStr,
+    job: &Job,
+    options: &ScanOptions,
+    scan_device: u64,
+    shared: &Shared,
+    stat: &::rustix::fs::Statx,
+) -> (Option<Job>, Option<PathBuf>) {
+    let device = device_of(stat);
+    let path = job.path.join(OsStr::from_bytes(name.to_bytes()));
+    // A mount root showing a directory the walk reaches anyway — a bind mount of a folder
+    // inside the scan, or a second mount of a filesystem already in it — is left empty:
+    // same `st_dev`, often, so nothing below would notice the files were seen already.
+    let (mount_root, mount_id) = mount_of(stat, || shared.mounted_at(&path));
+    let duplicate = mount_root && {
+        mounts::reached_elsewhere(
+            shared.mount_table(),
+            mount_id,
+            &path,
+            &shared.root,
+            |path| {
+                statx(
+                    rustix::fs::CWD,
+                    path.as_os_str(),
+                    AtFlags::NO_AUTOMOUNT,
+                    StatxFlags::INO,
+                )
+                .is_ok_and(|other| device_of(&other) == device && other.stx_ino == stat.stx_ino)
+            },
+        )
+    };
+    // A different device means this entry is a mount point, and the only point at which
+    // the walk has a decision to make. Everything below it is on one filesystem, already
+    // judged, so the `statfs` costs one call per mount rather than one per directory.
+    let crossing = device != job.device;
+    let (allowed, reflinks, extent_space, compressed_sizes, dirblocks, btrfs) = if crossing {
+        let kind = filesystem::classify_with(&path, shared.mount_table());
+        let same_filesystem = same_filesystem(device, &kind, scan_device, shared.root_space);
+        (
+            (!options.one_file_system || same_filesystem) && !kind.pseudo && !kind.network,
+            kind.reflinks,
+            kind.extent_space.unwrap_or(device),
+            kind.compressed_sizes,
+            kind.ext.then(|| shared.device_for(device)).flatten(),
+            kind.btrfs,
+        )
+    } else {
+        (
+            true,
+            job.reflinks,
+            job.extent_space,
+            job.compressed_sizes,
+            job.dirblocks.clone(),
+            false,
+        )
+    };
+    // A mount of a directory inside itself, or of one above the scan: walked, it would hold
+    // itself again, and again. Only a mount can do this — Linux has no directory hard links —
+    // so the ancestors are asked only at a mount root or a crossing, which is rare.
+    let loops_to = (mount_root || crossing)
+        .then(|| loops_back(&path, device, stat.stx_ino))
+        .flatten();
+    let snapshot = btrfs::snapshot_left_out(options.snapshots, btrfs, stat.stx_ino, || {
+        btrfs::subvolume::is_read_only(dir, name)
+    });
+    let child = (allowed && !duplicate && !snapshot && loops_to.is_none()).then(|| Job {
+        path: Arc::from(path.as_path()),
+        depth: job.depth + 1,
+        device,
+        reflinks,
+        extent_space,
+        compressed_sizes,
+        dirblocks,
+    });
+    (child, loops_to)
+}
+
 /// One entry of a listing: `statx` and everything decided from it.
-#[allow(clippy::too_many_lines)] // quality debt: the Linux walker's directory read
 fn inspect(
     dir: BorrowedFd<'_>,
     name: &::std::ffi::CStr,
@@ -291,77 +372,11 @@ fn inspect(
         && stat.stx_size > 2048
         && stat.stx_nlink == 1;
 
-    let mut child = None;
-    let mut loops_to = None;
-    if is_dir && descend {
-        let path = job.path.join(OsStr::from_bytes(name.to_bytes()));
-        // A mount root showing a directory the walk reaches anyway — a bind mount of a folder
-        // inside the scan, or a second mount of a filesystem already in it — is left empty:
-        // same `st_dev`, often, so nothing below would notice the files were seen already.
-        let (mount_root, mount_id) = mount_of(&stat, || shared.mounted_at(&path));
-        let duplicate = mount_root && {
-            mounts::reached_elsewhere(
-                shared.mount_table(),
-                mount_id,
-                &path,
-                &shared.root,
-                |path| {
-                    statx(
-                        rustix::fs::CWD,
-                        path.as_os_str(),
-                        AtFlags::NO_AUTOMOUNT,
-                        StatxFlags::INO,
-                    )
-                    .is_ok_and(|other| device_of(&other) == device && other.stx_ino == stat.stx_ino)
-                },
-            )
-        };
-        // A different device means this entry is a mount point, and the only point at which
-        // the walk has a decision to make. Everything below it is on one filesystem, already
-        // judged, so the `statfs` costs one call per mount rather than one per directory.
-        let crossing = device != job.device;
-        let (allowed, reflinks, extent_space, compressed_sizes, dirblocks, btrfs) = if crossing {
-            let kind = filesystem::classify_with(&path, shared.mount_table());
-            let same_filesystem = same_filesystem(device, &kind, scan_device, shared.root_space);
-            (
-                (!options.one_file_system || same_filesystem) && !kind.pseudo && !kind.network,
-                kind.reflinks,
-                kind.extent_space.unwrap_or(device),
-                kind.compressed_sizes,
-                kind.ext.then(|| shared.device_for(device)).flatten(),
-                kind.btrfs,
-            )
-        } else {
-            (
-                true,
-                job.reflinks,
-                job.extent_space,
-                job.compressed_sizes,
-                job.dirblocks.clone(),
-                false,
-            )
-        };
-        // A mount of a directory inside itself, or of one above the scan: walked, it would hold
-        // itself again, and again. Only a mount can do this — Linux has no directory hard links —
-        // so the ancestors are asked only at a mount root or a crossing, which is rare.
-        loops_to = (mount_root || crossing)
-            .then(|| loops_back(&path, device, stat.stx_ino))
-            .flatten();
-        let snapshot = btrfs::snapshot_left_out(options.snapshots, btrfs, stat.stx_ino, || {
-            btrfs::subvolume::is_read_only(dir, name)
-        });
-        if allowed && !duplicate && !snapshot && loops_to.is_none() {
-            child = Some(Job {
-                path: Arc::from(path.as_path()),
-                depth: job.depth + 1,
-                device,
-                reflinks,
-                extent_space,
-                compressed_sizes,
-                dirblocks,
-            });
-        }
-    }
+    let (child, loops_to) = if is_dir && descend {
+        descend_into(dir, name, job, options, scan_device, shared, &stat)
+    } else {
+        (None, None)
+    };
 
     Ok(Inspected {
         meta: EntryMeta {
@@ -396,7 +411,6 @@ struct Listed {
 const STAT_SHARED_ABOVE: usize = 2048;
 const STAT_CHUNK: usize = 1024;
 
-#[allow(clippy::too_many_lines)] // quality debt: the Linux walker's entry loop
 fn read_directory(
     job: &Job,
     options: &ScanOptions,
@@ -430,48 +444,7 @@ fn read_directory(
     }
 
     let descend = options.max_depth.is_none_or(|max| job.depth + 1 < max);
-    let mut buffer = [MaybeUninit::<u8>::uninit(); 64 * 1024];
-    let mut reader = RawDir::new(&dir, &mut buffer);
-
-    // The whole listing first, then the stats, in inode order. ext4 and XFS hand back a
-    // directory in name-hash order, which is uncorrelated with where the inodes sit on disk;
-    // sorted by `d_ino` — which `getdents64` returns for free — the inode table is read forwards,
-    // so the kernel's inode readahead (32 blocks on ext4) is used rather than wasted. Warm it
-    // changes nothing; cold it was 8% of a scan of 375k entries on an SSD, and a spinning disk
-    // has far more to gain from a seek order than that. The names are copied into one arena
-    // with their NULs, since `RawDir` reuses its buffer.
-    let mut arena: Vec<u8> = Vec::new();
-    let mut listed: Vec<Listed> = Vec::new();
-    while let Some(entry) = reader.next() {
-        let entry = match entry {
-            Ok(entry) => entry,
-            // A signal arriving mid-call is the one readdir error that is not about the directory.
-            // It matters here: the TUI resizes on `SIGWINCH` while a scan is running, and treating
-            // that as a dead directory would silently drop the rest of it and its whole subtree.
-            Err(::rustix::io::Errno::INTR) => continue,
-            Err(error) => {
-                // Otherwise stop reading this directory rather than asking again. A `getdents64`
-                // error is a property of the descriptor, not of one entry, so it is still there on
-                // the next call: `/proc/<pid>/net` for a process that has since died returns
-                // `EINVAL` every time, and retrying it is an infinite loop. `std`'s `ReadDir` ends
-                // on the first error too.
-                directory.fail("list", None, ::std::io::Error::from(error));
-                break;
-            }
-        };
-        let name = entry.file_name();
-        if name == c"." || name == c".." {
-            continue;
-        }
-        let bytes = name.to_bytes_with_nul();
-        listed.push(Listed {
-            ino: entry.ino(),
-            offset: u32::try_from(arena.len()).expect("a directory's names fit in 4 GiB"),
-            len: u32::try_from(bytes.len()).expect("a name fits in 4 GiB"),
-        });
-        arena.extend_from_slice(bytes);
-    }
-    listed.sort_unstable_by_key(|l| l.ino);
+    let (arena, listed) = list(dir.as_fd(), &mut directory);
 
     let name_of = |l: &Listed| -> &::std::ffi::CStr {
         let start = l.offset as usize;
@@ -521,63 +494,14 @@ fn read_directory(
             descend,
         )
     };
-    let mut keep =
-        |directory: &mut DirEntries, l: &Listed, found: Result<Inspected, ::rustix::io::Errno>| {
-            let found = match found {
-                Ok(found) => found,
-                Err(error) => {
-                    // A file that vanished between the readdir and the stat, or one whose parent we
-                    // may list but not interrogate. Counted, not guessed at.
-                    let name = OsStr::from_bytes(name_of(l).to_bytes());
-                    directory.fail("stat", Some(name), ::std::io::Error::from(error));
-                    return;
-                }
-            };
-            // A share's snapshots, seen over the network: listed, not entered.
-            let name = OsStr::from_bytes(name_of(l).to_bytes());
-            let left_out = directory.leave_out(name, found.child.is_some(), options.snapshots);
-            if !left_out && let Some(child) = found.child {
-                children.push(child);
-            }
-            if let Some(ancestor) = &found.loops_to {
-                directory.note(
-                    "loop",
-                    Some(name),
-                    format!(
-                        "a mount of {} inside itself; not walked again",
-                        ancestor.display()
-                    ),
-                );
-            }
-            if found.later {
-                directory
-                    .later
-                    .push(u32::try_from(directory.len()).unwrap_or(u32::MAX));
-            }
-            directory.push(name, found.meta);
-        };
+    let mut keep = |directory: &mut DirEntries, l: &Listed, found| {
+        let name = OsStr::from_bytes(name_of(l).to_bytes());
+        keep(directory, &mut children, name, found, options.snapshots);
+    };
 
     let helpers = (listed.len() / STAT_CHUNK).min(shared.threads);
     if listed.len() >= STAT_SHARED_ABOVE && helpers > 1 {
-        // This worker takes the first chunk itself; the helpers take the rest, and hand their
-        // findings back in listing order so the packed directory comes out the same either way.
-        let chunk = listed.len().div_ceil(helpers);
-        let found: Vec<Vec<Result<Inspected, ::rustix::io::Errno>>> =
-            ::std::thread::scope(|scope| {
-                let mut chunks = listed.chunks(chunk);
-                let first = chunks.next().unwrap_or(&[]);
-                let handles: Vec<_> = chunks
-                    .map(|part| scope.spawn(move || part.iter().map(look).collect::<Vec<_>>()))
-                    .collect();
-                let mut all = vec![first.iter().map(look).collect::<Vec<_>>()];
-                all.extend(handles.into_iter().map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| ::std::panic::resume_unwind(panic))
-                }));
-                all
-            });
-        for (l, found) in listed.iter().zip(found.into_iter().flatten()) {
+        for (l, found) in listed.iter().zip(inspect_shared(&listed, helpers, look)) {
             keep(&mut directory, l, found);
         }
     } else {
@@ -588,6 +512,119 @@ fn read_directory(
 
     directory.shrink();
     (directory, children)
+}
+
+/// The whole listing of `dir`, before any entry is looked at, in inode order. ext4 and XFS
+/// hand back a directory in name-hash order, which is uncorrelated with where the inodes sit
+/// on disk; sorted by `d_ino` — which `getdents64` returns for free — the inode table is read
+/// forwards, so the kernel's inode readahead (32 blocks on ext4) is used rather than wasted.
+/// Warm it changes nothing; cold it was 8% of a scan of 375k entries on an SSD, and a spinning
+/// disk has far more to gain from a seek order than that. The names are copied into one arena
+/// with their NULs, since `RawDir` reuses its buffer; a listing error is counted in
+/// `directory` and ends the listing.
+fn list(dir: BorrowedFd<'_>, directory: &mut DirEntries) -> (Vec<u8>, Vec<Listed>) {
+    let mut buffer = [MaybeUninit::<u8>::uninit(); 64 * 1024];
+    let mut reader = RawDir::new(dir, &mut buffer);
+    let mut arena: Vec<u8> = Vec::new();
+    let mut listed: Vec<Listed> = Vec::new();
+    while let Some(entry) = reader.next() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // A signal arriving mid-call is the one readdir error that is not about the directory.
+            // It matters here: the TUI resizes on `SIGWINCH` while a scan is running, and treating
+            // that as a dead directory would silently drop the rest of it and its whole subtree.
+            Err(::rustix::io::Errno::INTR) => continue,
+            Err(error) => {
+                // Otherwise stop reading this directory rather than asking again. A `getdents64`
+                // error is a property of the descriptor, not of one entry, so it is still there on
+                // the next call: `/proc/<pid>/net` for a process that has since died returns
+                // `EINVAL` every time, and retrying it is an infinite loop. `std`'s `ReadDir` ends
+                // on the first error too.
+                directory.fail("list", None, ::std::io::Error::from(error));
+                break;
+            }
+        };
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let bytes = name.to_bytes_with_nul();
+        listed.push(Listed {
+            ino: entry.ino(),
+            offset: u32::try_from(arena.len()).expect("a directory's names fit in 4 GiB"),
+            len: u32::try_from(bytes.len()).expect("a name fits in 4 GiB"),
+        });
+        arena.extend_from_slice(bytes);
+    }
+    listed.sort_unstable_by_key(|l| l.ino);
+    (arena, listed)
+}
+
+/// What `inspect` found of the entry `name`, put into `directory`: its metadata, the job for
+/// it among `children` if it is a folder the walk goes into, and a note of why it does not.
+fn keep(
+    directory: &mut DirEntries,
+    children: &mut Vec<Job>,
+    name: &OsStr,
+    found: Result<Inspected, ::rustix::io::Errno>,
+    snapshots: bool,
+) {
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            // A file that vanished between the readdir and the stat, or one whose parent we
+            // may list but not interrogate. Counted, not guessed at.
+            directory.fail("stat", Some(name), ::std::io::Error::from(error));
+            return;
+        }
+    };
+    // A share's snapshots, seen over the network: listed, not entered.
+    let left_out = directory.leave_out(name, found.child.is_some(), snapshots);
+    if !left_out && let Some(child) = found.child {
+        children.push(child);
+    }
+    if let Some(ancestor) = &found.loops_to {
+        directory.note(
+            "loop",
+            Some(name),
+            format!(
+                "a mount of {} inside itself; not walked again",
+                ancestor.display()
+            ),
+        );
+    }
+    if found.later {
+        directory
+            .later
+            .push(u32::try_from(directory.len()).unwrap_or(u32::MAX));
+    }
+    directory.push(name, found.meta);
+}
+
+/// `look` at every listed entry on `helpers` threads: this worker takes the first chunk
+/// itself and the helpers the rest, and the findings come back in listing order, so the packed
+/// directory comes out the same as looked at one by one.
+fn inspect_shared<'a, T: Send>(
+    listed: &'a [Listed],
+    helpers: usize,
+    look: impl Fn(&'a Listed) -> T + Sync,
+) -> impl Iterator<Item = T> {
+    let chunk = listed.len().div_ceil(helpers);
+    let found: Vec<Vec<T>> = ::std::thread::scope(|scope| {
+        let mut chunks = listed.chunks(chunk);
+        let first = chunks.next().unwrap_or(&[]);
+        let handles: Vec<_> = chunks
+            .map(|part| scope.spawn(|| part.iter().map(&look).collect::<Vec<_>>()))
+            .collect();
+        let mut all = vec![first.iter().map(&look).collect::<Vec<_>>()];
+        all.extend(handles.into_iter().map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|panic| ::std::panic::resume_unwind(panic))
+        }));
+        all
+    });
+    found.into_iter().flatten()
 }
 
 pub(crate) use reflink::shared_identity;
@@ -648,8 +685,7 @@ pub fn walk_linux(root: &Path, threads: usize, options: ScanOptions, focus: &Foc
         AtFlags::NO_AUTOMOUNT,
         StatxFlags::BASIC_STATS,
     )
-    .map(|stat| device_of(&stat))
-    .unwrap_or_default();
+    .map_or_default(|stat| device_of(&stat));
 
     let threads = threads.max(1);
     let root_kind = filesystem::classify(&root);
@@ -698,7 +734,7 @@ pub fn walk_linux(root: &Path, threads: usize, options: ScanOptions, focus: &Foc
             let shared = Arc::clone(&shared);
             let sender = sender.clone();
             ::std::thread::spawn(move || {
-                worker(&shared, &sender, options, scan_device, donate_below)
+                worker(&shared, &sender, options, scan_device, donate_below);
             })
         })
         .collect();

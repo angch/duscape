@@ -9,7 +9,7 @@ fn path_error_flashes_title_then_resets() {
     let (event_tx, event_rx) = mpsc::sync_channel(1);
     let (instruction_tx, instruction_rx) = mpsc::sync_channel(16);
 
-    let worker = thread::spawn(move || handle_events(event_rx, instruction_tx));
+    let worker = thread::spawn(move || handle_events(&event_rx, &instruction_tx));
 
     event_tx.send(Event::PathError).expect("send path error");
     thread::sleep(Duration::from_millis(600));

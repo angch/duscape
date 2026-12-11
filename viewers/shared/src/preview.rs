@@ -75,7 +75,7 @@ impl Previewer {
             .ok();
         #[cfg(not(feature = "shuttle"))]
         drop(thread);
-        Previewer {
+        Self {
             requests,
             #[cfg(feature = "shuttle")]
             thread,

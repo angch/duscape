@@ -70,7 +70,7 @@ struct Chrome {
 
 impl Chrome {
     fn of(ui_mode: &UiMode) -> Self {
-        Chrome {
+        Self {
             scanning: matches!(
                 ui_mode,
                 UiMode::Loading | UiMode::WarningMessage(_) | UiMode::Exiting { app_loaded: false }
@@ -193,7 +193,7 @@ where
         let mut terminal = Terminal::new(terminal_backend).expect("failed to create terminal");
         terminal.clear().expect("failed to clear terminal");
         terminal.hide_cursor().expect("failed to hide cursor");
-        Display {
+        Self {
             terminal,
             cell_pixels: DEFAULT_CELL_PIXELS,
             nested: None,
@@ -234,7 +234,7 @@ where
     }
     pub fn render(
         &mut self,
-        file_tree: &mut FileTree,
+        file_tree: &FileTree,
         board: &mut Board,
         ui_mode: &UiMode,
         ui_effects: &UiEffects,

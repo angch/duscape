@@ -131,7 +131,7 @@ pub struct Walked {
 }
 
 impl Walked {
-    fn add(&mut self, other: &Walked) {
+    fn add(&mut self, other: &Self) {
         self.folders += other.folders;
         self.compared += other.compared;
         self.kept += other.kept;
@@ -409,8 +409,7 @@ impl Walk<'_> {
         // moved anywhere, and is asked by id.
         let here: HashSet<u64> = live
             .and_then(|live| (self.lookups.list)(live).ok())
-            .map(|live| live.iter().map(|(_, meta)| meta.inode).collect())
-            .unwrap_or_default();
+            .map_or_default(|live| live.iter().map(|(_, meta)| meta.inode).collect());
         let mut kept = DirEntries::new(Arc::from(self.into.join(&job.relative)));
         for (name, meta) in listing.iter() {
             if meta.is_dir {

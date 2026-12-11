@@ -59,6 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Code, not behaviour: the desktop viewers' shared `Viewer` is one file a concern
+  (`viewers/shared/src/state/`: the layout passes, the list, the marks, the pointer, moving
+  through the tree, a delete, the scan and rescans, the words), and every function that had
+  grown past clippy's size limits is split at its seams — the Linux walker's listing, its
+  descent decision and its shared stats; the ext4 device walk's phases; the Windows
+  listing's entry decode; the X11 window's properties; the AppKit menus; the terminal's
+  title and side panel — so the quality-debt register is empty. A stricter clippy set is on
+  for every crate (`[workspace.lints]`, with why), and the code meets it on every target. No
+  minimum Rust version is declared, and the code now uses `Option::map_or_default`: building
+  it takes a current stable toolchain.
 - The live treemap during a scan moves at the window's frame rate: on Windows about 56 updates
   a second on a warm scan, where it was 3–8 (the view laid out every 4,096 entries, 100 ms
   after the batch). The elevated whole-volume scan's running totals go every frame rather than

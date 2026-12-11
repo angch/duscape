@@ -141,6 +141,7 @@ fn is_plain_powershell(c: char) -> bool {
 /// any that arrive anyway are written as `` `u{…} `` inside a double-quoted string, the only
 /// PowerShell form that can express them.
 pub fn quote_powershell(text: &str) -> String {
+    use ::std::fmt::Write as _;
     if text.is_empty() {
         return "''".to_string();
     }
@@ -154,7 +155,7 @@ pub fn quote_powershell(text: &str) -> String {
                     quoted.push(c);
                 }
                 c if c.is_control() || is_invisible(c) => {
-                    quoted.push_str(&format!("`u{{{:X}}}", c as u32));
+                    let _ = write!(quoted, "`u{{{:X}}}", c as u32);
                 }
                 c => quoted.push(c),
             }
@@ -243,8 +244,8 @@ impl PathKind {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            PathKind::Relative => "relative",
-            PathKind::Absolute => "absolute",
+            Self::Relative => "relative",
+            Self::Absolute => "absolute",
         }
     }
 }

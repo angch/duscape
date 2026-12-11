@@ -67,7 +67,7 @@ impl Wanted {
             .remove(path);
     }
 
-    /// End the pass: every worker waiting in [`next`](Self::next) returns at once, and nothing
+    /// End the pass: every worker waiting in `next` returns at once, and nothing
     /// is handed out again. Until 2026-12-11 this only notified, and a waiting worker, seeing
     /// no timeout, waited again: a stop was noticed when the one-second backstop ran out.
     /// Shuttle, which has no timeouts, showed it as a deadlock (`shuttle_tests`).

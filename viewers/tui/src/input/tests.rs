@@ -32,7 +32,7 @@ fn test_app(width: u16, height: u16) -> App<TestBackend> {
 fn loading_mode_q_prompts_exit() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Loading;
-    handle_keypress_loading_mode(key_char('q'), &mut app);
+    handle_keypress_loading_mode(&key_char('q'), &mut app);
     assert!(matches!(app.ui_mode, UiMode::Exiting { .. }));
 }
 
@@ -41,7 +41,7 @@ fn normal_mode_d_opens_delete_flow() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Normal;
     app.loaded = true;
-    handle_keypress_normal_mode(key_char('d'), &mut app);
+    handle_keypress_normal_mode(&key_char('d'), &mut app);
     // Without a selected tile, mode stays normal.
     assert!(matches!(app.ui_mode, UiMode::Normal));
 }
@@ -51,7 +51,7 @@ fn screen_too_small_ctrl_c_exits() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::ScreenTooSmall;
     handle_keypress_screen_too_small(
-        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         &mut app,
     );
     assert!(!app.is_running);
@@ -61,7 +61,7 @@ fn screen_too_small_ctrl_c_exits() {
 fn exiting_mode_y_quits() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Exiting { app_loaded: true };
-    handle_keypress_exiting_mode(key_char('y'), &mut app);
+    handle_keypress_exiting_mode(&key_char('y'), &mut app);
     assert!(!app.is_running);
 }
 
@@ -77,7 +77,7 @@ fn delete_mode_n_returns_to_normal() {
         sizes: libduscape::model::Sizes::new(1, 1),
     };
     app.ui_mode = UiMode::DeleteFiles(vec![file.clone()]);
-    handle_keypress_delete_file_mode(key_char('n'), &mut app, vec![file]);
+    handle_keypress_delete_file_mode(&key_char('n'), &mut app, &[file]);
     assert!(matches!(app.ui_mode, UiMode::Normal));
 }
 

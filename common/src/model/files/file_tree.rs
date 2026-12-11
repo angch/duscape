@@ -89,10 +89,10 @@ pub struct FileTree {
 }
 
 impl FileTree {
-    pub fn new(mut base_folder: Folder, path_in_filesystem: PathBuf) -> Self {
-        let path_in_filesystem = crate::os::canonical_root(&path_in_filesystem);
+    pub fn new(mut base_folder: Folder, path_in_filesystem: impl AsRef<Path>) -> Self {
+        let path_in_filesystem = crate::os::canonical_root(path_in_filesystem.as_ref());
         base_folder.dir = DirRef::ROOT;
-        FileTree {
+        Self {
             base_folder,
             current_folder_names: Vec::new(),
             path_in_filesystem,
@@ -128,7 +128,7 @@ impl FileTree {
     ///
     /// The other tree's folders add to this one's, and its deferred sightings — if either side
     /// has any — are carried over so that one `replay_deferred` on the result settles everything.
-    pub fn merge_from(&mut self, mut other: FileTree) {
+    pub fn merge_from(&mut self, mut other: Self) {
         self.archives.append(&mut other.archives);
         // The other tree's folders get ids in this tree's ledger as they come in; `remap` says
         // what each of their old ids became, so their sightings can follow.
@@ -311,7 +311,7 @@ impl FileTree {
     pub fn get_current_path(&self) -> PathBuf {
         let mut full_path = PathBuf::from(&self.path_in_filesystem);
         for folder in &self.current_folder_names {
-            full_path.push(folder)
+            full_path.push(folder);
         }
         full_path
     }
@@ -408,7 +408,7 @@ impl FileTree {
 
     /// Carry over where `other` had navigated to, if that folder exists here; back to the root
     /// if it does not.
-    pub fn adopt_navigation_from(&mut self, other: &FileTree) {
+    pub fn adopt_navigation_from(&mut self, other: &Self) {
         let names = other.current_folder_names.clone();
         let exists = names.is_empty()
             || matches!(
@@ -434,13 +434,13 @@ impl FileTree {
     /// charged to them through both, until the whole tree is scanned again.
     ///
     /// Where the user is navigated to may no longer exist; see [`Self::current_folder_exists`].
-    pub fn graft(&mut self, relative: &[OsString], rescanned: FileTree) -> Option<Folder> {
+    pub fn graft(&mut self, relative: &[OsString], rescanned: Self) -> Option<Folder> {
         if relative.is_empty() {
             let mut rescanned = rescanned;
             rescanned.adopt_navigation_from(self);
             return Some(::std::mem::replace(self, rescanned).base_folder);
         }
-        let FileTree {
+        let Self {
             base_folder: mut new_folder,
             hard_links: new_ledger,
             archives: new_archives,
@@ -669,9 +669,8 @@ impl FileTree {
             .components()
             .map(|c| c.as_os_str().to_os_string())
             .collect();
-        let folder = match self.base_folder.folder_at_mut_path(&names) {
-            Some(folder) => folder,
-            None => return false,
+        let Some(folder) = self.base_folder.folder_at_mut_path(&names) else {
+            return false;
         };
         let unlisted = ::std::mem::take(&mut folder.unlisted);
         if unlisted.is_zero() {

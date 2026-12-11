@@ -112,133 +112,133 @@ fn handle_mouse<B: Backend>(evt: &Event, app: &mut App<B>) -> bool {
     true
 }
 
-pub fn handle_keypress_loading_mode<B: Backend>(evt: Event, app: &mut App<B>) {
-    if handle_mouse(&evt, app) {
+pub fn handle_keypress_loading_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
+    if handle_mouse(evt, app) {
         return;
     }
-    if let Some(delta) = shift_arrow(&evt) {
+    if let Some(delta) = shift_arrow(evt) {
         app.extend_selection(delta);
         return;
     }
-    if let Some(jump) = list_jump(&evt) {
+    if let Some(jump) = list_jump(evt) {
         app.jump_list(jump);
         return;
     }
     let kb = &app.keybinds;
-    if kb.is_quit(&evt) {
+    if kb.is_quit(evt) {
         app.prompt_exit();
-    } else if kb.switch_panel.matches_event(&evt) {
+    } else if kb.switch_panel.matches_event(evt) {
         app.switch_focus();
-    } else if kb.delete.matches_event(&evt) {
+    } else if kb.delete.matches_event(evt) {
         app.show_warning_modal();
-    } else if kb.toggle_size.matches_event(&evt) {
+    } else if kb.toggle_size.matches_event(evt) {
         app.toggle_size();
-    } else if kb.is_move_right(&evt) {
+    } else if kb.is_move_right(evt) {
         app.move_selected_right();
-    } else if kb.is_move_left(&evt) {
+    } else if kb.is_move_left(evt) {
         app.move_selected_left();
-    } else if kb.is_move_down(&evt) {
+    } else if kb.is_move_down(evt) {
         app.move_selected_down();
-    } else if kb.is_move_up(&evt) {
+    } else if kb.is_move_up(evt) {
         app.move_selected_up();
-    } else if kb.is_zoom_in(&evt) {
+    } else if kb.is_zoom_in(evt) {
         app.zoom_in();
-    } else if kb.zoom_out.matches_event(&evt) {
+    } else if kb.zoom_out.matches_event(evt) {
         app.zoom_out();
-    } else if kb.reset_zoom.matches_event(&evt) {
+    } else if kb.reset_zoom.matches_event(evt) {
         app.reset_zoom();
-    } else if kb.is_enter(&evt) {
+    } else if kb.is_enter(evt) {
         app.handle_enter();
-    } else if kb.parent.matches_event(&evt) {
+    } else if kb.parent.matches_event(evt) {
         app.go_up();
     }
 }
 
-pub fn handle_keypress_normal_mode<B: Backend>(evt: Event, app: &mut App<B>) {
-    if handle_mouse(&evt, app) {
+pub fn handle_keypress_normal_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
+    if handle_mouse(evt, app) {
         return;
     }
-    if let Some(delta) = shift_arrow(&evt) {
+    if let Some(delta) = shift_arrow(evt) {
         app.extend_selection(delta);
         return;
     }
-    if let Some(jump) = list_jump(&evt) {
+    if let Some(jump) = list_jump(evt) {
         app.jump_list(jump);
         return;
     }
     let kb = &app.keybinds;
-    if kb.is_quit(&evt) {
+    if kb.is_quit(evt) {
         app.prompt_exit();
-    } else if kb.switch_panel.matches_event(&evt) {
+    } else if kb.switch_panel.matches_event(evt) {
         app.switch_focus();
-    } else if kb.delete.matches_event(&evt) {
+    } else if kb.delete.matches_event(evt) {
         app.prompt_file_deletion();
-    } else if kb.rescan.matches_event(&evt) {
+    } else if kb.rescan.matches_event(evt) {
         app.rescan_selected();
-    } else if kb.rescan_all.matches_event(&evt) {
+    } else if kb.rescan_all.matches_event(evt) {
         app.rescan_all();
-    } else if kb.toggle_size.matches_event(&evt) {
+    } else if kb.toggle_size.matches_event(evt) {
         app.toggle_size();
-    } else if kb.is_move_right(&evt) {
+    } else if kb.is_move_right(evt) {
         app.move_selected_right();
-    } else if kb.is_move_left(&evt) {
+    } else if kb.is_move_left(evt) {
         app.move_selected_left();
-    } else if kb.is_move_down(&evt) {
+    } else if kb.is_move_down(evt) {
         app.move_selected_down();
-    } else if kb.is_move_up(&evt) {
+    } else if kb.is_move_up(evt) {
         app.move_selected_up();
-    } else if kb.is_zoom_in(&evt) {
+    } else if kb.is_zoom_in(evt) {
         app.zoom_in();
-    } else if kb.zoom_out.matches_event(&evt) {
+    } else if kb.zoom_out.matches_event(evt) {
         app.zoom_out();
-    } else if kb.reset_zoom.matches_event(&evt) {
+    } else if kb.reset_zoom.matches_event(evt) {
         app.reset_zoom();
-    } else if kb.is_enter(&evt) {
+    } else if kb.is_enter(evt) {
         app.handle_enter();
-    } else if kb.parent.matches_event(&evt) {
+    } else if kb.parent.matches_event(evt) {
         app.go_up();
     }
 }
 
 pub fn handle_keypress_delete_file_mode<B: Backend>(
-    evt: Event,
+    evt: &Event,
     app: &mut App<B>,
-    files: Vec<FileToDelete>,
+    files: &[FileToDelete],
 ) {
     let kb = &app.keybinds;
-    if kb.is_quit(&evt) || kb.is_cancel(&evt) {
+    if kb.is_quit(evt) || kb.is_cancel(evt) {
         app.normal_mode();
-    } else if kb.is_confirm(&evt) {
-        app.delete_files(&files);
+    } else if kb.is_confirm(evt) {
+        app.delete_files(files);
     }
 }
 
-pub fn handle_keypress_error_message<B: Backend>(evt: Event, app: &mut App<B>) {
+pub fn handle_keypress_error_message<B: Backend>(evt: &Event, app: &mut App<B>) {
     let kb = &app.keybinds;
-    if kb.is_quit(&evt) || kb.parent.matches_event(&evt) {
+    if kb.is_quit(evt) || kb.parent.matches_event(evt) {
         app.normal_mode();
     }
 }
 
-pub fn handle_keypress_screen_too_small<B: Backend>(evt: Event, app: &mut App<B>) {
-    if app.keybinds.is_quit(&evt) {
+pub fn handle_keypress_screen_too_small<B: Backend>(evt: &Event, app: &mut App<B>) {
+    if app.keybinds.is_quit(evt) {
         app.exit();
     }
 }
 
-pub fn handle_keypress_exiting_mode<B: Backend>(evt: Event, app: &mut App<B>) {
+pub fn handle_keypress_exiting_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
     let kb = &app.keybinds;
-    if kb.is_quit(&evt) || kb.is_cancel(&evt) {
+    if kb.is_quit(evt) || kb.is_cancel(evt) {
         app.reset_ui_mode();
         // we have to manually call render here to make sure ui gets updated
         // because reset_ui_mode does not call it itself
         app.render();
-    } else if kb.is_confirm(&evt) {
+    } else if kb.is_confirm(evt) {
         app.exit();
     }
 }
 
-pub fn handle_keypress_warning_message<B: Backend>(_evt: Event, app: &mut App<B>) {
+pub fn handle_keypress_warning_message<B: Backend>(_evt: &Event, app: &mut App<B>) {
     app.reset_ui_mode();
 }
 

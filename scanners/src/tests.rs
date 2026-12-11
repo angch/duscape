@@ -1231,8 +1231,7 @@ mod btrfs {
         let held = 3 * size as u128;
         assert!(
             total >= held && total < held + 64 * 1024,
-            "expected about {held}, got {total}: a snapshot counted again is {} more",
-            size
+            "expected about {held}, got {total}: a snapshot counted again is {size} more"
         );
         let alive = 2 * size as u128;
         assert!(
@@ -1495,7 +1494,7 @@ mod disk_size_fsctl {
                 input.len() as u32,
                 ::core::ptr::null_mut(),
                 0,
-                &mut returned,
+                &raw mut returned,
                 ::core::ptr::null_mut(),
             )
         };
@@ -2086,17 +2085,16 @@ fn the_archive_pass_reads_only_the_archives_wanted() {
     assert!(tree.archives.is_empty(), "taken by the pass");
     assert!(rescans.is_empty(), "the pass is no rescan");
     assert!(rescans.is_unread_archive(&app));
-    rescans.want_archives([app.clone(), PathBuf::from("fake.zip")]);
+    rescans.want_archives([app, PathBuf::from("fake.zip")]);
     let read = archives_read(&outcomes, &mut rescans, &mut tree, &dir, 2);
     assert_eq!(read, 2, "the two wanted, and only those");
     assert_eq!(tree.get_total_size(), total, "sizes unchanged");
-    let libs = match tree
+    let Some(FileOrFolder::Folder(libs)) = tree
         .get_current_folder()
         .contents
         .get(std::ffi::OsStr::new("libs"))
-    {
-        Some(FileOrFolder::Folder(libs)) => libs,
-        _ => panic!("libs is a folder"),
+    else {
+        panic!("libs is a folder")
     };
     assert!(
         matches!(

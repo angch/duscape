@@ -89,7 +89,7 @@ mod tests {
             })
             .collect();
         let mut map = TreeMap::with_grid(corner, SPECKS);
-        map.populate_tiles(files.iter().collect());
+        map.populate_tiles(&files.iter().collect::<Vec<_>>());
         map.tiles
             .iter()
             .zip(map.tile_entries())

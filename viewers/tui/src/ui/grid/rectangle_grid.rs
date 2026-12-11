@@ -45,7 +45,7 @@ fn draw_empty_folder(buf: &mut Buffer, area: Rect, scanning: bool) {
     let text_length = empty_folder_line.chars().count();
     let text_style = Style::default();
     let text_start_position =
-        ((area.width - text_length as u16) as f64 / 2.0).ceil() as u16 + area.x;
+        (f64::from(area.width - text_length as u16) / 2.0).ceil() as u16 + area.x;
     buf.set_string(
         text_start_position,
         (area.height / 2) + area.y - 1,

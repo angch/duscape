@@ -60,7 +60,7 @@ struct Keymap {
 }
 
 impl Keymap {
-    fn fetch(conn: &RustConnection) -> Result<Keymap, String> {
+    fn fetch(conn: &RustConnection) -> Result<Self, String> {
         let setup = conn.setup();
         let (min, max) = (setup.min_keycode, setup.max_keycode);
         let reply = conn
@@ -68,7 +68,7 @@ impl Keymap {
             .map_err(|error| format!("keyboard mapping: {error}"))?
             .reply()
             .map_err(|error| format!("keyboard mapping: {error}"))?;
-        Ok(Keymap {
+        Ok(Self {
             min_keycode: min,
             per_keycode: reply.keysyms_per_keycode,
             keysyms: reply.keysyms,
@@ -133,7 +133,9 @@ impl Shared {
         }
         let _ = self.set_min_size(scale);
         let _ = self.conn.flush();
-        let (w, h) = *size.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = *size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if w > 0 && h > 0 {
             deliver(Input::Resized {
                 width: f64::from(w) / scale,
@@ -177,6 +179,53 @@ fn mods(state: u16) -> Mods {
 /// not: an Xorg started by a user — Chrome Remote Desktop's, `-nolisten tcp` — cannot make
 /// `/tmp/.X11-unix/X20` in root's `/tmp/.X11-unix` and listens on `@/tmp/.X11-unix/X20`
 /// alone (2026-10-08). `abstract_socket::connects_where_the_file_is_missing` keeps this.
+/// What the window manager and the desktop read of a new window: that it takes the close
+/// button, its class, its icon; and the root's property changes, for the DPI.
+fn set_properties(
+    conn: &RustConnection,
+    root: Window,
+    window: Window,
+    atoms: &Atoms,
+) -> Result<(), String> {
+    // The root's `RESOURCE_MANAGER` property is where `Xft.dpi` lives (`xrdb` writes it,
+    // and so do GNOME's and KDE's settings daemons when the scaling is changed): told of
+    // its changes, the window follows the display's DPI while it runs. The mask is this
+    // client's own, so it takes nothing from the window manager's.
+    conn.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .map_err(|error| error.to_string())?;
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        atoms.WM_PROTOCOLS,
+        AtomEnum::ATOM,
+        &[atoms.WM_DELETE_WINDOW],
+    )
+    .map_err(|error| error.to_string())?;
+    conn.change_property8(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        // Instance and class both the app's ID: what a desktop matches to the `.desktop`
+        // file (its `StartupWMClass`) for the window's icon and name.
+        format!("{0}\0{0}\0", duscape_viewer::APP_ID).as_bytes(),
+    )
+    .map_err(|error| error.to_string())?;
+    // The app's icon, a treemap, at the sizes window lists and task bars pick from.
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        atoms._NET_WM_ICON,
+        AtomEnum::CARDINAL,
+        &net_wm_icon(&[16, 32, 48, 64, 128]),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn connect() -> Result<(RustConnection, usize), String> {
     let error = match x11rb::connect(None) {
         Ok(opened) => return Ok(opened),
@@ -333,13 +382,12 @@ mod abstract_socket {
 
 impl X11 {
     /// Open the display and a window of `size` points, at least `min` points.
-    #[allow(clippy::too_many_lines)] // quality debt: the X11 window's setup
     pub fn open(
         title: &str,
         size: (f64, f64),
         min: (f64, f64),
         deliver: impl Fn(Input) + Send + 'static,
-    ) -> Result<X11, String> {
+    ) -> Result<Self, String> {
         let (conn, screen_num) = connect()?;
         let screen = &conn.setup().roots[screen_num];
         let visual = screen
@@ -404,42 +452,7 @@ impl X11 {
                 ),
         )
         .map_err(|error| error.to_string())?;
-        // The root's `RESOURCE_MANAGER` property is where `Xft.dpi` lives (`xrdb` writes it,
-        // and so do GNOME's and KDE's settings daemons when the scaling is changed): told of
-        // its changes, the window follows the display's DPI while it runs. The mask is this
-        // client's own, so it takes nothing from the window manager's.
-        conn.change_window_attributes(
-            root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )
-        .map_err(|error| error.to_string())?;
-        conn.change_property32(
-            PropMode::REPLACE,
-            window,
-            atoms.WM_PROTOCOLS,
-            AtomEnum::ATOM,
-            &[atoms.WM_DELETE_WINDOW],
-        )
-        .map_err(|error| error.to_string())?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            window,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            // Instance and class both the app's ID: what a desktop matches to the `.desktop`
-            // file (its `StartupWMClass`) for the window's icon and name.
-            format!("{0}\0{0}\0", duscape_viewer::APP_ID).as_bytes(),
-        )
-        .map_err(|error| error.to_string())?;
-        // The app's icon, a treemap, at the sizes window lists and task bars pick from.
-        conn.change_property32(
-            PropMode::REPLACE,
-            window,
-            atoms._NET_WM_ICON,
-            AtomEnum::CARDINAL,
-            &net_wm_icon(&[16, 32, 48, 64, 128]),
-        )
-        .map_err(|error| error.to_string())?;
+        set_properties(&conn, root, window, &atoms)?;
         let gc = conn.generate_id().map_err(|error| error.to_string())?;
         conn.create_gc(gc, window, &CreateGCAux::new().graphics_exposures(0))
             .map_err(|error| error.to_string())?;
@@ -454,7 +467,7 @@ impl X11 {
             clipboard: Mutex::new(None),
         });
         shared.set_min_size(scale)?;
-        let backend = X11 {
+        let backend = Self {
             shared,
             gc,
             depth,
@@ -515,7 +528,9 @@ impl X11 {
                         Event::Expose(expose) if expose.count == 0 => deliver(Input::Redraw),
                         Event::ConfigureNotify(configure) => {
                             let now = (configure.width, configure.height);
-                            let mut known = size.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut known = size
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if now != *known && now.0 > 0 && now.1 > 0 {
                                 *known = now;
                                 drop(known);
@@ -576,7 +591,10 @@ impl X11 {
                         }
                         Event::SelectionRequest(request) => selection_request(&shared, &request),
                         Event::SelectionClear(_) => {
-                            *shared.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *shared
+                                .clipboard
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                         }
                         Event::MappingNotify(_) => {
                             if let Ok(fresh) = Keymap::fetch(conn) {
@@ -595,7 +613,10 @@ impl X11 {
 
 impl Backend for X11 {
     fn size(&self) -> (f64, f64, f64) {
-        let (w, h) = *self.size.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = *self
+            .size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scale = self.shared.scale();
         (f64::from(w) / scale, f64::from(h) / scale, scale)
     }
@@ -650,8 +671,10 @@ impl Backend for X11 {
     /// the server made this window the owner.
     fn copy(&mut self, text: &str) -> bool {
         let shared = &self.shared;
-        *shared.clipboard.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(text.as_bytes().to_vec());
+        *shared
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.as_bytes().to_vec());
         let owned = shared
             .conn
             .set_selection_owner(shared.window, shared.atoms.CLIPBOARD, x11rb::CURRENT_TIME)
@@ -663,7 +686,10 @@ impl Backend for X11 {
                 .and_then(|cookie| cookie.reply().ok())
                 .is_some_and(|reply| reply.owner == shared.window);
         if !owned {
-            *shared.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *shared
+                .clipboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         owned
     }
@@ -686,7 +712,7 @@ fn selection_request(shared: &Shared, request: &SelectionRequestEvent) {
     let text = shared
         .clipboard
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .unwrap_or_default();
     let utf8 = shared.atoms.UTF8_STRING;

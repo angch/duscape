@@ -177,14 +177,13 @@ mod imp {
     }
 
     fn members(device: &str) -> Vec<String> {
-        let mut out: Vec<String> = fs::read_dir(sysfs(device).join("slaves"))
-            .map(|entries| {
+        let mut out: Vec<String> =
+            fs::read_dir(sysfs(device).join("slaves")).map_or_default(|entries| {
                 entries
                     .flatten()
                     .map(|e| e.file_name().to_string_lossy().to_string())
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         out.sort();
         out
     }
@@ -216,6 +215,7 @@ mod imp {
     }
 
     pub fn describe(path: &Path) -> Vec<String> {
+        use ::std::fmt::Write as _;
         let mut lines = Vec::new();
         let Ok(metadata) = fs::metadata(path) else {
             return lines;
@@ -238,7 +238,7 @@ mod imp {
         };
         let holes = metadata.len().saturating_sub(found.covered);
         if holes > 0 {
-            shape.push_str(&format!(", {} sparse", size(holes)));
+            let _ = write!(shape, ", {} sparse", size(holes));
         }
         if found.shared > 0 {
             shape.push_str(", blocks shared with another file");
@@ -270,8 +270,7 @@ mod imp {
         let below = members(&device);
         if !below.is_empty() {
             let name = read(&dev.join("dm/name"))
-                .map(|n| format!("/dev/mapper/{n}"))
-                .unwrap_or_else(|| format!("/dev/{device}"));
+                .map_or_else(|| format!("/dev/{device}"), |n| format!("/dev/mapper/{n}"));
             lines.push(format!("in {name}, which is on"));
             let named: Vec<String> = below.iter().map(|d| format!("/dev/{d}")).collect();
             lines.push(named.join(", "));
@@ -594,7 +593,7 @@ mod imp {
                     null_mut(),
                 )
             };
-            (handle != INVALID_HANDLE_VALUE).then_some(Device(handle))
+            (handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
         }
     }
 
@@ -676,12 +675,12 @@ mod imp {
 
     /// The disk's model, bus and kind: `SAMSUNG MZVL2512HCJQ · NVMe`, `ST2000DM008 · SATA HDD`.
     fn disk_words(disk: u32) -> String {
+        #[repr(C, align(8))]
+        struct Buffer([u8; 1024]);
         let mut words = Vec::new();
         let Some(device) = Device::open(&wide(&format!("\\\\.\\PhysicalDrive{disk}"))) else {
             return String::new();
         };
-        #[repr(C, align(8))]
-        struct Buffer([u8; 1024]);
         let query = STORAGE_PROPERTY_QUERY {
             PropertyId: StorageDeviceProperty,
             QueryType: PropertyStandardQuery,
@@ -750,6 +749,7 @@ mod imp {
     }
 
     pub fn describe(path: &Path) -> Vec<String> {
+        use ::std::fmt::Write as _;
         let mut lines = Vec::new();
         let Ok(metadata) = fs::metadata(path) else {
             return lines;
@@ -783,7 +783,7 @@ mod imp {
         let compressed = metadata.file_attributes() & FILE_ATTRIBUTE_COMPRESSED != 0;
         let holes = len.saturating_sub(found.allocated);
         if !resident && !compressed && holes > 0 {
-            shape.push_str(&format!(", {} sparse", size(holes)));
+            let _ = write!(shape, ", {} sparse", size(holes));
         }
         if compressed {
             shape.push_str(", compressed");

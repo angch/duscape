@@ -22,7 +22,7 @@ pub struct CellSizeOpt {
 
 impl CellSizeOpt {
     pub fn new(content: String) -> Self {
-        CellSizeOpt {
+        Self {
             content,
             style: None,
         }
@@ -45,7 +45,7 @@ pub struct TitleTelescope {
 
 impl TitleTelescope {
     pub fn new(default_style: Style) -> Self {
-        TitleTelescope {
+        Self {
             default_style,
             left_side: vec![],
             right_side: vec![],
@@ -78,12 +78,12 @@ impl TitleTelescope {
         let highest_collapse_count = max(
             self.left_side
                 .iter()
-                .map(|c| c.len())
+                .map(std::vec::Vec::len)
                 .max()
                 .expect("could not get max cell value"),
             self.right_side
                 .iter()
-                .map(|c| c.len())
+                .map(std::vec::Vec::len)
                 .max()
                 .expect("could not get max cell value"),
         );
@@ -99,14 +99,14 @@ impl TitleTelescope {
     }
     fn left_side_candidate(&self, index: usize) -> Vec<&CellSizeOpt> {
         let mut left_side = vec![];
-        for collapsing_cell in self.left_side.iter() {
+        for collapsing_cell in &self.left_side {
             left_side.push(get_index_or_last(collapsing_cell, index));
         }
         left_side
     }
     fn right_side_candidate(&self, index: usize) -> Vec<&CellSizeOpt> {
         let mut right_side = vec![];
-        for collapsing_cell in self.right_side.iter() {
+        for collapsing_cell in &self.right_side {
             right_side.push(get_index_or_last(collapsing_cell, index));
         }
         right_side

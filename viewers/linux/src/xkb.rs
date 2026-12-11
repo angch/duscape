@@ -15,7 +15,7 @@ pub struct Xkb {
 }
 
 impl Xkb {
-    pub fn parse(text: &str) -> Xkb {
+    pub fn parse(text: &str) -> Self {
         let codes = keycodes(text);
         let mut levels = HashMap::new();
         for (name, syms) in symbols(text) {
@@ -27,12 +27,12 @@ impl Xkb {
                 levels.insert(code, (plain, shifted));
             }
         }
-        Xkb { levels }
+        Self { levels }
     }
 
     /// Nothing known: every key by the US fallback.
-    pub fn empty() -> Xkb {
-        Xkb {
+    pub fn empty() -> Self {
+        Self {
             levels: HashMap::new(),
         }
     }

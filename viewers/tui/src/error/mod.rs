@@ -10,9 +10,6 @@ pub enum Error {
     #[error("Folder '{0}' does not exist")]
     FolderNotFound(String),
 
-    #[error("Failed to get stdout: are you trying to pipe 'duscape'?")]
-    NoStdout,
-
     #[error("config error in {path}: {source}")]
     Config {
         path: PathBuf,

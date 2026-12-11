@@ -447,7 +447,7 @@ fn too_much_named_is_too_stale() {
 
 #[test]
 fn varints_round_trip() {
-    for value in [0u64, 1, 127, 128, 300, u32::MAX as u64, u64::MAX] {
+    for value in [0u64, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
         let mut out = Vec::new();
         put_varint(&mut out, value);
         let mut cursor = Cursor {
@@ -642,7 +642,7 @@ fn exited_pid() -> i32 {
     }
     let mut status = 0;
     // SAFETY: `status` is a valid out-pointer for the call's duration.
-    let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+    let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
     assert_eq!(reaped, pid, "waitpid: {}", std::io::Error::last_os_error());
     pid
 }

@@ -13,7 +13,10 @@ pub enum Event {
 
 use std::sync::mpsc::{Receiver, SyncSender};
 
-pub fn handle_events(event_receiver: Receiver<Event>, instruction_sender: SyncSender<Instruction>) {
+pub fn handle_events(
+    event_receiver: &Receiver<Event>,
+    instruction_sender: &SyncSender<Instruction>,
+) {
     loop {
         let event = event_receiver
             .recv()

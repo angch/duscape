@@ -332,7 +332,7 @@ impl Window {
 
     /// Input while a delete runs: Escape or the box's Cancel stops it, and nothing else is
     /// taken — the tree still holds what is going. Whether `msg` was input, and so handled.
-    fn deleting_input(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    fn deleting_input(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         let cancel = match msg {
             WM_KEYDOWN => wparam as u16 == VK_ESCAPE,
             WM_LBUTTONDOWN => {
@@ -340,7 +340,10 @@ impl Window {
                     self.points(low_word(lparam)),
                     self.points(high_word(lparam)),
                 );
-                let shown = self.viewer.deleting().is_some_and(|d| d.shown());
+                let shown = self
+                    .viewer
+                    .deleting()
+                    .is_some_and(duscape_viewer::deleting::Deletion::shown);
                 shown
                     && DeletionLayout::new(self.viewer.layout.bounds)
                         .cancel
@@ -539,7 +542,7 @@ impl Window {
                 }
             }
             let mut point = POINT { x, y };
-            ClientToScreen(hwnd, &mut point);
+            ClientToScreen(hwnd, &raw mut point);
             let chosen = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -850,7 +853,7 @@ fn client_rect(hwnd: HWND) -> RECT {
         bottom: 0,
     };
     // SAFETY: `rect` is a valid out-pointer for the call.
-    unsafe { GetClientRect(hwnd, &mut rect) };
+    unsafe { GetClientRect(hwnd, &raw mut rect) };
     rect
 }
 
@@ -1119,7 +1122,7 @@ fn dispatch(window: &mut Window, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_LBUTTONDOWN => window.on_click(hwnd, low_word(lparam), high_word(lparam), false, wparam),
         WM_LBUTTONDBLCLK => {
-            window.on_click(hwnd, low_word(lparam), high_word(lparam), true, wparam)
+            window.on_click(hwnd, low_word(lparam), high_word(lparam), true, wparam);
         }
         WM_RBUTTONUP => window.on_context_menu(hwnd, low_word(lparam), high_word(lparam)),
         // The mouse's back button.
@@ -1135,7 +1138,7 @@ fn dispatch(window: &mut Window, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 y: high_word(lparam),
             };
             // SAFETY: `point` is a valid in-out pointer.
-            unsafe { ScreenToClient(hwnd, &mut point) };
+            unsafe { ScreenToClient(hwnd, &raw mut point) };
             let delta = high_word(wparam as isize) as i16;
             window.on_wheel(hwnd, delta, point.x, point.y);
         }
@@ -1161,7 +1164,7 @@ fn dispatch(window: &mut Window, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             if window
                 .viewer
                 .deleting()
-                .is_some_and(|deletion| deletion.shown())
+                .is_some_and(duscape_viewer::deleting::Deletion::shown)
             {
                 invalidate(hwnd);
             }
@@ -1212,7 +1215,7 @@ fn pick_folder() -> Option<PathBuf> {
     info.lpszTitle = title.as_ptr();
     info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     // SAFETY: `info` is filled in and outlives the call, as do the buffers it points to.
-    let pidl = unsafe { SHBrowseForFolderW(&info) };
+    let pidl = unsafe { SHBrowseForFolderW(&raw const info) };
     if pidl.is_null() {
         return None;
     }
@@ -1267,10 +1270,10 @@ fn app_icon(metric: SYSTEM_METRICS_INDEX) -> Option<HICON> {
         let icon = if color.is_null() || monochrome.is_null() {
             null_mut()
         } else {
-            CreateIconIndirect(&info)
+            CreateIconIndirect(&raw const info)
         };
-        DeleteObject(color as _);
-        DeleteObject(monochrome as _);
+        DeleteObject(color.cast());
+        DeleteObject(monochrome.cast());
         (!icon.is_null()).then_some(icon)
     }
 }
@@ -1417,7 +1420,7 @@ pub fn run_with(folder: Option<PathBuf>, options: ScanOptions, no_elevate: bool)
             lpszMenuName: null(),
             lpszClassName: class_name.as_ptr(),
         };
-        RegisterClassW(&class);
+        RegisterClassW(&raw const class);
         let title = wide("duscape");
         let px = |value: f64| (value * scale).round() as i32;
         let hwnd = CreateWindowExW(
@@ -1458,9 +1461,9 @@ pub fn run_with(folder: Option<PathBuf>, options: ScanOptions, no_elevate: bool)
         trace("window shown");
 
         let mut msg: MSG = ::std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
         }
     }
 }

@@ -117,7 +117,7 @@ file) and Rescan Everything, then Move to Trash and Delete Immediately (Windows,
 Bin yet, has Delete only). The counts follow the marks: Copy 3 Paths, Delete 3 Items. Each window
 draws it, shows its own keys beside the items, and carries out the one chosen.
 
-The rules behind these are the terminal viewer's, kept once in `viewers/shared/src/state.rs` (no
+The rules behind these are the terminal viewer's, kept once in `viewers/shared/src/state.rs` and `state/` (no
 toolkit in it, tested on every platform) on the shared pieces `Rescans`, `copied_path`,
 `preview::Reader` and `delete`: a plain move, jump, click or folder change clears the marks;
 Ctrl+click (⌘-click) takes in the entry already in hand only if the user picked it, never one

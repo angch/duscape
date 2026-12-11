@@ -287,9 +287,8 @@ pub(crate) fn with_mapped(
         if present(letter) || volumes.iter().any(|volume| volume.path == path) {
             continue;
         }
-        let (total, used) = size(&path)
-            .map(|(free, total)| (total, total.saturating_sub(free)))
-            .unwrap_or((0, 0));
+        let (total, used) =
+            size(&path).map_or((0, 0), |(free, total)| (total, total.saturating_sub(free)));
         volumes.push(Volume {
             path,
             label: format!("{letter}:"),

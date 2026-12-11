@@ -344,15 +344,12 @@ impl Rescans {
         if let Some(archive) = libduscape::archive::archive_of(&full)
             && let Ok(inside) = archive.strip_prefix(&tree.path_in_filesystem)
         {
-            relative = inside
-                .parent()
-                .map(|parent| {
-                    parent
-                        .components()
-                        .map(|c| c.as_os_str().to_os_string())
-                        .collect()
-                })
-                .unwrap_or_default();
+            relative = inside.parent().map_or_default(|parent| {
+                parent
+                    .components()
+                    .map(|c| c.as_os_str().to_os_string())
+                    .collect()
+            });
         }
         // A fill adds what the tree lacks, folder by folder, and covers nothing: it neither
         // stands in a rescan's way (it runs for minutes on a whole disk) nor is stopped by one.

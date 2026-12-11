@@ -69,7 +69,7 @@ struct Pens<'a> {
 }
 
 impl<'a> Pens<'a> {
-    fn new(fonts: &'a Fonts) -> Pens<'a> {
+    fn new(fonts: &'a Fonts) -> Self {
         let (left, right) = (Align::Left, Align::Right);
         let (tail, middle) = (Cut::Tail, Cut::Middle);
         Pens {

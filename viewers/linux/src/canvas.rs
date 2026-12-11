@@ -54,7 +54,7 @@ fn blend(under: u32, over: u32, alpha: u32) -> u32 {
 
 impl Canvas {
     pub fn new(width: usize, height: usize, scale: f64) -> Self {
-        Canvas {
+        Self {
             width,
             height,
             scale,
@@ -212,6 +212,7 @@ impl Canvas {
     /// expander is U+25B8/U+25BE, which Ubuntu's default sans fonts (Noto Sans, Ubuntu Sans) do
     /// not have, so drawn as text it was the "missing glyph" box.
     pub fn triangle(&mut self, points: [(f64, f64); 3], color: Color, alpha: f64) {
+        const SAMPLES: usize = 4;
         let px: Vec<(f64, f64)> = points
             .iter()
             .map(|&(x, y)| (x * self.scale, y * self.scale))
@@ -260,7 +261,6 @@ impl Canvas {
             ];
             sides.iter().all(|&side| side * orientation >= 0.0)
         };
-        const SAMPLES: usize = 4;
         let over = pack(color);
         for y in y0..y1 {
             for x in x0..x1 {
@@ -343,8 +343,8 @@ mod tests {
         let mut canvas = Canvas::new(10, 10, 1.0);
         canvas.clear((0.0, 0.0, 0.0));
         canvas.fill(Rect::new(2.0, 3.0, 4.0, 2.0), (1.0, 1.0, 1.0), 1.0);
-        assert_eq!(canvas.pixels[3 * 10 + 2], 0xffffff);
-        assert_eq!(canvas.pixels[3 * 10 + 5], 0xffffff);
+        assert_eq!(canvas.pixels[3 * 10 + 2], 0xff_ffff);
+        assert_eq!(canvas.pixels[3 * 10 + 5], 0xff_ffff);
         assert_eq!(canvas.pixels[3 * 10 + 6], 0);
         assert_eq!(canvas.pixels[5 * 10 + 2], 0);
         canvas.fill(Rect::new(0.0, 0.0, 1.0, 1.0), (1.0, 1.0, 1.0), 0.5);
@@ -356,8 +356,8 @@ mod tests {
     fn scale_turns_points_into_pixels() {
         let mut canvas = Canvas::new(20, 20, 2.0);
         canvas.fill(Rect::new(1.0, 1.0, 2.0, 2.0), (1.0, 0.0, 0.0), 1.0);
-        assert_eq!(canvas.pixels[2 * 20 + 2], 0xff0000);
-        assert_eq!(canvas.pixels[5 * 20 + 5], 0xff0000);
+        assert_eq!(canvas.pixels[2 * 20 + 2], 0xff_0000);
+        assert_eq!(canvas.pixels[5 * 20 + 5], 0xff_0000);
         assert_eq!(canvas.pixels[6 * 20 + 6], 0);
     }
 
@@ -373,7 +373,7 @@ mod tests {
         );
         assert_eq!(
             canvas.pixels[10 * 20 + 4],
-            0xffffff,
+            0xff_ffff,
             "near the left edge, inside"
         );
         assert_eq!(
@@ -399,9 +399,9 @@ mod tests {
         let mut canvas = Canvas::new(20, 20, 1.0);
         canvas.rounded(Rect::new(0.0, 0.0, 20.0, 20.0), 6.0, (1.0, 1.0, 1.0), 1.0);
         assert_eq!(canvas.pixels[0], 0, "the corner pixel is outside the arc");
-        assert_eq!(canvas.pixels[10 * 20 + 10], 0xffffff);
+        assert_eq!(canvas.pixels[10 * 20 + 10], 0xff_ffff);
         assert_eq!(
-            canvas.pixels[10], 0xffffff,
+            canvas.pixels[10], 0xff_ffff,
             "the top edge's middle is filled"
         );
     }
@@ -429,8 +429,8 @@ mod tests {
             .blit(&picture, Rect::new(0.0, 0.0, 2.0, 10.0))
             .unwrap();
         assert_eq!((at.w, at.h), (2.0, 2.0), "fitted to the room's width");
-        assert_eq!(canvas.pixels[0], 0xff0000);
-        assert_eq!(canvas.pixels[1], 0x0000ff);
+        assert_eq!(canvas.pixels[0], 0xff_0000);
+        assert_eq!(canvas.pixels[1], 0x00_00ff);
         assert_eq!(canvas.pixels[2], 0, "nothing past the picture");
     }
 }

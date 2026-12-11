@@ -6,6 +6,7 @@
 //! both the renderer and the mouse use them, so a click lands on the row that was drawn.
 
 use ::std::ffi::OsString;
+use ::std::fmt::Write as _;
 use ::std::ops::Range;
 use ::std::path::Path;
 
@@ -282,21 +283,35 @@ fn bar(share: f64, width: usize) -> String {
     fit(&bar, width)
 }
 
+/// One row of the panel: `text` cut to `width` at `row`, if the row is inside `area`.
+fn line(buf: &mut Buffer, area: Rect, width: usize, row: u16, text: &str, style: Style) {
+    if row < area.y + area.height {
+        buf.set_stringn(area.x, row, fit(text, width), width, style);
+    }
+}
+
 impl Widget for SidePanel<'_> {
-    #[allow(clippy::too_many_lines)] // quality debt: one widget's rows, drawn in the order they are seen
     fn render(self, area: Rect, buf: &mut Buffer) {
         // One column is left blank beside the treemap's border.
         let width = usize::from(area.width.saturating_sub(1));
         if width == 0 || area.height == 0 {
             return;
         }
-        let x = area.x;
-        let line = |buf: &mut Buffer, row: u16, text: &str, style: Style| {
-            if row < area.y + area.height {
-                buf.set_stringn(x, row, fit(text, width), width, style);
-            }
-        };
+        self.header(area, width, buf);
+        let rows = usize::from(area.height.saturating_sub(HEADER_ROWS));
+        if rows > 0 {
+            self.rows(area, width, rows, buf);
+        }
+    }
+}
 
+impl SidePanel<'_> {
+    /// The [`HEADER_ROWS`] above the list: the folder's path, its size and share of the scan,
+    /// what is in it, and the disk's use when the folder is a volume's root.
+    fn header(&self, area: Rect, width: usize, buf: &mut Buffer) {
+        let line = |buf: &mut Buffer, row: u16, text: &str, style: Style| {
+            line(buf, area, width, row, text, style);
+        };
         let heading = Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD);
@@ -372,11 +387,15 @@ impl Widget for SidePanel<'_> {
             };
             line(buf, area.y + 3, &first_that_fits(&lines, width), details);
         }
+    }
 
-        let rows = usize::from(area.height.saturating_sub(HEADER_ROWS));
-        if rows == 0 {
-            return;
-        }
+    /// The listing's `rows` under the header, the window of it holding the entry in hand:
+    /// each entry's share as a bar, its name, size and share, in the colours of
+    /// [`crate::ui::highlight::highlight`], and a count of the rows that did not fit.
+    fn rows(&self, area: Rect, width: usize, rows: usize, buf: &mut Buffer) {
+        let line = |buf: &mut Buffer, row: u16, text: &str, style: Style| {
+            line(buf, area, width, row, text, style);
+        };
         // Columns, dropped right to left as the panel narrows: the bar, then the percentage.
         let bar_width = if width >= 36 { 6 } else { 0 };
         let show_share = width >= 30;
@@ -399,12 +418,13 @@ impl Widget for SidePanel<'_> {
                 text.push(' ');
             }
             text.push_str(&fit(&name, name_width));
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "{:>size_width$}",
                 DisplaySize(entry.size as f64).to_string()
-            ));
+            );
             if show_share {
-                text.push_str(&format!(" {:>5.1}%", entry.percentage * 100.0));
+                let _ = write!(text, " {:>5.1}%", entry.percentage * 100.0);
             }
 
             let on_board = self.tiles.iter().any(|tile| tile.name == entry.name);

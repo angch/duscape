@@ -7,6 +7,7 @@
 //! and drawn — kitty graphics, sixels or half blocks in a terminal, a bitmap in a window — is the
 //! viewer's business, which it hands the reader as a closure.
 
+use ::std::fmt::Write as _;
 use ::std::fs::File;
 use ::std::io::Read;
 use ::std::path::Path;
@@ -50,7 +51,7 @@ impl Kind {
     pub fn format_name(self) -> &'static str {
         use image::ImageFormat;
         match self {
-            Kind::Picture(format) => match format {
+            Self::Picture(format) => match format {
                 ImageFormat::Png => "PNG",
                 ImageFormat::Jpeg => "JPEG",
                 ImageFormat::WebP => "WebP",
@@ -149,7 +150,9 @@ pub fn hex_dump(bytes: &[u8], max_lines: usize) -> Vec<String> {
                     line.push(if dash { '-' } else { ' ' });
                 }
                 match chunk.get(slot) {
-                    Some(byte) => line.push_str(&format!("{byte:02X}")),
+                    Some(byte) => {
+                        let _ = write!(line, "{byte:02X}");
+                    }
                     None => line.push_str("  "),
                 }
             }
@@ -464,7 +467,7 @@ impl<R: Wanted> Reader<R> {
         let _ = thread::Builder::new()
             .name("previewer".to_string())
             .spawn(move || run(&incoming, &picture, &on_ready));
-        Reader { requests }
+        Self { requests }
     }
 
     pub fn request(&self, request: R) {

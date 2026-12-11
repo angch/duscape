@@ -76,7 +76,7 @@ pub struct Board {
 
 impl Board {
     pub fn new(folder: &Folder) -> Self {
-        Board {
+        Self {
             tiles: vec![],
             unrenderable_tile_coordinates: None,
             hidden: Vec::new(),
@@ -265,7 +265,7 @@ impl Board {
             let hasher = FastBuildHasher::default();
             let files = &self.files;
             self.plan = tree_map.populate_steady(
-                files.iter().collect(),
+                &files.iter().collect::<Vec<_>>(),
                 &mut |index| hasher.hash_one(&files[index].name),
                 plan,
             );

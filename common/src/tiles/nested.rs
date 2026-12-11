@@ -144,7 +144,7 @@ pub struct Nesting {
 
 impl Default for Nesting {
     fn default() -> Self {
-        Nesting {
+        Self {
             max_depth: 64,
             label_rows: 3,
             margin: 1,
@@ -419,13 +419,13 @@ fn nest_into<'a>(
     let mut map = TreeMap::with_grid(&inside, grid);
     if steady.record {
         let plan = map.populate_steady(
-            files.iter().collect(),
+            &files.iter().collect::<Vec<_>>(),
             &mut |entry| path_key(&steady.hasher, place.key, ranking.name(entry)),
             steady.plans.and_then(|plans| plans.get(&place.key)),
         );
         out.plans.insert(place.key, plan);
     } else {
-        map.populate_tiles(files.iter().collect());
+        map.populate_tiles(&files.iter().collect::<Vec<_>>());
     }
     // Only the entries given a tile are named: the rest are specks, or nothing.
     for index in 0..map.tiles.len() {
@@ -545,7 +545,7 @@ mod tests {
     /// `big/` (a 600, b 300, `sub/` (c 250)), `medium.txt` 100.
     fn tree() -> FileTree {
         let root = Path::new("/r");
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         for (path, size, is_dir) in [
             ("big", 0, true),
             ("big/a", 600, false),
@@ -632,7 +632,7 @@ mod tests {
         // Equal sizes rank by name, as the whole listing sorts them; a limit in the middle of
         // a run of equals must take the first of them by name.
         let root = Path::new("/r");
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         for (name, size, is_dir) in [
             ("x", 500, false),
             ("t3", 100, false),
@@ -682,7 +682,7 @@ mod tests {
         use crate::tiles::Grid;
         // `many/`: one large file and a thousand small ones, which only a corner can show.
         let root = Path::new("/r");
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         tree.add_entry(meta(0, true), &root.join("many"));
         tree.add_entry(meta(1_000_000, false), &root.join("many/large"));
         for index in 0..1000 {

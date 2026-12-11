@@ -1,15 +1,15 @@
 use ::std::ffi::OsString;
 use ::std::fs;
 use ::std::io::Write;
-use ::std::path::PathBuf;
+use ::std::path::{Path, PathBuf};
 
 use crate::model::{FileOrFolder, FileTree, Folder};
 
 #[test]
 fn folder_add_file_updates_size() {
     let mut folder = Folder::default();
-    folder.add_file(PathBuf::from("a.txt"), 100);
-    folder.add_file(PathBuf::from("b.txt"), 250);
+    folder.add_file(Path::new("a.txt"), 100);
+    folder.add_file(Path::new("b.txt"), 250);
     assert_eq!(folder.sizes.disk, 350);
     assert_eq!(folder.num_descendants, 2);
 }
@@ -17,7 +17,7 @@ fn folder_add_file_updates_size() {
 #[test]
 fn folder_nested_path() {
     let mut folder = Folder::default();
-    folder.add_file(PathBuf::from("sub/file.txt"), 42);
+    folder.add_file(Path::new("sub/file.txt"), 42);
     assert_eq!(folder.sizes.disk, 42);
     let sub = folder.path(vec!["sub".into()]).expect("subfolder exists");
     match sub {
@@ -73,12 +73,12 @@ fn file_tree_delete_path() {
 fn deleting_a_folder_removes_the_folder_itself_from_the_count() {
     // Built the way a scan builds it: directories arrive as entries in their own right.
     let mut root = Folder::default();
-    root.add_file(PathBuf::from("keep.txt"), 10);
-    root.add_folder(PathBuf::from("sub"));
-    root.add_file(PathBuf::from("sub/one.txt"), 20);
-    root.add_file(PathBuf::from("sub/two.txt"), 30);
-    root.add_folder(PathBuf::from("sub/deeper"));
-    root.add_file(PathBuf::from("sub/deeper/three.txt"), 40);
+    root.add_file(Path::new("keep.txt"), 10);
+    root.add_folder(Path::new("sub"));
+    root.add_file(Path::new("sub/one.txt"), 20);
+    root.add_file(Path::new("sub/two.txt"), 30);
+    root.add_folder(Path::new("sub/deeper"));
+    root.add_file(Path::new("sub/deeper/three.txt"), 40);
     // keep.txt, sub, sub/one.txt, sub/two.txt, sub/deeper, sub/deeper/three.txt
     assert_eq!(root.num_descendants, 6);
     assert_eq!(root.sizes.disk, 100);
@@ -96,11 +96,11 @@ fn deleting_a_folder_removes_the_folder_itself_from_the_count() {
 #[test]
 fn deleting_a_nested_folder_updates_every_ancestor() {
     let mut root = Folder::default();
-    root.add_folder(PathBuf::from("a"));
-    root.add_folder(PathBuf::from("a/b"));
-    root.add_folder(PathBuf::from("a/b/c"));
-    root.add_file(PathBuf::from("a/b/c/file.txt"), 64);
-    root.add_file(PathBuf::from("a/other.txt"), 8);
+    root.add_folder(Path::new("a"));
+    root.add_folder(Path::new("a/b"));
+    root.add_folder(Path::new("a/b/c"));
+    root.add_file(Path::new("a/b/c/file.txt"), 64);
+    root.add_file(Path::new("a/other.txt"), 8);
     // a, a/b, a/b/c, a/b/c/file.txt, a/other.txt
     assert_eq!(root.num_descendants, 5);
 
@@ -415,13 +415,13 @@ mod sharded {
 
     fn folder_sizes(
         folder: &Folder,
-        at: PathBuf,
+        at: &Path,
         out: &mut BTreeMap<PathBuf, (crate::model::Sizes, u64)>,
     ) {
-        out.insert(at.clone(), (folder.sizes, folder.num_descendants));
+        out.insert(at.to_path_buf(), (folder.sizes, folder.num_descendants));
         for (name, node) in folder.contents.iter() {
             if let FileOrFolder::Folder(child) = node {
-                folder_sizes(child, at.join(name), out);
+                folder_sizes(child, &at.join(name), out);
             }
         }
     }
@@ -536,7 +536,7 @@ mod sharded {
             let mut groups = synthetic_groups(root, seed);
             let mut order: Vec<usize> = (0..groups.len()).collect();
             order.sort_by_key(|&i| keys.get(i).copied().unwrap_or(0));
-            let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+            let mut tree = FileTree::new(Folder::new(root), root);
             for i in order {
                 tree.add_dir_entries(::std::mem::replace(
                     &mut groups[i],
@@ -544,7 +544,7 @@ mod sharded {
                 ));
             }
             let mut sizes = BTreeMap::new();
-            folder_sizes(tree.get_current_folder(), PathBuf::new(), &mut sizes);
+            folder_sizes(tree.get_current_folder(), Path::new(""), &mut sizes);
             sizes
         }
 
@@ -574,7 +574,7 @@ mod sharded {
                 inline.add_dir_entries(group);
             }
             let mut expected = BTreeMap::new();
-            folder_sizes(inline.get_current_folder(), PathBuf::new(), &mut expected);
+            folder_sizes(inline.get_current_folder(), Path::new(""), &mut expected);
             assert!(
                 inline.hard_linked_files() > 0 && inline.reflinked_files() > 0,
                 "seed {seed} must exercise both kinds of sharing to prove anything"
@@ -595,7 +595,7 @@ mod sharded {
                 merged.replay_deferred();
 
                 let mut actual = BTreeMap::new();
-                folder_sizes(merged.get_current_folder(), PathBuf::new(), &mut actual);
+                folder_sizes(merged.get_current_folder(), Path::new(""), &mut actual);
                 assert_eq!(
                     actual, expected,
                     "seed {seed}, {shards} shards: folder sizes or descendant counts differ"
@@ -642,7 +642,7 @@ mod sharded {
         shard_a.replay_deferred();
 
         let mut sizes = BTreeMap::new();
-        folder_sizes(shard_a.get_current_folder(), PathBuf::new(), &mut sizes);
+        folder_sizes(shard_a.get_current_folder(), Path::new(""), &mut sizes);
         assert_eq!(sizes[&PathBuf::from("")].0.disk, 500);
         assert_eq!(sizes[&PathBuf::from("top")].0.disk, 500);
         assert_eq!(sizes[&PathBuf::from("top/inner")].0.disk, 300);
@@ -874,9 +874,8 @@ mod outline {
         for shown in ["a", "a/b", "a/b/c"] {
             let names: Vec<OsString> = shown.split('/').map(OsString::from).collect();
             let want = folder(&full, &shown.split('/').collect::<Vec<_>>());
-            let got = match capped.get_current_folder().path(names) {
-                Some(FileOrFolder::Folder(folder)) => folder,
-                _ => panic!("{shown} should exist in the capped outline"),
+            let Some(FileOrFolder::Folder(got)) = capped.get_current_folder().path(names) else {
+                panic!("{shown} should exist in the capped outline")
             };
             assert_eq!(got.sizes, want.sizes, "{shown} size");
             assert_eq!(
@@ -924,7 +923,7 @@ mod outline {
 fn tree_of(files: &[(&str, u128)]) -> FileTree {
     let mut folder = Folder::default();
     for (path, size) in files {
-        folder.add_file(PathBuf::from(path), *size);
+        folder.add_file(&PathBuf::from(path), *size);
     }
     FileTree::new(folder, PathBuf::from("/nonexistent/graft_root"))
 }

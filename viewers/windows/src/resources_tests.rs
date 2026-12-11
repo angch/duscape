@@ -90,7 +90,7 @@ struct Node {
     key: String,
     text: bool,
     value: Vec<u8>,
-    children: Vec<Node>,
+    children: Vec<Self>,
 }
 
 /// The node at the start of `bytes`, read as `VerQueryValueW` reads it: lengths, key, value and

@@ -167,7 +167,7 @@ impl Fs {
             };
             tables.push((used > 0).then_some((table, used)));
         }
-        Ok(Fs {
+        Ok(Self {
             file,
             device: device.to_path_buf(),
             block_size,
@@ -700,7 +700,7 @@ pub fn walk_ext4(root: &Path, options: ScanOptions, focus: &Focus) -> Option<Ext
     let reader = ::std::thread::Builder::new()
         .name("ext4_reader".to_string())
         .spawn(move || {
-            if let Err(error) = read_tree(fs, inodes, root, root_ino, options, &focus, &sender)
+            if let Err(error) = read_tree(fs, inodes, &root, root_ino, &options, &focus, &sender)
                 && error != CONSUMER_GONE
             {
                 // Nothing to fall back to once directories have been handed on; say so.
@@ -716,13 +716,12 @@ pub fn walk_ext4(root: &Path, options: ScanOptions, focus: &Focus) -> Option<Ext
 }
 
 /// Read the directories under `root` a generation at a time and send each as it is parsed.
-#[allow(clippy::too_many_lines)] // quality debt: the device walk, a generation at a time
 fn read_tree(
     mut fs: Fs,
     mut inodes: Inodes,
-    root: Arc<Path>,
+    root: &Arc<Path>,
     root_ino: u64,
-    options: ScanOptions,
+    options: &ScanOptions,
     focus: &Focus,
     sender: &SyncSender<Vec<DirEntries>>,
 ) -> Result<(), String> {
@@ -731,89 +730,32 @@ fn read_tree(
         .unwrap_or_default()
         .into_iter()
         .map(|m| m.point)
-        .filter(|point| point.starts_with(&*root) && point.as_path() != &*root)
+        .filter(|point| point.starts_with(&**root) && point.as_path() != &**root)
         .collect();
-    let threads = super::thread_count(options).clamp(1, 16);
-    let block_size = u64::from(fs.block_size);
+    let threads = super::thread_count(*options).clamp(1, 16);
     // Printed under `--benchmark --bench-profile`, with the build profile.
     let trace = libduscape::model::files::profile::enabled();
     let mut generation = 0u32;
 
     let mut frontier = vec![Pending {
         ino: root_ino,
-        path: Arc::clone(&root),
+        path: Arc::clone(root),
         depth: 0,
     }];
-    let mut outbox: Vec<DirEntries> = Vec::new();
-    let mut outbox_entries = 0usize;
-    let send = |outbox: &mut Vec<DirEntries>| -> Result<(), String> {
-        sender
-            .send(::std::mem::take(outbox))
-            .map_err(|_| CONSUMER_GONE.to_string())
-    };
+    let mut outbox = Outbox::new(sender);
 
     while !frontier.is_empty() {
         let started = Instant::now();
-        // Where this generation's directories keep their blocks: `(block, frontier index)`.
-        let mut wanted: Vec<(u64, usize)> = Vec::new();
-        let mut entries_of: Vec<Entries> = (0..frontier.len()).map(|_| Vec::new()).collect();
-        // Directories of a shape this does not read, handed to the kernel walker whole, like a
-        // mount point; their own entry was already given by the parent's listing.
-        let mut handed_over: Vec<PathBuf> = Vec::new();
-        for (index, pending) in frontier.iter().enumerate() {
-            let Some(dir) = inodes.dirs.get(&pending.ino).cloned() else {
-                continue;
-            };
-            if !dir_is_readable(&fs, &dir) {
-                handed_over.push(pending.path.to_path_buf());
-                continue;
-            }
-            if dir.flags & INODE_INLINE_DATA_FL != 0 {
-                parse_dir_entries(&dir.block[4..], block_size as usize, &mut entries_of[index]);
-                continue;
-            }
-            for (_, physical, count) in dir_blocks(&mut fs, &dir)? {
-                for i in 0..count {
-                    wanted.push((physical + i, index));
-                }
-            }
-        }
-        wanted.sort_unstable();
-        let blocks: Vec<u64> = wanted.iter().map(|w| w.0).collect();
-        let runs = runs_of(&blocks, block_size, 8);
-        let bytes: u64 = runs.iter().map(|r| r.1).sum();
-        {
-            let fs_ref: &Fs = &fs;
-            let wanted_ref = &wanted;
-            let parsed = sweep(fs_ref, &runs, threads, |start, buffer| {
-                // Every wanted block inside this run, parsed for its directory.
-                let first = start / block_size;
-                let from = wanted_ref.partition_point(|w| w.0 < first);
-                let mut out: Vec<(usize, Entries)> = Vec::new();
-                for &(block, index) in &wanted_ref[from..] {
-                    let at = ((block - first) * block_size) as usize;
-                    if at + block_size as usize > buffer.len() {
-                        break;
-                    }
-                    let mut entries = Vec::new();
-                    parse_dir_entries(
-                        &buffer[at..at + block_size as usize],
-                        block_size as usize,
-                        &mut entries,
-                    );
-                    out.push((index, entries));
-                }
-                out
-            })?;
-            for (index, entries) in parsed.into_iter().flatten() {
-                entries_of[index].extend(entries);
-            }
-        }
-        fs.bytes_read += bytes;
+        let read = read_generation(&mut fs, &inodes, &frontier, threads)?;
         let dirs_done = Instant::now();
 
         // The inodes those names point at, in one sweep.
-        let mut children: Vec<u64> = entries_of.iter().flatten().map(|(ino, _)| *ino).collect();
+        let mut children: Vec<u64> = read
+            .entries_of
+            .iter()
+            .flatten()
+            .map(|(ino, _)| *ino)
+            .collect();
         let names = children.len();
         let before = fs.bytes_read;
         inodes.fetch(&mut fs, &mut children, threads)?;
@@ -821,9 +763,9 @@ fn read_tree(
             eprintln!(
                 "  ext4 generation {generation}: {} dirs, {} blocks in {} runs ({} MiB) {:.3}s; {} names, {} inodes fetched ({} MiB) {:.3}s",
                 frontier.len(),
-                blocks.len(),
-                runs.len(),
-                bytes >> 20,
+                read.blocks,
+                read.runs,
+                read.bytes >> 20,
                 dirs_done.duration_since(started).as_secs_f64(),
                 names,
                 children.len(),
@@ -833,119 +775,24 @@ fn read_tree(
         }
         generation += 1;
 
-        // Hand each directory on, and gather the next generation: the batches are built on
-        // several threads, a slice of the generation each, since this is where the names are
-        // copied and the entries looked up, and a generation can be sixty thousand directories.
         let emit_started = Instant::now();
-        let built: Vec<(Vec<DirEntries>, Vec<Pending>, Vec<PathBuf>)> = {
-            let inodes_ref = &inodes;
-            let mounts_ref = &mounts;
-            let frontier_ref = &frontier;
-            let jobs: Vec<(usize, Entries)> = entries_of.into_iter().enumerate().collect();
-            let per_thread = jobs.len().div_ceil(threads).max(1);
-            ::std::thread::scope(|scope| {
-                let handles: Vec<_> = jobs
-                    .chunks(per_thread)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            let mut directories = Vec::with_capacity(chunk.len());
-                            let mut next = Vec::new();
-                            let mut mounted = Vec::new();
-                            for (index, entries) in chunk {
-                                let pending = &frontier_ref[*index];
-                                let mut directory = DirEntries::with_capacity(
-                                    Arc::clone(&pending.path),
-                                    entries.len(),
-                                    entries.iter().map(|(_, name)| name.len()).sum(),
-                                );
-                                let descend =
-                                    options.max_depth.is_none_or(|max| pending.depth + 1 < max);
-                                for (ino, name) in entries {
-                                    let name = OsStr::from_bytes(name);
-                                    let Some(meta) = inodes_ref.metas.get(ino).copied() else {
-                                        directory.fail(
-                                            "stat",
-                                            Some(name),
-                                            "its inode is not in the table read from the device",
-                                        );
-                                        continue;
-                                    };
-                                    let is_dir = meta.mode & S_IFMT == S_IFDIR;
-                                    directory.push(
-                                        name,
-                                        EntryMeta {
-                                            size: meta.on_disk,
-                                            apparent: meta.size,
-                                            inode: *ino,
-                                            links: u64::from(meta.links),
-                                            is_dir,
-                                            shared_extent: 0,
-                                        },
-                                    );
-                                    // A share's snapshots, seen by name: listed, not entered.
-                                    let left_out = is_dir
-                                        && directory.leave_out(name, descend, options.snapshots);
-                                    if is_dir && descend && !left_out {
-                                        let path = pending.path.join(name);
-                                        if mounts_ref.iter().any(|m| m.as_path() == path.as_path())
-                                        {
-                                            mounted.push(path);
-                                            continue;
-                                        }
-                                        next.push(Pending {
-                                            ino: *ino,
-                                            path: Arc::from(path.as_path()),
-                                            depth: pending.depth + 1,
-                                        });
-                                    }
-                                }
-                                directory.shrink();
-                                directories.push(directory);
-                            }
-                            (directories, next, mounted)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|panic| ::std::panic::resume_unwind(panic))
-                    })
-                    .collect()
-            })
-        };
+        let built = build_batches(
+            read.entries_of,
+            &frontier,
+            &inodes,
+            &mounts,
+            options,
+            threads,
+        );
         let mut next = Vec::new();
+        let mut handed_over = read.handed_over;
         for (directories, more, mounted) in built {
             for directory in directories {
-                outbox_entries += directory.len().max(1);
-                outbox.push(directory);
-                if outbox_entries >= SEND_BATCH {
-                    outbox_entries = 0;
-                    send(&mut outbox)?;
-                }
+                outbox.push(directory)?;
             }
             next.extend(more);
             for path in mounted.into_iter().chain(handed_over.drain(..)) {
-                // Another filesystem is mounted here, or a directory this does not read: what is
-                // under it is the kernel walk's to read, if the scan would enter it at all.
-                if super::linux::walk_would_enter(&root, &path, options) {
-                    let depth = path
-                        .strip_prefix(&*root)
-                        .map_or(0, |p| p.components().count());
-                    let mut below = options;
-                    below.max_depth = options.max_depth.map(|max| max.saturating_sub(depth));
-                    for sub in
-                        super::linux::walk_linux(&path, super::thread_count(options), below, focus)
-                    {
-                        outbox_entries += sub.len().max(1);
-                        outbox.push(sub);
-                        if outbox_entries >= SEND_BATCH {
-                            outbox_entries = 0;
-                            send(&mut outbox)?;
-                        }
-                    }
-                }
+                hand_to_kernel(&path, root, options, focus, &mut outbox)?;
             }
         }
         if trace {
@@ -961,8 +808,232 @@ fn read_tree(
         }
         frontier = next;
     }
-    if !outbox.is_empty() {
-        send(&mut outbox)?;
+    outbox.flush()
+}
+
+/// The directories handed on to the builders, in batches of about [`SEND_BATCH`] entries
+/// (an empty directory counting one), so neither side waits on the other a directory at a time.
+struct Outbox<'a> {
+    sender: &'a SyncSender<Vec<DirEntries>>,
+    batch: Vec<DirEntries>,
+    entries: usize,
+}
+
+impl<'a> Outbox<'a> {
+    fn new(sender: &'a SyncSender<Vec<DirEntries>>) -> Self {
+        Self {
+            sender,
+            batch: Vec::new(),
+            entries: 0,
+        }
+    }
+
+    fn push(&mut self, directory: DirEntries) -> Result<(), String> {
+        self.entries += directory.len().max(1);
+        self.batch.push(directory);
+        if self.entries >= SEND_BATCH {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Send what is batched, if anything; `CONSUMER_GONE` once nobody takes it.
+    fn flush(&mut self) -> Result<(), String> {
+        self.entries = 0;
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        self.sender
+            .send(::std::mem::take(&mut self.batch))
+            .map_err(|_| CONSUMER_GONE.to_string())
+    }
+}
+
+/// One generation's directory blocks, read and parsed: the entries of each directory in
+/// `frontier`, by its index there.
+struct Generation {
+    entries_of: Vec<Entries>,
+    /// Directories of a shape this does not read, handed to the kernel walker whole, like a
+    /// mount point; their own entry was already given by the parent's listing.
+    handed_over: Vec<PathBuf>,
+    /// For the trace: the blocks wanted, the runs they were read in, and the bytes those took.
+    blocks: usize,
+    runs: usize,
+    bytes: u64,
+}
+
+/// Where every directory of `frontier` keeps its blocks, then one sweep of the device over
+/// them in `threads`, each block parsed for its directory as it lands.
+fn read_generation(
+    fs: &mut Fs,
+    inodes: &Inodes,
+    frontier: &[Pending],
+    threads: usize,
+) -> Result<Generation, String> {
+    let block_size = u64::from(fs.block_size);
+    // Where this generation's directories keep their blocks: `(block, frontier index)`.
+    let mut wanted: Vec<(u64, usize)> = Vec::new();
+    let mut entries_of: Vec<Entries> = (0..frontier.len()).map(|_| Vec::new()).collect();
+    let mut handed_over: Vec<PathBuf> = Vec::new();
+    for (index, pending) in frontier.iter().enumerate() {
+        let Some(dir) = inodes.dirs.get(&pending.ino).cloned() else {
+            continue;
+        };
+        if !dir_is_readable(fs, &dir) {
+            handed_over.push(pending.path.to_path_buf());
+            continue;
+        }
+        if dir.flags & INODE_INLINE_DATA_FL != 0 {
+            parse_dir_entries(&dir.block[4..], block_size as usize, &mut entries_of[index]);
+            continue;
+        }
+        for (_, physical, count) in dir_blocks(fs, &dir)? {
+            for i in 0..count {
+                wanted.push((physical + i, index));
+            }
+        }
+    }
+    wanted.sort_unstable();
+    let blocks: Vec<u64> = wanted.iter().map(|w| w.0).collect();
+    let runs = runs_of(&blocks, block_size, 8);
+    let bytes: u64 = runs.iter().map(|r| r.1).sum();
+    let parsed = sweep(fs, &runs, threads, |start, buffer| {
+        // Every wanted block inside this run, parsed for its directory.
+        let first = start / block_size;
+        let from = wanted.partition_point(|w| w.0 < first);
+        let mut out: Vec<(usize, Entries)> = Vec::new();
+        for &(block, index) in &wanted[from..] {
+            let at = ((block - first) * block_size) as usize;
+            if at + block_size as usize > buffer.len() {
+                break;
+            }
+            let mut entries = Vec::new();
+            parse_dir_entries(
+                &buffer[at..at + block_size as usize],
+                block_size as usize,
+                &mut entries,
+            );
+            out.push((index, entries));
+        }
+        out
+    })?;
+    for (index, entries) in parsed.into_iter().flatten() {
+        entries_of[index].extend(entries);
+    }
+    fs.bytes_read += bytes;
+    Ok(Generation {
+        entries_of,
+        handed_over,
+        blocks: blocks.len(),
+        runs: runs.len(),
+        bytes,
+    })
+}
+
+/// Each directory of the generation as the `DirEntries` the builders take, with the next
+/// generation and the mount points met: built on `threads`, a slice of the generation each,
+/// since this is where the names are copied and the entries looked up, and a generation can
+/// be sixty thousand directories.
+fn build_batches(
+    entries_of: Vec<Entries>,
+    frontier: &[Pending],
+    inodes: &Inodes,
+    mounts: &[PathBuf],
+    options: &ScanOptions,
+    threads: usize,
+) -> Vec<(Vec<DirEntries>, Vec<Pending>, Vec<PathBuf>)> {
+    let jobs: Vec<(usize, Entries)> = entries_of.into_iter().enumerate().collect();
+    let per_thread = jobs.len().div_ceil(threads).max(1);
+    ::std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(per_thread)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut directories = Vec::with_capacity(chunk.len());
+                    let mut next = Vec::new();
+                    let mut mounted = Vec::new();
+                    for (index, entries) in chunk {
+                        let pending = &frontier[*index];
+                        let mut directory = DirEntries::with_capacity(
+                            Arc::clone(&pending.path),
+                            entries.len(),
+                            entries.iter().map(|(_, name)| name.len()).sum(),
+                        );
+                        let descend = options.max_depth.is_none_or(|max| pending.depth + 1 < max);
+                        for (ino, name) in entries {
+                            let name = OsStr::from_bytes(name);
+                            let Some(meta) = inodes.metas.get(ino).copied() else {
+                                directory.fail(
+                                    "stat",
+                                    Some(name),
+                                    "its inode is not in the table read from the device",
+                                );
+                                continue;
+                            };
+                            let is_dir = meta.mode & S_IFMT == S_IFDIR;
+                            directory.push(
+                                name,
+                                EntryMeta {
+                                    size: meta.on_disk,
+                                    apparent: meta.size,
+                                    inode: *ino,
+                                    links: u64::from(meta.links),
+                                    is_dir,
+                                    shared_extent: 0,
+                                },
+                            );
+                            // A share's snapshots, seen by name: listed, not entered.
+                            let left_out =
+                                is_dir && directory.leave_out(name, descend, options.snapshots);
+                            if is_dir && descend && !left_out {
+                                let path = pending.path.join(name);
+                                if mounts.iter().any(|m| m.as_path() == path.as_path()) {
+                                    mounted.push(path);
+                                    continue;
+                                }
+                                next.push(Pending {
+                                    ino: *ino,
+                                    path: Arc::from(path.as_path()),
+                                    depth: pending.depth + 1,
+                                });
+                            }
+                        }
+                        directory.shrink();
+                        directories.push(directory);
+                    }
+                    (directories, next, mounted)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| ::std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// Another filesystem is mounted at `path`, or it is a directory this does not read: what is
+/// under it is the kernel walk's to read, if the scan would enter it at all.
+fn hand_to_kernel(
+    path: &Path,
+    root: &Arc<Path>,
+    options: &ScanOptions,
+    focus: &Focus,
+    outbox: &mut Outbox<'_>,
+) -> Result<(), String> {
+    if !super::linux::walk_would_enter(root, path, *options) {
+        return Ok(());
+    }
+    let depth = path
+        .strip_prefix(root.as_ref())
+        .map_or(0, |p| p.components().count());
+    let mut below = *options;
+    below.max_depth = options.max_depth.map(|max| max.saturating_sub(depth));
+    for sub in super::linux::walk_linux(path, super::thread_count(*options), below, focus) {
+        outbox.push(sub)?;
     }
     Ok(())
 }
@@ -1049,6 +1120,7 @@ mod tests {
     /// entry. Elsewhere this passes without looking.
     #[test]
     fn device_walk_agrees_with_kernel_walk() {
+        type Seen = Vec<(PathBuf, Vec<(String, u64, u64, bool)>)>;
         let dir = std::env::temp_dir().join("duscape_ext4_device_walk");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("a/b/c")).expect("mkdir");
@@ -1068,7 +1140,6 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        type Seen = Vec<(PathBuf, Vec<(String, u64, u64, bool)>)>;
         let mut from_device: Seen = device
             .map(|d| {
                 let mut entries: Vec<(String, u64, u64, bool)> = d

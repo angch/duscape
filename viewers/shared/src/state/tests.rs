@@ -1,12 +1,16 @@
+use ::std::ffi::OsStr;
 use ::std::fs;
 use ::std::sync::atomic::AtomicBool;
 use ::std::sync::{Arc, Mutex, mpsc};
 
+use super::relayout::{FREE_SPACE_COLOR, SpeckColors, UNSCANNED_COLOR};
 use super::*;
-use crate::deleting;
+use crate::deleting::{self, Failure};
+use duscape_scan::rescan::Outcome;
 use duscape_scan::scan_into_tree;
 use libduscape::format::quote_path_for_shell;
-use libduscape::{EntryMeta, ScanOptions};
+use libduscape::tiles::{FileType, Tile};
+use libduscape::{DirSummary, EntryMeta, FileToDelete, ScanOptions};
 
 const ROOT: &str = "/duscape-mac-test-root";
 
@@ -83,7 +87,7 @@ fn meta(size: u64, is_dir: bool) -> EntryMeta {
 fn viewer() -> Viewer {
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     for (path, size, is_dir) in [
         ("big", 0, true),
         ("big/a", 600, false),
@@ -1228,7 +1232,7 @@ fn copying_a_nested_row_copies_its_own_path() {
 fn in_pixel_cells_the_nesting_goes_down_to_what_the_screen_can_show() {
     let root = Path::new(ROOT);
     let tree = || {
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         tree.add_entry(meta(0, true), &root.join("big"));
         tree.add_entry(meta(400_000, false), &root.join("big/huge"));
         tree.add_entry(meta(0, true), &root.join("big/many"));
@@ -1309,7 +1313,7 @@ fn in_pixel_cells_the_nesting_goes_down_to_what_the_screen_can_show() {
 fn the_small_files_corner_is_filled_with_a_speck_for_each_entry_in_pixel_cells() {
     let root = Path::new(ROOT);
     let tree = || {
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         tree.add_entry(meta(10_000_000, false), &root.join("huge.bin"));
         for index in 0..3000 {
             tree.add_entry(meta(100, false), &root.join(format!("f{index}.txt")));
@@ -1358,7 +1362,7 @@ fn the_small_files_corner_is_filled_with_a_speck_for_each_entry_in_pixel_cells()
 #[test]
 fn a_nested_folders_small_files_corner_is_filled_with_specks() {
     let root = Path::new(ROOT);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     tree.add_entry(meta(0, true), &root.join("winsxs"));
     tree.add_entry(meta(2_000_000, false), &root.join("winsxs/big.cab"));
     for index in 0..3000 {
@@ -1410,7 +1414,7 @@ fn a_nested_folders_small_files_corner_is_filled_with_specks() {
 #[test]
 fn deferred_specks_come_in_a_second_pass_and_then_inline_once_they_are_quick() {
     let root = Path::new(ROOT);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     tree.add_entry(meta(10_000_000, false), &root.join("huge.bin"));
     for index in 0..500 {
         tree.add_entry(meta(100, false), &root.join(format!("f{index}.txt")));
@@ -1449,7 +1453,7 @@ fn deferred_specks_come_in_a_second_pass_and_then_inline_once_they_are_quick() {
 fn the_second_pass_completes_a_nesting_the_first_cut_short() {
     let root = Path::new(ROOT);
     let tree = || {
-        let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+        let mut tree = FileTree::new(Folder::new(root), root);
         for a in 0..6 {
             for b in 0..6 {
                 for c in 0..4 {
@@ -1499,7 +1503,7 @@ fn the_second_pass_completes_a_nesting_the_first_cut_short() {
 /// `viewer()`'s folder with `big/a` at `a` bytes.
 fn tree_with(a: u64) -> FileTree {
     let root = Path::new(ROOT);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     for (path, size, is_dir) in [
         ("big", 0, true),
         ("big/a", a, false),
@@ -1650,7 +1654,7 @@ fn a_nas_folder_is_described_in_the_status_line() {
     );
     let plain = FileMetadata {
         name: OsString::from("recycle"),
-        ..entry.clone()
+        ..entry
     };
     assert!(
         describe(&plain).ends_with("folder, 3 items"),
@@ -1694,7 +1698,7 @@ fn viewer_with_free(source: fn(&Path) -> Option<(u64, u64)>) -> Viewer {
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
     viewer.set_volume_free_source(source);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     for (path, size, is_dir) in [
         ("big", 0, true),
         ("big/a", 600, false),
@@ -1711,11 +1715,14 @@ fn viewer_with_free(source: fn(&Path) -> Option<(u64, u64)>) -> Viewer {
     viewer
 }
 
+// The three stand in for `os::volume_free`, so each has its shape, `Some` or not.
+#[allow(clippy::unnecessary_wraps)]
 /// As much free as used, and the scan has found all that is used.
 fn as_much_free_as_used(_: &Path) -> Option<(u64, u64)> {
     Some((1450, 1450))
 }
 
+#[allow(clippy::unnecessary_wraps)]
 /// The volume says it uses more than the scan finds: 1450 found of 2900 used, 2900 free.
 fn half_unscanned(_: &Path) -> Option<(u64, u64)> {
     Some((2900, 2900))
@@ -1992,7 +1999,7 @@ fn marking_a_folder_of_many_entries_stays_quick() {
     const FILES: usize = 40_000;
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     for index in 0..FILES {
         tree.add_entry(
             meta(1000 + index as u64, false),
@@ -2056,7 +2063,7 @@ fn a_network_share_shows_no_unscanned_strip() {
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
     viewer.set_volume_free_source(half_unscanned);
     viewer.set_network_root(true);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     tree.add_entry(meta(1450, false), &root.join("film.mkv"));
     viewer.resize(1200.0, 800.0);
     viewer.finish_scan(tree);
@@ -2075,7 +2082,7 @@ fn a_network_share_shows_no_unscanned_strip() {
 fn a_single_entry_is_counted_in_the_singular() {
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
-    let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+    let mut tree = FileTree::new(Folder::new(root), root);
     tree.add_entry(meta(100, false), &root.join("only.txt"));
     viewer.resize(1200.0, 800.0);
     viewer.finish_scan(tree);

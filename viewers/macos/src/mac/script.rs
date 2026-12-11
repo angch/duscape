@@ -126,6 +126,9 @@ fn modifiers(words: &str) -> Option<NSEventModifierFlags> {
 
 /// A key's hardware code and the characters it types, by name or as its own character.
 fn key(name: &str) -> Option<(u16, String)> {
+    // US-layout codes; the menus match on the characters, the view on these for the named
+    // keys only.
+    const CODES: &str = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.";
     let (code, characters) = match name {
         "left" => (123, "\u{f702}"),
         "right" => (124, "\u{f703}"),
@@ -149,9 +152,6 @@ fn key(name: &str) -> Option<(u16, String)> {
             if characters.next().is_some() {
                 return None;
             }
-            // US-layout codes; the menus match on the characters, the view on these for the
-            // keys above only.
-            const CODES: &str = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.";
             let lower = character.to_ascii_lowercase();
             let code = CODES.find(lower).unwrap_or(0) as u16;
             return Some((code, character.to_string()));
@@ -162,11 +162,11 @@ fn key(name: &str) -> Option<(u16, String)> {
 
 /// Run the script at the path `DUSCAPE_MAC_SCRIPT` names, if it does, and quit when it ends.
 pub fn run_from_environment() -> bool {
+    // Once: a script that scans another folder must not start itself again when that finishes.
+    static STARTED: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
     let Some(path) = ::std::env::var_os("DUSCAPE_MAC_SCRIPT") else {
         return false;
     };
-    // Once: a script that scans another folder must not start itself again when that finishes.
-    static STARTED: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, ::std::sync::atomic::Ordering::AcqRel) {
         return true;
     }
@@ -323,8 +323,7 @@ fn perform(view: &DiskView, step: Step) {
         Step::Clipboard(path) => {
             let text = NSPasteboard::generalPasteboard()
                 .stringForType(appkit::pasteboard_type_string())
-                .map(|text| text.to_string())
-                .unwrap_or_default();
+                .map_or_default(|text| text.to_string());
             if let Err(error) = ::std::fs::write(&path, text) {
                 eprintln!("script: {}: {error}", path.display());
             }

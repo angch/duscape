@@ -96,7 +96,7 @@ struct Handle(ffi::HANDLE);
 
 impl Handle {
     /// Open `path` for `access`, not following a final reparse point when `no_follow` is set.
-    fn open(path: &Path, access: u32, no_follow: bool) -> Option<Handle> {
+    fn open(path: &Path, access: u32, no_follow: bool) -> Option<Self> {
         let wide = wide_path(path);
         let flags = ffi::FILE_FLAG_BACKUP_SEMANTICS
             | if no_follow {
@@ -117,7 +117,7 @@ impl Handle {
                 ::std::ptr::null_mut(),
             )
         };
-        (handle != ffi::INVALID_HANDLE_VALUE).then_some(Handle(handle))
+        (handle != ffi::INVALID_HANDLE_VALUE).then_some(Self(handle))
     }
 }
 
@@ -311,7 +311,7 @@ mod metafiles {
     }
 
     impl Volume {
-        fn open(root: &Path) -> Option<Volume> {
+        fn open(root: &Path) -> Option<Self> {
             let Some(Component::Prefix(prefix)) = root.components().next() else {
                 return None;
             };
@@ -330,7 +330,7 @@ mod metafiles {
             let record_bytes = read_u32(&data, 48) as usize;
             let cluster_bytes = u64::from(read_u32(&data, 44));
             let volume_bytes = read_u64(&data, 16).saturating_mul(cluster_bytes);
-            ((512..=65536).contains(&record_bytes) && cluster_bytes > 0).then_some(Volume {
+            ((512..=65536).contains(&record_bytes) && cluster_bytes > 0).then_some(Self {
                 handle,
                 record_bytes,
                 cluster_bytes,
@@ -601,7 +601,6 @@ fn read_u64(buffer: &[u8], at: usize) -> u64 {
 const BUFFER_BYTES: usize = 64 * 1024;
 
 /// Read one directory, returning its entries and the subdirectories to descend into.
-#[allow(clippy::too_many_lines)] // quality debt: one directory's listing, decoded entry by entry
 fn read_directory(
     job: &Job,
     options: &ScanOptions,
@@ -677,57 +676,13 @@ fn read_directory(
         loop {
             let entry = &bytes[at..];
             let next = read_u32(entry, layout::NEXT_ENTRY_OFFSET) as usize;
-            let name_len = read_u32(entry, layout::FILE_NAME_LENGTH) as usize;
-            name_wide.clear();
-            name_wide.extend(
-                entry[name_at..name_at + name_len]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| u16::from_le_bytes(*pair)),
-            );
-
-            if !(name_wide[..] == [u16::from(b'.')] || name_wide[..] == [u16::from(b'.'); 2]) {
-                let attributes = read_u32(entry, layout::FILE_ATTRIBUTES);
-                let end_of_file = read_u64(entry, layout::END_OF_FILE);
-                let allocated = read_u64(entry, layout::ALLOCATION_SIZE);
-                let reparse_tag = if attributes & ffi::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-                    0
-                } else if class == CLASS_ID_EXTD {
-                    read_u32(entry, layout::EXTD_REPARSE_TAG)
-                } else {
-                    read_u32(entry, layout::EA_OR_REPARSE)
-                };
-                // Junctions, mounted folders and symbolic links are not followed, as `lstat` does
-                // not follow a symlink. Every other reparse point — OneDrive placeholders, dedup,
-                // WSL's special files — is a real file or directory with a tag on it.
-                let link = matches!(
-                    reparse_tag,
-                    ffi::IO_REPARSE_TAG_MOUNT_POINT | ffi::IO_REPARSE_TAG_SYMLINK
-                );
-                let is_dir = attributes & ffi::FILE_ATTRIBUTE_DIRECTORY != 0 && !link;
-
-                let file_id = if class == CLASS_ID_EXTD {
-                    // The low half is the NTFS file reference; the high half is zero on NTFS and
-                    // meaningful on ReFS. Fold both, with the volume, into one 64-bit identity.
-                    let low = read_u64(entry, layout::EXTD_FILE_ID);
-                    let high = read_u64(entry, layout::EXTD_FILE_ID + 8);
-                    crate::ntfs::fold_file_id(low, high, shared.volume)
-                } else {
-                    0
-                };
-
-                let name = OsString::from_wide(&name_wide);
-                let links =
-                    if !is_dir && job.track && file_id != 0 && allocated >= shared.track_from {
-                        LINKS_UNKNOWN
-                    } else {
-                        1
-                    };
-
+            if let Some((name, meta)) =
+                decode_entry(entry, class, name_at, &mut name_wide, shared, job)
+            {
                 // A share's snapshots, seen over the network: listed, not entered.
-                let left_out = is_dir && directory.leave_out(&name, descend, options.snapshots);
-                if is_dir && descend && !left_out {
+                let left_out =
+                    meta.is_dir && directory.leave_out(&name, descend, options.snapshots);
+                if meta.is_dir && descend && !left_out {
                     let path = job.path.join(&name);
                     let track = job.track
                         || (shared.stable_ids
@@ -738,18 +693,7 @@ fn read_directory(
                         track,
                     });
                 }
-
-                directory.push(
-                    &name,
-                    EntryMeta {
-                        size: allocated,
-                        apparent: end_of_file,
-                        inode: file_id,
-                        links,
-                        is_dir,
-                        shared_extent: 0,
-                    },
-                );
+                directory.push(&name, meta);
             }
 
             if next == 0 {
@@ -761,6 +705,76 @@ fn read_directory(
 
     directory.shrink();
     (directory, children)
+}
+
+/// The listing entry at the start of `entry` (of the information `class`, its name at
+/// `name_at`), as its name and what the walk keeps of it; `None` for `.` and `..`. `name_wide`
+/// is scratch, kept between entries so a listing allocates no name twice.
+fn decode_entry(
+    entry: &[u8],
+    class: usize,
+    name_at: usize,
+    name_wide: &mut Vec<u16>,
+    shared: &Shared,
+    job: &Job,
+) -> Option<(OsString, EntryMeta)> {
+    let name_len = read_u32(entry, layout::FILE_NAME_LENGTH) as usize;
+    name_wide.clear();
+    name_wide.extend(
+        entry[name_at..name_at + name_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair)),
+    );
+    if name_wide[..] == [u16::from(b'.')] || name_wide[..] == [u16::from(b'.'); 2] {
+        return None;
+    }
+    let attributes = read_u32(entry, layout::FILE_ATTRIBUTES);
+    let end_of_file = read_u64(entry, layout::END_OF_FILE);
+    let allocated = read_u64(entry, layout::ALLOCATION_SIZE);
+    let reparse_tag = if attributes & ffi::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        0
+    } else if class == CLASS_ID_EXTD {
+        read_u32(entry, layout::EXTD_REPARSE_TAG)
+    } else {
+        read_u32(entry, layout::EA_OR_REPARSE)
+    };
+    // Junctions, mounted folders and symbolic links are not followed, as `lstat` does
+    // not follow a symlink. Every other reparse point — OneDrive placeholders, dedup,
+    // WSL's special files — is a real file or directory with a tag on it.
+    let link = matches!(
+        reparse_tag,
+        ffi::IO_REPARSE_TAG_MOUNT_POINT | ffi::IO_REPARSE_TAG_SYMLINK
+    );
+    let is_dir = attributes & ffi::FILE_ATTRIBUTE_DIRECTORY != 0 && !link;
+
+    let file_id = if class == CLASS_ID_EXTD {
+        // The low half is the NTFS file reference; the high half is zero on NTFS and
+        // meaningful on ReFS. Fold both, with the volume, into one 64-bit identity.
+        let low = read_u64(entry, layout::EXTD_FILE_ID);
+        let high = read_u64(entry, layout::EXTD_FILE_ID + 8);
+        crate::ntfs::fold_file_id(low, high, shared.volume)
+    } else {
+        0
+    };
+
+    let links = if !is_dir && job.track && file_id != 0 && allocated >= shared.track_from {
+        LINKS_UNKNOWN
+    } else {
+        1
+    };
+    Some((
+        OsString::from_wide(name_wide),
+        EntryMeta {
+            size: allocated,
+            apparent: end_of_file,
+            inode: file_id,
+            links,
+            is_dir,
+            shared_extent: 0,
+        },
+    ))
 }
 
 /// A walk in progress. Dropping it stops the workers rather than waiting for the tree.
@@ -805,12 +819,12 @@ pub fn walk_windows(
     options: ScanOptions,
     focus: &Focus,
 ) -> WindowsWalk {
-    let root: PathBuf = libduscape::os::canonical_root(root);
-    let root: Arc<Path> = Arc::from(root.as_path());
-
     // Elevated, this lets the walk into every folder, as WizTree's does; unelevated it is a no-op.
     // Once per process: the privilege stays on once enabled.
     static BACKUP_PRIVILEGE: ::std::sync::OnceLock<bool> = ::std::sync::OnceLock::new();
+    let root: PathBuf = libduscape::os::canonical_root(root);
+    let root: Arc<Path> = Arc::from(root.as_path());
+
     let elevated = *BACKUP_PRIVILEGE.get_or_init(libduscape::os::enable_backup_privilege);
 
     // Elevated, the walk reaches folders the hot spots were never chosen for — other users'

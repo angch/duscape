@@ -141,48 +141,41 @@ impl<'a> TitleLine<'a> {
 }
 
 impl<'a> Widget for TitleLine<'a> {
-    #[allow(clippy::too_many_lines)] // quality debt: the title's segments, fitted left to right
     fn render(self, rect: Rect, buf: &mut Buffer) {
         if let Some(copied) = self.clipboard_flash {
             render_clipboard_flash(copied, rect, buf);
             return;
         }
-        let base_path = &libduscape::format::shown_path(self.base_path_info.path);
-        let current_path = {
-            let mut current_path_relative_to_base = PathBuf::new();
-            let base_path_len = self.base_path_info.path.iter().count();
-            for folder in self.current_path_info.path.iter().skip(base_path_len) {
-                current_path_relative_to_base.push(folder);
-            }
-            current_path_relative_to_base.to_string_lossy().into_owned()
-        };
-        let separator = if base_path.ends_with(::std::path::MAIN_SEPARATOR) {
-            // eg. if base_path is "/", we don't want current path to
-            // also start with "/" otherwise we'll have "//path_to_my/location"
-            // instead of "/path_to_my/location"
-            String::new()
-        } else {
-            format!("{}", ::std::path::MAIN_SEPARATOR)
-        };
-        let total_size = DisplaySize(self.base_path_info.size as f64);
-        let total_descendants = DisplayCount(self.base_path_info.num_descendants);
-        let current_folder_size = DisplaySize(self.current_path_info.size as f64);
-        let current_folder_descendants = DisplayCount(self.current_path_info.num_descendants);
-        let space_freed = DisplaySize(self.space_freed as f64);
-
         let mut default_style = Style::default().fg(Color::Yellow);
         if !self.show_loading {
             default_style = default_style.add_modifier(Modifier::BOLD);
-        };
+        }
         let mut title_telescope = TitleTelescope::new(default_style);
+        self.append_totals(&mut title_telescope, default_style);
+        self.append_path(&mut title_telescope, default_style);
+        title_telescope
+            .loading(self.show_loading, self.progress_indicator)
+            .path_error(self.path_error)
+            .size_flash(self.flash_space)
+            .render(rect, buf);
+    }
+}
+
+impl TitleLine<'_> {
+    /// The left side: the scan's total and what it is still doing, the space freed, what was
+    /// outside the scan or failed to read, and a warning when running as root — each in
+    /// shorter forms for a narrower terminal.
+    fn append_totals(&self, title_telescope: &mut TitleTelescope, default_style: Style) {
+        let total_size = DisplaySize(self.base_path_info.size as f64);
+        let total_descendants = DisplayCount(self.base_path_info.num_descendants);
+        let space_freed = DisplaySize(self.space_freed as f64);
         if self.show_loading {
             title_telescope.append_to_left_side(vec![
                 CellSizeOpt::new(format!(
-                    "Scanning: {} ({} files)",
-                    total_size, total_descendants
+                    "Scanning: {total_size} ({total_descendants} files)"
                 )),
-                CellSizeOpt::new(format!("Scanning: {}", total_size)),
-                CellSizeOpt::new(format!("{}", total_size)),
+                CellSizeOpt::new(format!("Scanning: {total_size}")),
+                CellSizeOpt::new(format!("{total_size}")),
             ]);
         } else {
             // The default is on-disk usage — the space actually held, after compression and
@@ -194,17 +187,13 @@ impl<'a> Widget for TitleLine<'a> {
             };
             title_telescope.append_to_left_side(vec![
                 CellSizeOpt::new(format!(
-                    "{}: {} ({} files), freed: {}",
-                    total_label, total_size, total_descendants, space_freed
+                    "{total_label}: {total_size} ({total_descendants} files), freed: {space_freed}"
                 )),
-                CellSizeOpt::new(format!(
-                    "{}: {}, freed: {}",
-                    total_label, total_size, space_freed
-                )),
-                CellSizeOpt::new(format!("Total: {}", total_size)),
-                CellSizeOpt::new(format!("{}", total_size)),
+                CellSizeOpt::new(format!("{total_label}: {total_size}, freed: {space_freed}")),
+                CellSizeOpt::new(format!("Total: {total_size}")),
+                CellSizeOpt::new(format!("{total_size}")),
             ]);
-        };
+        }
         if let (false, Some(elapsed)) = (self.show_loading, self.scan_duration) {
             let scanned = format_scan_time(elapsed);
             title_telescope.append_to_left_side(vec![
@@ -236,9 +225,9 @@ impl<'a> Widget for TitleLine<'a> {
         if let Some(read_errors) = self.read_errors {
             let read_errors = DisplayCount(read_errors);
             title_telescope.append_to_left_side(vec![
-                CellSizeOpt::new(format!(" (failed to read {} files)", read_errors))
+                CellSizeOpt::new(format!(" (failed to read {read_errors} files)"))
                     .style(default_style.fg(Color::Red)),
-                CellSizeOpt::new(format!(" ({} errors)", read_errors))
+                CellSizeOpt::new(format!(" ({read_errors} errors)"))
                     .style(default_style.fg(Color::Red)),
                 CellSizeOpt::new(" (errors)".to_string()).style(default_style.fg(Color::Red)),
             ]);
@@ -252,39 +241,52 @@ impl<'a> Widget for TitleLine<'a> {
                 CellSizeOpt::new(" (root)".to_string()).style(default_style.fg(Color::Red)),
             ]);
         }
-        title_telescope.append_to_right_side(vec![CellSizeOpt::new(base_path.to_string())]);
+    }
+
+    /// The right side: the scan's root, the folder shown under it with its size and count,
+    /// and the entries a zoom hides.
+    fn append_path(&self, title_telescope: &mut TitleTelescope, default_style: Style) {
+        let base_path = &libduscape::format::shown_path(self.base_path_info.path);
+        let current_path = {
+            let mut current_path_relative_to_base = PathBuf::new();
+            let base_path_len = self.base_path_info.path.iter().count();
+            for folder in self.current_path_info.path.iter().skip(base_path_len) {
+                current_path_relative_to_base.push(folder);
+            }
+            current_path_relative_to_base.to_string_lossy().into_owned()
+        };
+        let separator = if base_path.ends_with(::std::path::MAIN_SEPARATOR) {
+            // eg. if base_path is "/", we don't want current path to
+            // also start with "/" otherwise we'll have "//path_to_my/location"
+            // instead of "/path_to_my/location"
+            String::new()
+        } else {
+            format!("{}", ::std::path::MAIN_SEPARATOR)
+        };
+        let current_folder_size = DisplaySize(self.current_path_info.size as f64);
+        let current_folder_descendants = DisplayCount(self.current_path_info.num_descendants);
+        title_telescope.append_to_right_side(vec![CellSizeOpt::new(base_path.clone())]);
         if !current_path.is_empty() {
             title_telescope.append_to_right_side(vec![
                 CellSizeOpt::new(format!(
-                    "{}{} ({}, {} files)",
-                    separator, current_path, current_folder_size, current_folder_descendants
+                    "{separator}{current_path} ({current_folder_size}, {current_folder_descendants} files)"
                 ))
                 .style(default_style.fg(Color::Green)),
                 CellSizeOpt::new(format!(
-                    "{}{} ({})",
-                    separator, current_path, current_folder_size
+                    "{separator}{current_path} ({current_folder_size})"
                 ))
                 .style(default_style.fg(Color::Green)),
-                CellSizeOpt::new(format!("{}{}", separator, current_path))
+                CellSizeOpt::new(format!("{separator}{current_path}"))
                     .style(default_style.fg(Color::Green)),
             ]);
         }
         if let Some(zoom_level) = self.zoom_level {
             title_telescope.append_to_right_side(vec![
-                CellSizeOpt::new(format!(
-                    " (+{} larger file(s), zoom out to show)",
-                    zoom_level
-                ))
-                .style(default_style.fg(Color::Green)),
-                CellSizeOpt::new(format!(" (+{} larger file(s))", zoom_level))
+                CellSizeOpt::new(format!(" (+{zoom_level} larger file(s), zoom out to show)"))
+                    .style(default_style.fg(Color::Green)),
+                CellSizeOpt::new(format!(" (+{zoom_level} larger file(s))"))
                     .style(default_style.fg(Color::Green)),
             ]);
         }
-
-        title_telescope
-            .loading(self.show_loading, self.progress_indicator)
-            .path_error(self.path_error)
-            .size_flash(self.flash_space)
-            .render(rect, buf);
     }
 }

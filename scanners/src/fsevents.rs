@@ -82,13 +82,13 @@ unsafe extern "C" {
 const UTF8: u32 = 0x0800_0100;
 
 impl Api {
-    fn load() -> Option<&'static Api> {
+    fn load() -> Option<&'static Self> {
         use std::sync::OnceLock;
         static API: OnceLock<Option<Api>> = OnceLock::new();
-        API.get_or_init(Api::open).as_ref()
+        API.get_or_init(Self::open).as_ref()
     }
 
-    fn open() -> Option<Api> {
+    fn open() -> Option<Self> {
         let path = c"/System/Library/Frameworks/CoreServices.framework/CoreServices";
         // SAFETY: a NUL-terminated path; dlopen returns null on failure.
         let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
@@ -113,7 +113,7 @@ impl Api {
         if callbacks.is_null() {
             return None;
         }
-        Some(Api {
+        Some(Self {
             get_current_event_id: function!(
                 c"FSEventsGetCurrentEventId",
                 unsafe extern "C" fn() -> u64
@@ -315,7 +315,7 @@ trait FromBytes {
 impl FromBytes for std::ffi::OsStr {
     fn from_encoded_bytes_unchecked_safe(bytes: &[u8]) -> &std::ffi::OsStr {
         use std::os::unix::ffi::OsStrExt;
-        std::ffi::OsStr::from_bytes(bytes)
+        Self::from_bytes(bytes)
     }
 }
 

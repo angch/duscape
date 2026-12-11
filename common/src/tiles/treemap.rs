@@ -27,7 +27,7 @@ pub struct Grid {
 
 impl Grid {
     /// A terminal's character cells: a tile holds a line of text in a border, 8×3.
-    pub const TERMINAL: Grid = Grid {
+    pub const TERMINAL: Self = Self {
         ratio: HEIGHT_WIDTH_RATIO,
         min_width: MINIMUM_WIDTH,
         min_height: MINIMUM_HEIGHT,
@@ -38,9 +38,9 @@ impl Grid {
     /// Square cells of one device pixel, where a tile is worth drawing once it is `min` pixels
     /// either way: what a window lays out in, so it shows every entry its screen can.
     #[must_use]
-    pub fn pixels(min: u16) -> Grid {
+    pub fn pixels(min: u16) -> Self {
         let min = min.max(1);
-        Grid {
+        Self {
             ratio: 1.0,
             min_width: min,
             min_height: min,
@@ -52,14 +52,14 @@ impl Grid {
 
 impl Default for Grid {
     fn default() -> Self {
-        Grid::TERMINAL
+        Self::TERMINAL
     }
 }
 
 /// How a layout cut its area into rows, for the next layout of the same folder to keep: each
 /// row's entries by key, in order, and which way the row ran. See
 /// [`TreeMap::populate_steady`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     rows: Vec<(bool, Vec<u64>)>,
 }
@@ -120,7 +120,7 @@ impl TreeMap {
     }
     /// A treemap over `bounds` in `grid`'s cells.
     pub fn with_grid(bounds: &Area, grid: Grid) -> Self {
-        TreeMap {
+        Self {
             tiles: vec![],
             unrenderable_tile_coordinates: None,
             hidden: Vec::new(),
@@ -130,8 +130,8 @@ impl TreeMap {
             space: Space::new(bounds, grid),
         }
     }
-    pub fn populate_tiles(&mut self, children: Vec<&FileMetadata>) {
-        self.squarify(&children);
+    pub fn populate_tiles(&mut self, children: &[&FileMetadata]) {
+        self.squarify(children);
         self.finish_corner();
     }
 
@@ -163,17 +163,17 @@ impl TreeMap {
     /// `i` for the plan, stably across layouts (its name's hash). Returns this layout's plan.
     pub fn populate_steady(
         &mut self,
-        children: Vec<&FileMetadata>,
+        children: &[&FileMetadata],
         key: &mut dyn FnMut(usize) -> u64,
         plan: Option<&Plan>,
     ) -> Plan {
-        let fresh = TreeMap::with_grid(&self.bounds, self.space.grid);
+        let fresh = Self::with_grid(&self.bounds, self.space.grid);
         if let Some(plan) = plan.filter(|plan| !plan.is_empty()) {
             let mut plan = plan.clone();
             // A planned entry grown too small for a tile is taken out of its row and laid out
             // with the new ones, and the plan tried again: a few times, then afresh.
             for _ in 0..3 {
-                match self.follow(&children, key, &plan) {
+                match self.follow(children, key, &plan) {
                     Followed::Yes => return self.plan(key),
                     Followed::No => break,
                     Followed::Without(keys) => {
@@ -181,7 +181,7 @@ impl TreeMap {
                             row.retain(|key| !keys.contains(key));
                         }
                         plan.rows.retain(|(_, row)| !row.is_empty());
-                        *self = TreeMap::with_grid(&self.bounds, self.space.grid);
+                        *self = Self::with_grid(&self.bounds, self.space.grid);
                     }
                 }
             }
@@ -409,7 +409,7 @@ pub(crate) struct Space {
 impl Space {
     pub(crate) fn new(bounds: &Area, grid: Grid) -> Self {
         let empty_space = RectFloat::new(bounds);
-        Space {
+        Self {
             total_size: empty_space.height * empty_space.width,
             empty_space,
             grid,

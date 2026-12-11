@@ -145,7 +145,7 @@ pub struct App {
 
 impl App {
     /// The window: on `root`, scanning at once, or with no folder offering the volumes.
-    pub fn new(root: Option<&Path>, options: ScanOptions) -> Result<App, String> {
+    pub fn new(root: Option<&Path>, options: ScanOptions) -> Result<Self, String> {
         let fonts = Fonts::system()?;
         let (tx, rx) = channel();
         let events = tx.clone();
@@ -177,7 +177,7 @@ impl App {
         viewer.set_pixel_scale(scale);
         viewer.defer_to_second_pass(true);
         viewer.resize(width, height);
-        let mut app = App {
+        let mut app = Self {
             viewer,
             chooser: root.is_none().then(|| Chooser::new(false)),
             chooser_rows: Vec::new(),
@@ -255,7 +255,11 @@ impl App {
                         if self.viewer.peek_tick() {
                             self.changed();
                         }
-                        if self.viewer.deleting().is_some_and(|d| d.shown()) {
+                        if self
+                            .viewer
+                            .deleting()
+                            .is_some_and(duscape_viewer::deleting::Deletion::shown)
+                        {
                             self.dirty = true;
                         }
                         if self.dirty {
@@ -521,7 +525,9 @@ impl App {
                     y,
                     ..
                 } => {
-                    self.viewer.deleting().is_some_and(|d| d.shown())
+                    self.viewer
+                        .deleting()
+                        .is_some_and(duscape_viewer::deleting::Deletion::shown)
                         && DeletionLayout::new(self.viewer.layout.bounds)
                             .cancel
                             .contains(x, y)
@@ -1252,8 +1258,7 @@ fn confirmation(files: &[FileToDelete], permanently: bool) -> (String, String) {
             "“{}”",
             one.path_to_file
                 .last()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|name| name.to_string_lossy().into_owned())
         ),
         many => format!("{} items", DisplayCount(many.len() as u64)),
     };

@@ -264,7 +264,7 @@ impl Contents {
     /// beneath it. Files cannot collide, for the reason above.
     pub fn merge_from(
         &mut self,
-        other: Contents,
+        other: Self,
         parent: DirRef,
         ledger: &mut HardLinks,
         remap: &mut [DirRef],
@@ -276,7 +276,7 @@ impl Contents {
             }
             return;
         }
-        let Contents { names, entries, .. } = other;
+        let Self { names, entries, .. } = other;
         let shift = self.absorb_names(names);
         for entry in entries {
             let offset = entry.offset + shift;

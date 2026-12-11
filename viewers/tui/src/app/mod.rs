@@ -1,6 +1,7 @@
 use ::ratatui::backend::Backend;
 use ::ratatui::layout::Rect;
 use ::std::ffi::{OsStr, OsString};
+use ::std::fmt::Write as _;
 use ::std::mem::ManuallyDrop;
 use ::std::path::PathBuf;
 use ::std::sync::mpsc::{Receiver, SyncSender};
@@ -180,7 +181,7 @@ where
         let mut file_tree = ManuallyDrop::new(FileTree::new(base_folder, path_in_filesystem));
         file_tree.shown = shown;
         let ui_effects = UiEffects::new();
-        App {
+        Self {
             is_running: true,
             loaded: false,
             board,
@@ -343,12 +344,13 @@ where
         if entry.file_type == libduscape::tiles::FileType::Folder {
             caption.push('/');
         }
-        caption.push_str(&format!(
+        let _ = write!(
+            caption,
             " · {}",
             libduscape::format::DisplaySize(entry.size as f64)
-        ));
+        );
         if let Some(description) = self.preview.picture_description() {
-            caption.push_str(&format!(" · {description}"));
+            let _ = write!(caption, " · {description}");
         }
         caption
     }
@@ -379,7 +381,7 @@ where
     pub(crate) fn set_working_dir(&mut self, working_dir: Option<PathBuf>) {
         self.working_dir = working_dir;
     }
-    pub fn start(&mut self, receiver: Receiver<Instruction>) {
+    pub fn start(&mut self, receiver: &Receiver<Instruction>) {
         handle_instructions(self, receiver);
         self.display.clear();
     }
@@ -438,7 +440,7 @@ where
             caption: self.preview_caption(),
         };
         self.display.render(
-            &mut self.file_tree,
+            &self.file_tree,
             &mut self.board,
             &self.ui_mode,
             &self.ui_effects,
@@ -479,7 +481,7 @@ where
                     }
                 }
             }
-        };
+        }
     }
     pub fn show_warning_modal(&mut self) {
         let files = self.get_files_to_delete();
@@ -1119,8 +1121,7 @@ where
                 let name = file
                     .path_to_file
                     .last()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|name| name.to_string_lossy().into_owned());
                 let more = if rest.is_empty() {
                     String::new()
                 } else {

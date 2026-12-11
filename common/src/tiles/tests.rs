@@ -6,8 +6,8 @@ use crate::tiles::{Area, Board, FileType, Grid, files_in_folder};
 #[test]
 fn board_produces_tiles_for_folder() {
     let mut root = Folder::new(Path::new("/tmp/example"));
-    root.add_file(std::path::PathBuf::from("a"), 600);
-    root.add_file(std::path::PathBuf::from("b"), 400);
+    root.add_file(std::path::Path::new("a"), 600);
+    root.add_file(std::path::Path::new("b"), 400);
 
     let mut board = Board::new(&root);
     board.change_area(&Area {
@@ -30,8 +30,8 @@ fn board_produces_tiles_for_folder() {
 #[test]
 fn files_in_folder_percentages_sum_to_one() {
     let mut root = Folder::default();
-    root.add_file("x".into(), 75);
-    root.add_file("y".into(), 25);
+    root.add_file(Path::new("x"), 75);
+    root.add_file(Path::new("y"), 25);
 
     let files = files_in_folder(&root, 0, crate::model::SizeKind::Disk);
     assert_eq!(files.len(), 2);
@@ -44,9 +44,9 @@ fn files_in_folder_percentages_sum_to_one() {
 #[test]
 fn tiny_siblings_of_a_huge_entry_still_get_a_small_files_marker() {
     let mut root = Folder::new(Path::new("/tmp/example"));
-    root.add_file(std::path::PathBuf::from("target"), 2_000_000_000);
+    root.add_file(std::path::Path::new("target"), 2_000_000_000);
     for name in ["a", "b", "c", "d", "e"] {
-        root.add_file(std::path::PathBuf::from(name), 1_000_000);
+        root.add_file(&std::path::PathBuf::from(name), 1_000_000);
     }
 
     let area = Area {
@@ -75,8 +75,8 @@ fn tiny_siblings_of_a_huge_entry_still_get_a_small_files_marker() {
 #[test]
 fn small_files_marker_is_absent_when_everything_fits() {
     let mut root = Folder::new(Path::new("/tmp/example"));
-    root.add_file(std::path::PathBuf::from("a"), 600);
-    root.add_file(std::path::PathBuf::from("b"), 400);
+    root.add_file(std::path::Path::new("a"), 600);
+    root.add_file(std::path::Path::new("b"), 400);
 
     let mut board = Board::new(&root);
     board.change_area(&Area {
@@ -101,7 +101,7 @@ fn small_files_marker_is_absent_when_everything_fits() {
 fn entries_larger_than_the_folder_holding_them_stay_on_the_board() {
     let mut root = Folder::new(Path::new("/tmp/example"));
     for name in ["a", "b", "c", "d"] {
-        root.add_file(std::path::PathBuf::from(name), 1_000_000);
+        root.add_file(&std::path::PathBuf::from(name), 1_000_000);
     }
     // What deduplication does: four entries of 1 MB each, all the same blocks, so the folder holds
     // 1 MB rather than 4 MB.
@@ -145,7 +145,7 @@ fn entries_larger_than_the_folder_holding_them_stay_on_the_board() {
 fn tile_at_finds_the_one_tile_under_each_cell() {
     let mut root = Folder::new(Path::new("/tmp/example"));
     for (name, size) in [("a", 500), ("b", 300), ("c", 150), ("d", 50)] {
-        root.add_file(std::path::PathBuf::from(name), size);
+        root.add_file(&std::path::PathBuf::from(name), size);
     }
     let mut board = Board::new(&root);
     board.change_area(&Area {
@@ -194,7 +194,7 @@ fn a_pixel_grid_gives_small_entries_tiles_of_their_own() {
     let mut root = Folder::new(Path::new("/tmp/example"));
     // 120 files in 60×40 cells: 20 cells each, under the terminal's 8×3 and over 4×4.
     for index in 0..120 {
-        root.add_file(std::path::PathBuf::from(format!("small{index}")), 100);
+        root.add_file(&std::path::PathBuf::from(format!("small{index}")), 100);
     }
     let area = Area {
         x: 0,
@@ -222,7 +222,7 @@ fn a_pixel_grid_gives_small_entries_tiles_of_their_own() {
 fn folder_of(files: &[(&str, u64)]) -> Folder {
     let mut root = Folder::new(Path::new("/tmp/example"));
     for &(name, size) in files {
-        root.add_file(name.into(), size.into());
+        root.add_file(Path::new(name), size.into());
     }
     root
 }
@@ -368,8 +368,8 @@ fn empty_files_beside_a_large_one_leave_it_its_tile() {
 fn volume_board() -> (Folder, Board) {
     use crate::tiles::FreeSpace;
     let mut root = Folder::new(Path::new("/tmp/volume"));
-    root.add_file(std::path::PathBuf::from("a"), 600);
-    root.add_file(std::path::PathBuf::from("b"), 400);
+    root.add_file(std::path::Path::new("a"), 600);
+    root.add_file(std::path::Path::new("b"), 400);
     let mut board = Board::new(&root);
     board.set_grid(Grid::pixels(4));
     board.change_area(&Area {
@@ -471,7 +471,7 @@ fn free_space_keeps_its_place_as_the_scan_goes() {
     use crate::tiles::FreeSpace;
     let (mut root, mut board) = volume_board();
     let before = cells(&board.tiles[board.free_tile().expect("a free space")]);
-    root.add_file(std::path::PathBuf::from("c"), 400);
+    root.add_file(std::path::Path::new("c"), 400);
     board.set_free_space(Some(FreeSpace {
         bytes: 1000,
         share: 0.5,
@@ -583,7 +583,10 @@ fn the_free_space_does_not_move_or_change_shape_as_the_scan_goes() {
     let mut seen = None;
     for (found, unscanned) in [(0u64, 700u64), (300, 400), (650, 50), (700, 0)] {
         if found > 0 {
-            root.add_file(std::path::PathBuf::from(format!("f{found}")), found as u128);
+            root.add_file(
+                &std::path::PathBuf::from(format!("f{found}")),
+                u128::from(found),
+            );
         }
         board.set_free_space(Some(FreeSpace {
             bytes: 300,
