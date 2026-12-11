@@ -24,6 +24,7 @@ duscape/
 ├── docs/              # features.md (every feature, per viewer), sizes.md (how sizes are counted),
 │                      #   security.md (defenses against malicious/bad files), terminal.md, viewers.md,
 │                      #   benchmarking.md, scan-performance.md (the measurements),
+│                      #   verification.md (the Kani proofs and proptest properties, and where each pays),
 │                      #   packaging.md (static binary first; deb/rpm, Flatpak, Snap weighed),
 │                      #   probes/ (bench-matrix.sh and .ps1, drop-cache.ps1, bench-diskus.sh, cross-arch-tests.sh
 │                      #   (32-bit and big-endian under QEMU), the C/Python probes behind the measurements)
@@ -1359,6 +1360,16 @@ prints the live figures; `make coverage` the test coverage.
   `viewers/shared` 74.0%, `scanners` 65.4% (its Linux walkers are not compiled there),
   `viewers/windows` 7.1% (GDI and Win32; what it decides is in `viewers/shared`, and tested).
 - **Dependencies and spelling.** `cargo deny check` (licences) and `typos`, in CI.
+- **Proofs and properties** (`docs/verification.md`). What parses untrusted bytes or packs
+  arithmetic — the NTFS record and run-list parsers, the Zip64 field, a file's two sizes,
+  the retrieval-pointer sum — has a `#[cfg(kani)] mod proofs` beside it, run by the Kani
+  model checker over *every* input within a bound (`make verify`; CI's `verify.yml`). What
+  cannot be bounded to a few words, or builds a `String` of them (the zip index and a
+  member's path: no bound finished) — the formatters, the treemap's layout, the tree's
+  independence of arrival order, the extent ranges — has a `#[cfg(test)] mod properties` (`proptest`,
+  against an oracle that shares no code), run by `cargo test`. A change to one of those
+  files keeps its proofs green; a new parser of what the disk hands over gets a proof that no
+  input panics it.
 - **Speed.** The performance goals at the top are a quality measure like the others: a change
   that touches the walk, the layout or the paint says what it measured (`--benchmark`,
   `tests/layout_speed.rs`, `DUSCAPE_PAINT_TIMES`) in its commit, and one that makes a frame
@@ -1368,6 +1379,7 @@ prints the live figures; `make coverage` the test coverage.
 
 - `cargo test --workspace`
 - `cargo test -p libduscape -p duscape --target x86_64-unknown-linux-musl`
+- `make verify` (`verify.yml`: the Kani proofs, on a push touching `common`, `scanners` or the manifests)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --all -- --check`
 - `cargo deny check`

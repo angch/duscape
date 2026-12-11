@@ -517,6 +517,48 @@ mod sharded {
         groups
     }
 
+    /// Property test (docs/verification.md): the inline tree is the same whatever order the
+    /// directories arrive in — any permutation, not only the generator's one shuffle — folder
+    /// by folder. Arrival order is the one thing a parallel walk never promises.
+    mod properties {
+        use ::proptest::prelude::*;
+        use ::std::collections::BTreeMap;
+        use ::std::path::{Path, PathBuf};
+
+        use super::{folder_sizes, synthetic_groups};
+        use crate::model::{FileTree, Folder};
+
+        fn sizes_in_order(
+            root: &Path,
+            seed: u64,
+            keys: &[u64],
+        ) -> BTreeMap<PathBuf, (crate::model::Sizes, u64)> {
+            let mut groups = synthetic_groups(root, seed);
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by_key(|&i| keys.get(i).copied().unwrap_or(0));
+            let mut tree = FileTree::new(Folder::new(root), root.to_path_buf());
+            for i in order {
+                tree.add_dir_entries(::std::mem::replace(
+                    &mut groups[i],
+                    crate::scan::DirEntries::new(::std::sync::Arc::from(root)),
+                ));
+            }
+            let mut sizes = BTreeMap::new();
+            folder_sizes(tree.get_current_folder(), PathBuf::new(), &mut sizes);
+            sizes
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+            #[test]
+            fn the_tree_is_the_same_in_every_arrival_order(seed in any::<u64>(), keys in prop::collection::vec(any::<u64>(), 64)) {
+                let root = PathBuf::from("/synthetic/root");
+                let expected = sizes_in_order(&root, seed, &[]);
+                prop_assert_eq!(sizes_in_order(&root, seed, &keys), expected);
+            }
+        }
+    }
+
     fn shard_of(path: &Path, shards: usize) -> usize {
         let mut hasher = DefaultHasher::new();
         path.hash(&mut hasher);

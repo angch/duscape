@@ -1,4 +1,4 @@
-.PHONY: build run install test test-fs quality coverage setup-ubuntu setup-windows installer third-party static static-aarch64 static-linux-gui static-linux-gui-aarch64 static-windows mac-universal mac-app pgo dos dos-tools dos-run
+.PHONY: build run install test test-fs verify quality coverage setup-ubuntu setup-windows installer third-party static static-aarch64 static-linux-gui static-linux-gui-aarch64 static-windows mac-universal mac-app pgo dos dos-tools dos-run
 
 build:
 	cargo build --workspace
@@ -13,6 +13,14 @@ install:
 
 test:
 	cargo test --workspace
+
+# The proofs (docs/verification.md): every `#[kani::proof]` in the two crates that parse what
+# the disk hands them, run by the Kani model checker over every input of the size each names.
+# `cargo install --locked kani-verifier && cargo kani setup` once. `HARNESS=name make verify`
+# runs one (an environment variable read by the shell: make.ps1 knows no `$(if ...)`).
+verify:
+	cargo kani -p libduscape $${HARNESS:+--harness $$HARNESS}
+	cargo kani -p duscape-scan $${HARNESS:+--harness $$HARNESS}
 
 # The source's measurements (AGENTS.md, "Quality"): lines, tests and `unsafe` per crate, every
 # `unsafe` block's SAFETY comment accounted for, the register of functions over clippy's size

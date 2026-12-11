@@ -314,14 +314,24 @@ fn name_text(name: &[u8], utf8: bool) -> String {
     if utf8 || ::std::str::from_utf8(name).is_ok() {
         return String::from_utf8_lossy(name).into_owned();
     }
-    const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
-    let high: Vec<char> = HIGH.chars().collect();
+    /// Code page 437's upper half, 0x80 up, one `char` a byte: a table, not a string
+    /// decoded on every call (and a proof over it would unwind the decoding 128 times).
+    const HIGH: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
+        'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú',
+        'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡',
+        '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟',
+        '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘',
+        '┌', '█', '▄', '▌', '▐', '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ',
+        '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
+        '■', '\u{a0}',
+    ];
     name.iter()
         .map(|&byte| {
             if byte < 0x80 {
                 byte as char
             } else {
-                high.get(usize::from(byte - 0x80)).copied().unwrap_or('?')
+                HIGH[usize::from(byte - 0x80)]
             }
         })
         .collect()
@@ -521,3 +531,98 @@ pub fn display_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod properties {
+    //! Sampled properties (`proptest`, `docs/verification.md`) of the index parser and the
+    //! member path: a proof of these ran the model checker for hours, the symbolic strings
+    //! of `name_text` and the path's splitting being past what it finishes. So every byte
+    //! string of a few hundred bytes is not checked; hundreds of random ones are.
+    use proptest::prelude::*;
+
+    use super::{member_path, name_text, parse_index};
+
+    proptest! {
+        /// Every byte string becomes a name without a panic, one character a byte as code
+        /// page 437, and as UTF-8 at least one character for every byte that is text.
+        #[test]
+        fn no_name_makes_the_text_panic(name in proptest::collection::vec(any::<u8>(), 0..32), utf8: bool) {
+            let text = name_text(&name, utf8);
+            if !utf8 && ::std::str::from_utf8(&name).is_err() {
+                prop_assert_eq!(text.chars().count(), name.len());
+            }
+            if name.is_ascii() {
+                prop_assert_eq!(text.as_bytes(), &name[..]);
+            }
+        }
+
+        /// A member's path has no empty part, no `.`, no `..` and no separator: nothing a
+        /// join could take outside the archive's folder.
+        #[test]
+        fn a_member_path_has_no_way_up(text in "[a-z./\\:]{0,12}") {
+            if let Some(path) = member_path(&text) {
+                prop_assert!(!path.is_empty());
+                for part in &path {
+                    prop_assert!(!part.is_empty());
+                    prop_assert_ne!(part, ".");
+                    prop_assert_ne!(part, "..");
+                    prop_assert!(!part.contains(['/', '\\']));
+                }
+            }
+        }
+
+        /// The index parser returns an index or an error on every byte string: a member's
+        /// path is never empty and its header offset never below the shift.
+        #[test]
+        fn no_central_directory_makes_the_parser_panic(
+            bytes in proptest::collection::vec(any::<u8>(), 0..160),
+            entries in 0u64..4,
+            shift: u64,
+            limit in 0usize..4,
+        ) {
+            if let Ok(index) = parse_index(&bytes, entries, shift, limit) {
+                prop_assert!(index.members.len() <= limit.min(3));
+                for member in &index.members {
+                    prop_assert!(!member.path.is_empty());
+                    prop_assert!(member.header >= shift);
+                }
+            }
+        }
+
+        /// A central directory of entries with random names: every entry is parsed, and
+        /// every name that is a plain path is a member.
+        #[test]
+        fn a_directory_of_random_names_parses(names in proptest::collection::vec("[a-z/]{1,8}", 1..4)) {
+            let mut bytes = Vec::new();
+            for name in &names {
+                bytes.extend_from_slice(&super::CENTRAL.to_le_bytes());
+                bytes.extend_from_slice(&[0; 24]);
+                bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(&[0; 16]);
+                bytes.extend_from_slice(name.as_bytes());
+            }
+            let index = parse_index(&bytes, names.len() as u64, 0, 8).unwrap();
+            let plain = names.iter().filter(|name| member_path(name).is_some()).count();
+            prop_assert_eq!(index.members.len(), plain);
+        }
+    }
+}
+
+/// Proofs run by the Kani model checker (`make verify`): over every byte string of the
+/// length given, not a sample. The index parser and the member path are sampled instead
+/// (`properties` above): their strings are past what the checker finishes.
+#[cfg(kani)]
+mod proofs {
+    use super::zip64_sizes;
+
+    /// Every extra field of up to 24 bytes, whatever the sizes it is to complete.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn no_extra_field_makes_zip64_panic() {
+        let extra: [u8; 24] = kani::any();
+        let mut uncompressed: u64 = kani::any();
+        let mut compressed: u64 = kani::any();
+        let mut header: u64 = kani::any();
+        let _ = zip64_sizes(&extra, &mut uncompressed, &mut compressed, &mut header);
+    }
+}

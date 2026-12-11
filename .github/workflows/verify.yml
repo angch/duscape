@@ -1,0 +1,36 @@
+name: Verify
+
+# The Kani proofs (docs/verification.md): `make verify`, on every push that can change what
+# they hold — the two crates with proofs, their manifests, and the proofs' own tooling.
+on:
+  push:
+    paths:
+      - "common/**"
+      - "scanners/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/verify.yml"
+  pull_request:
+    paths:
+      - "common/**"
+      - "scanners/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/verify.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prove libduscape
+        uses: model-checking/kani-github-action@v1.1
+        with:
+          args: -p libduscape
+      - name: Prove duscape-scan
+        uses: model-checking/kani-github-action@v1.1
+        with:
+          args: -p duscape-scan

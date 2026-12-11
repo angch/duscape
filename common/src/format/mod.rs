@@ -4,6 +4,8 @@ mod shell_quote;
 mod truncate;
 
 #[cfg(test)]
+mod properties;
+#[cfg(test)]
 mod tests;
 
 pub use display_count::*;

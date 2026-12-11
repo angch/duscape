@@ -4,6 +4,8 @@ pub mod dust;
 
 pub mod files_in_folder;
 pub mod nested;
+#[cfg(test)]
+mod properties;
 pub mod rect_float;
 #[cfg(test)]
 mod tests;

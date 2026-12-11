@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Proofs and property tests (`docs/verification.md`): the Kani model checker proves, over
+  every input within a bound, that no NTFS record, run list or Zip64 field makes its
+  parser panic, that the two walks of a run list agree, that a file's two sizes pack and
+  unpack exactly, and that the Windows retrieval-pointer sum cannot overflow (`make
+  verify`, and CI); `proptest` properties hold the zip index and a member's path (past the
+  checker's reach, sampled instead), the formatters, the treemap's
+  layout, the tree's independence of arrival order and the snapshot extent ranges against
+  oracles that share no code.
+
 - Deleting no longer freezes a window. The desktop viewers delete on a thread of their own;
   after 100 ms a box shows the entry being removed, how many entries of how many are gone, and
   Cancel (or Esc). What was removed comes off the tree, and a folder removed only in part —
@@ -59,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A title or path cut in its middle is never wider than the room it was given: at an even
+  width it came out one cell over, and a row was measured in bytes rather than cells, so a
+  Korean name that fit was cut anyway.
+- The NTFS table reader's fast count of a record's clusters stops where the full decoder
+  stops, at a run list going below cluster zero; it counted on past it.
 - The terminal viewer releases replaced scan trees in the background. Repeated rescans can
   reclaim memory while the viewer stays open.
 - A folder of one entry says "1 item", and a scan of one entry "1 entry", not "1 items" and

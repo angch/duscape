@@ -7,11 +7,18 @@ fn one_item_is_counted_in_the_singular() {
     assert_eq!(super::items(12_140), "12,140 items");
 }
 
+/// A row is cut between characters, by their width in cells: a Korean syllable is two cells
+/// and three bytes. Until 2026-12-11 the row's *bytes* were compared with the width, so this
+/// row of 35 cells was cut at 44.
 #[test]
 fn truncate_middle_char_boundary() {
     assert_eq!(
+        truncate_middle("굿걸 - 누가 방송국을 털었나 E06.mp4", 30),
+        "굿걸 - 누가 [...]었나 E06.mp4",
+    );
+    assert_eq!(
         truncate_middle("굿걸 - 누가 방송국을 털었나 E06.mp4", 44),
-        "굿걸 - 누가 방송국을[...]국을 털었나 E06.mp4",
+        "굿걸 - 누가 방송국을 털었나 E06.mp4",
     );
 }
 

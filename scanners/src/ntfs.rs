@@ -84,15 +84,7 @@ pub fn decode_runs(runs: &[u8]) -> Vec<Run> {
         if offset_size == 0 {
             decoded.push((None, length));
         } else {
-            let mut offset = offset_bytes
-                .iter()
-                .rev()
-                .fold(0i64, |value, &byte| (value << 8) | i64::from(byte));
-            let bits = offset_size * 8;
-            if bits < 64 && offset & (1i64 << (bits - 1)) != 0 {
-                offset -= 1i64 << bits;
-            }
-            lcn = lcn.saturating_add(offset);
+            lcn = lcn.saturating_add(run_offset(offset_bytes));
             if lcn < 0 {
                 break;
             }
@@ -103,12 +95,17 @@ pub fn decode_runs(runs: &[u8]) -> Vec<Run> {
     decoded
 }
 
-/// Clusters with disk space behind them in a run list: every run that is not a hole.
+/// Clusters with disk space behind them in a run list: every run that is not a hole, summed
+/// saturating.
 pub(crate) fn occupied_clusters(runs: &[u8]) -> u64 {
-    // The same walk as `decode_runs`, without decoding the offsets or allocating: this runs
-    // once per attribute of every record when a whole table is read.
+    // The same walk as `decode_runs`, without allocating: this runs once per attribute of
+    // every record when a whole table is read. The offset is decoded all the same, so that
+    // a run list that goes below cluster zero ends here where `decode_runs` ends — the two
+    // agree on every byte string (`proofs::the_two_walks_of_a_run_list_agree`); until
+    // 2026-12-11 this one counted on past such a run.
     let mut clusters = 0u64;
     let mut at = 0;
+    let mut lcn = 0i64;
     while let Some(&header) = runs.get(at) {
         if header == 0 {
             break;
@@ -121,10 +118,15 @@ pub(crate) fn occupied_clusters(runs: &[u8]) -> u64 {
         let Some(length_bytes) = runs.get(at + 1..at + 1 + length_size) else {
             break;
         };
-        if at + 1 + length_size + offset_size > runs.len() {
+        let Some(offset_bytes) = runs.get(at + 1 + length_size..at + 1 + length_size + offset_size)
+        else {
             break;
-        }
+        };
         if offset_size > 0 {
+            lcn = lcn.saturating_add(run_offset(offset_bytes));
+            if lcn < 0 {
+                break;
+            }
             let length = length_bytes
                 .iter()
                 .rev()
@@ -134,6 +136,20 @@ pub(crate) fn occupied_clusters(runs: &[u8]) -> u64 {
         at += 1 + length_size + offset_size;
     }
     clusters
+}
+
+/// A run's starting cluster relative to the last run's: `bytes` little-endian, signed in its
+/// own width (one to eight bytes).
+fn run_offset(bytes: &[u8]) -> i64 {
+    let mut offset = bytes
+        .iter()
+        .rev()
+        .fold(0i64, |value, &byte| (value << 8) | i64::from(byte));
+    let bits = bytes.len() * 8;
+    if bits < 64 && offset & (1i64 << (bits - 1)) != 0 {
+        offset -= 1i64 << bits;
+    }
+    offset
 }
 
 pub(crate) fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -200,7 +216,8 @@ pub fn parse_record(record: &[u8]) -> Option<Record> {
             break;
         }
         let length = u32_at(&record, at + 4)? as usize;
-        if length < 0x18 || at + length > used {
+        // Checked: on a 32-bit target `at + length` can wrap, and the slice below would panic.
+        if length < 0x18 || at.checked_add(length).is_none_or(|end| end > used) {
             break;
         }
         let attribute = &record[at..at + length];
@@ -248,3 +265,40 @@ fn read_attribute_list(list: &[u8], own: u64, extensions: &mut Vec<u64>) {
 
 #[cfg(test)]
 mod tests;
+
+/// Proofs run by the Kani model checker (`make verify`): over every byte string of the
+/// length given, not a sample. What an NTFS volume hands the parser is untrusted
+/// (`docs/security.md`), so the property is that no input makes it panic, and that the two
+/// walks of a run list say the same.
+#[cfg(kani)]
+mod proofs {
+    use super::{apply_fixups, decode_runs, occupied_clusters, parse_record};
+
+    /// `occupied_clusters`, the fast walk, counts exactly the runs `decode_runs` decodes with
+    /// a cluster, and neither panics: every run list of up to 6 bytes (one to three runs, a
+    /// run's offset up to five bytes wide, so the sign extension is covered).
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn the_two_walks_of_a_run_list_agree() {
+        let runs: [u8; 6] = kani::any();
+        let decoded = decode_runs(&runs);
+        let counted = decoded
+            .iter()
+            .filter(|(lcn, _)| lcn.is_some())
+            .fold(0u64, |sum, &(_, length)| sum.saturating_add(length));
+        assert_eq!(occupied_clusters(&runs), counted);
+    }
+
+    /// No file record of up to 40 bytes, fixups included, makes the parser panic. A record in
+    /// use that starts with `FILE` is assumed, so the proof reaches the attribute walk rather
+    /// than the first early return. 40 bytes hold the header and one short attribute, or an
+    /// attribute list of a few entries; the unwind is the list's entries at one byte each.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn no_record_makes_the_parser_panic() {
+        let mut record: [u8; 40] = kani::any();
+        kani::assume(&record[0..4] == b"FILE");
+        let _ = apply_fixups(&mut record);
+        let _ = parse_record(&record);
+    }
+}

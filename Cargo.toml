@@ -25,6 +25,11 @@ panic = "abort"
 too_many_lines = "warn"
 cognitive_complexity = "warn"
 
+# `cfg(kani)` is the Kani model checker's (`make verify`, docs/verification.md): the proof
+# harnesses are compiled only under it.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [workspace.package]
 edition = "2024"
 license = "MIT"
@@ -50,6 +55,8 @@ thiserror = "2"
 toml = "1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
+# Property tests (docs/verification.md): what Kani cannot bound, sampled widely. In Debian.
+proptest = { version = "1", default-features = false, features = ["std"] }
 # The picture formats a preview decodes (`libduscape::preview`), measured on the Windows window
 # (2026-10-06): PNG, JPEG and WebP 1.68 MB; with the formats `image` holds itself (BMP, ICO, HDR,
 # PNM, DDS) +104 KB; with QOI, GIF and TIFF +344 KB. Left out: OpenEXR (+442 KB more, a niche

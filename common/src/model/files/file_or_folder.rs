@@ -594,3 +594,23 @@ impl Folder {
         }
     }
 }
+
+/// Proofs run by the Kani model checker (`make verify`), not by `cargo test`: every pair of
+/// sizes, not a sample of them.
+#[cfg(kani)]
+mod proofs {
+    use super::File;
+
+    /// Both sizes of a file come back as they went in, whether the difference fits the 32-bit
+    /// packing or boxes them: over every `(disk, apparent)` in `u64 × u64`.
+    #[kani::proof]
+    fn a_files_two_sizes_come_back_exact() {
+        let disk: u64 = kani::any();
+        let apparent: u64 = kani::any();
+        let file = File::new(disk, apparent);
+        assert_eq!(file.disk(), disk);
+        assert_eq!(file.apparent(), apparent);
+        assert_eq!(file.sizes().disk, u128::from(disk));
+        assert_eq!(file.sizes().apparent, u128::from(apparent));
+    }
+}

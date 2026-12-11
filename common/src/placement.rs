@@ -303,7 +303,7 @@ mod imp {
 /// A file's runs on Windows, summed up: what `FSCTL_GET_RETRIEVAL_POINTERS` gives, as
 /// `(next_vcn, lcn)` pairs from virtual cluster 0, in bytes. Its own module, with no Win32 in
 /// it, so that it is tested on every platform.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, kani))]
 mod runs {
     /// The runs summed up: the allocated ones, whether each begins where the last ended, and
     /// the first and last byte they cover on the volume.
@@ -318,6 +318,9 @@ mod runs {
 
     /// `runs` in clusters of `cluster` bytes; an LCN below zero is a hole (a sparse file's), which
     /// is no run of its own and parts the runs either side of it.
+    ///
+    /// Saturating throughout: the pairs are the driver's, but a filter driver's or a damaged
+    /// volume's answer must not overflow a preview (`proofs::summing_runs_never_overflows`).
     pub(super) fn sum(runs: &[(i64, i64)], cluster: u64) -> Runs {
         let mut sum = Runs {
             count: 0,
@@ -330,7 +333,7 @@ mod runs {
         let mut end: Option<u64> = None;
         let mut hole_since_last = false;
         for &(next, lcn) in runs {
-            let clusters = u64::try_from(next - vcn).unwrap_or(0);
+            let clusters = u64::try_from(next.saturating_sub(vcn)).unwrap_or(0);
             vcn = next;
             if lcn < 0 {
                 hole_since_last = sum.count > 0;
@@ -338,16 +341,40 @@ mod runs {
             }
             let lcn = u64::try_from(lcn).unwrap_or(0);
             sum.count += 1;
-            sum.allocated += clusters * cluster;
-            sum.first = sum.first.min(lcn * cluster);
-            sum.last = sum.last.max(((lcn + clusters) * cluster).saturating_sub(1));
+            sum.allocated = sum
+                .allocated
+                .saturating_add(clusters.saturating_mul(cluster));
+            sum.first = sum.first.min(lcn.saturating_mul(cluster));
+            sum.last = sum.last.max(
+                lcn.saturating_add(clusters)
+                    .saturating_mul(cluster)
+                    .saturating_sub(1),
+            );
             if hole_since_last || end.is_some_and(|end| end != lcn) {
                 sum.contiguous = false;
             }
-            end = Some(lcn + clusters);
+            end = Some(lcn.saturating_add(clusters));
             hole_since_last = false;
         }
         sum
+    }
+
+    /// Kani (`make verify`): over every value of three runs and a cluster size.
+    #[cfg(kani)]
+    mod proofs {
+        use super::sum;
+
+        #[kani::proof]
+        #[kani::unwind(4)]
+        fn summing_runs_never_overflows() {
+            let runs: [(i64, i64); 3] = kani::any();
+            let cluster: u64 = kani::any();
+            let summed = sum(&runs, cluster);
+            let allocated = runs.iter().filter(|&&(_, lcn)| lcn >= 0).count();
+            assert_eq!(summed.count, allocated);
+            assert!(summed.count > 0 || summed.allocated == 0);
+            assert!(summed.count > 0 || summed.contiguous);
+        }
     }
 
     #[cfg(test)]

@@ -162,3 +162,72 @@ mod tests {
         assert_eq!(held_alone(&third, &live, &mut counted), 50);
     }
 }
+
+/// Property tests (`proptest`, docs/verification.md): `Ranges` against a bitmap of the same
+/// bytes, whatever the extents.
+#[cfg(test)]
+mod properties {
+    use ::proptest::prelude::*;
+
+    use super::{Ranges, held_alone};
+
+    /// A range's bytes over a small domain, the oracle.
+    fn bitmap(extents: &[(u64, u64)]) -> Vec<bool> {
+        let mut bits = vec![false; 128];
+        for &(start, length) in extents {
+            for byte in start..start.saturating_add(length).min(128) {
+                bits[byte as usize] = true;
+            }
+        }
+        bits
+    }
+
+    fn extents() -> impl Strategy<Value = Vec<(u64, u64)>> {
+        prop::collection::vec((0u64..60, 0u64..20), 0..12)
+    }
+
+    proptest! {
+        /// Kept apart and in order, with a gap between any two; the total and the gaps as
+        /// the bitmap has them.
+        #[test]
+        fn ranges_are_apart_in_order_and_cover_what_the_bitmap_does(extents in extents(), start in 0u64..64, end in 0u64..64) {
+            let ranges = Ranges::of(&extents);
+            let bits = bitmap(&extents);
+            let mut last_end = None;
+            for (&s, &e) in &ranges.0 {
+                prop_assert!(s < e, "an empty range {s}..{e}");
+                prop_assert!(last_end.is_none_or(|last| last < s), "touching or out of order at {s}");
+                last_end = Some(e);
+            }
+            prop_assert_eq!(ranges.total(), bits.iter().filter(|&&b| b).count() as u64);
+            let mut uncovered = [false; 128];
+            for (s, e) in ranges.uncovered(start, end) {
+                prop_assert!(start <= s && s < e && e <= end, "a gap {s}..{e} outside {start}..{end}");
+                for byte in s..e {
+                    prop_assert!(!uncovered[byte as usize], "a byte in two gaps");
+                    uncovered[byte as usize] = true;
+                }
+            }
+            for byte in 0..128u64 {
+                let in_question = start <= byte && byte < end;
+                prop_assert_eq!(uncovered[byte as usize], in_question && !bits[byte as usize], "byte {}", byte);
+            }
+        }
+
+        /// What snapshots hold alone, counted once between them, is the bitmap's count of
+        /// bytes in a snapshot and not live.
+        #[test]
+        fn what_snapshots_hold_alone_is_counted_once(live in extents(), snapshots in prop::collection::vec(extents(), 0..4)) {
+            let live_ranges = Ranges::of(&live);
+            let live_bits = bitmap(&live);
+            let mut counted = Ranges::default();
+            let mut total = 0;
+            for snapshot in &snapshots {
+                total += held_alone(snapshot, &live_ranges, &mut counted);
+            }
+            let all: Vec<(u64, u64)> = snapshots.iter().flatten().copied().collect();
+            let expected = bitmap(&all).iter().zip(&live_bits).filter(|(held, live)| **held && !**live).count() as u64;
+            prop_assert_eq!(total, expected);
+        }
+    }
+}
