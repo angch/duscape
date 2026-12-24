@@ -28,6 +28,7 @@ pub struct DelegateIvars {
     window: OnceCell<Retained<NSWindow>>,
     view: OnceCell<Retained<DiskView>>,
     folder: OnceCell<PathBuf>,
+    snapshot_only: bool,
 }
 
 define_class!(
@@ -46,20 +47,22 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = self.mtm();
             let app = NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-            // The app's icon, a treemap, in the Dock and the app switcher while it runs: set
-            // once launching is done, which puts the bundle's (or a bare binary's blank one)
-            // over any set before. `Duscape.app` carries the same picture as its file icon.
-            let icon = NSData::with_bytes(&duscape_viewer::icon::png(512));
-            if let Some(image) = NSImage::initWithData(NSImage::alloc(), &icon) {
-                // SAFETY: an image the app keeps for as long as it runs, set on the main thread.
-                unsafe { app.setApplicationIconImage(Some(&image)) };
-            }
-            // Needed when started from a terminal rather than from Finder.
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
-            if let Some(window) = self.ivars().window.get() {
-                window.makeKeyAndOrderFront(None);
+            if !self.ivars().snapshot_only {
+                app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+                // The app's icon, a treemap, in the Dock and the app switcher while it runs: set
+                // once launching is done, which puts the bundle's (or a bare binary's blank one)
+                // over any set before. `Duscape.app` carries the same picture as its file icon.
+                let icon = NSData::with_bytes(&duscape_viewer::icon::png(512));
+                if let Some(image) = NSImage::initWithData(NSImage::alloc(), &icon) {
+                    // SAFETY: an image the app keeps for as long as it runs, set on the main thread.
+                    unsafe { app.setApplicationIconImage(Some(&image)) };
+                }
+                // Needed when started from a terminal rather than from Finder.
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+                if let Some(window) = self.ivars().window.get() {
+                    window.makeKeyAndOrderFront(None);
+                }
             }
             let Some(view) = self.ivars().view.get() else {
                 return;
@@ -78,11 +81,12 @@ define_class!(
 );
 
 impl Delegate {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, snapshot_only: bool) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DelegateIvars {
             window: OnceCell::new(),
             view: OnceCell::new(),
             folder: OnceCell::new(),
+            snapshot_only,
         });
         // SAFETY: the superclass's initialiser, on the instance just allocated.
         unsafe { msg_send![super(this), init] }
@@ -98,11 +102,24 @@ pub fn run() {
 
 /// The app on `folder` (else on the volumes to choose from), scanning with `scan_options`.
 pub fn run_with(folder: Option<PathBuf>, scan_options: ScanOptions) {
+    // A snapshot of a given folder needs drawing, not an interactive window. Keep scripts
+    // interactive: their menu shortcuts intentionally depend on activation and a key window.
+    let snapshot_only = folder.is_some()
+        && ::std::env::var_os("DUSCAPE_MAC_SNAPSHOT").is_some()
+        && ::std::env::var_os("DUSCAPE_MAC_SCRIPT").is_none();
+    if snapshot_only && let Some(root) = folder.as_ref().filter(|root| !root.is_dir()) {
+        // No interactive alert in hidden snapshot mode: there is no window to acknowledge it.
+        eprintln!("duscape-mac: {} is not a folder", root.display());
+        ::std::process::exit(2);
+    }
     // Before any class is asked for: the binaries link no framework (see `appkit`).
     appkit::load();
     let mtm = MainThreadMarker::new().expect("AppKit runs on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    let delegate = Delegate::new(mtm);
+    if snapshot_only {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    }
+    let delegate = Delegate::new(mtm, snapshot_only);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.setMainMenu(Some(&menu_bar(mtm, &app)));
 
@@ -125,7 +142,10 @@ pub fn run_with(folder: Option<PathBuf>, scan_options: ScanOptions) {
     window.setTitle(&NSString::from_str("duscape"));
     window.setContentMinSize(NSSize::new(520.0, 340.0));
     window.center();
-    window.setFrameAutosaveName(&NSString::from_str("duscape main window"));
+    if !snapshot_only {
+        // A background fixture must neither restore nor overwrite the user's window geometry.
+        window.setFrameAutosaveName(&NSString::from_str("duscape main window"));
+    }
     window.setAcceptsMouseMovedEvents(true);
 
     let view = DiskView::new(mtm, frame, scan_options);

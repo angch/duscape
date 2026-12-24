@@ -404,3 +404,34 @@ fn an_entry_nested_past_the_depth_limit_is_left_out_and_said() {
     assert!(super::parse_index(&bytes[central..end + 4], 1, 0, 2).is_err());
     ::std::fs::remove_dir_all(dir).expect("clean up");
 }
+
+#[test]
+fn compressed_bytes_must_fit_before_the_index() {
+    let mut bytes = super::stored_zip(&[("a", b"one")]);
+    let central = bytes.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+    bytes[central + 20..central + 24].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+    let dir = temp("oversized_compressed");
+    let path = dir.join("bad.zip");
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        read_index(&path).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The index can fit while a damaged local header's variable fields run into the index.
+#[test]
+fn a_preview_refuses_local_fields_that_leave_the_data_area() {
+    let mut bytes = super::stored_zip(&[("a", b"one")]);
+    bytes[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+    let dir = temp("local_fields_outside_data");
+    let path = dir.join("bad.zip");
+    std::fs::write(&path, bytes).unwrap();
+    assert!(read_index(&path).is_ok(), "listing only reads the index");
+    assert_eq!(
+        read_member(&path, &["a".into()], 100).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

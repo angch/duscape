@@ -343,44 +343,26 @@ impl Viewer {
         }
         let least = 3 * MIN_TILE_PIXELS;
         let here: PathBuf = self.tree.current_folder_names.iter().collect();
-        let archive = |tile: &Tile| {
-            tile.file_type == FileType::File
-                && tile.width >= least
-                && tile.height >= least
-                && libduscape::archive::is_archive_name(tile.name.as_encoded_bytes())
-        };
-        let mut wanted: Vec<(u32, PathBuf)> = Vec::new();
-        let mut want = |area: u32, path: PathBuf| {
-            if self.rescans.is_unread_archive(&path) {
-                wanted.push((area, path));
-            }
-        };
-        for tile in self.board.tiles.iter().filter(|tile| archive(tile)) {
-            want(
-                u32::from(tile.width) * u32::from(tile.height),
-                here.join(&tile.name),
-            );
-        }
-        for (index, nested) in self.nested.iter().enumerate() {
-            if archive(&nested.tile) {
-                let path = self.nested_path(index);
-                want(
-                    u32::from(nested.tile.width) * u32::from(nested.tile.height),
-                    path.iter().fold(here.clone(), |path, name| path.join(name)),
-                );
-            }
-        }
+        let mut wanted: Vec<(u32, PathBuf)> = libduscape::tiles::archive_tiles(
+            &self.board.tiles,
+            &self.nested,
+            &here,
+            (least, least),
+        )
+        .filter(|(_, path)| self.rescans.is_unread_archive(path))
+        .collect();
         let shown = self.layout.list_rows();
         for row in self.rows.iter().skip(self.list_top).take(shown) {
             if row.entry.file_type == FileType::File
                 && libduscape::archive::is_archive_name(row.entry.name.as_encoded_bytes())
             {
-                want(
-                    0,
-                    row.path
-                        .iter()
-                        .fold(here.clone(), |path, name| path.join(name)),
-                );
+                let path = row
+                    .path
+                    .iter()
+                    .fold(here.clone(), |path, name| path.join(name));
+                if self.rescans.is_unread_archive(&path) {
+                    wanted.push((0, path));
+                }
             }
         }
         wanted.sort_by_key(|(area, _)| ::std::cmp::Reverse(*area));

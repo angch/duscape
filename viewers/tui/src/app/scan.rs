@@ -247,7 +247,7 @@ impl<B: Backend> App<B> {
 
     /// Tell the archive pass which unread archives are on screen, the biggest tile first: one of
     /// at least 18×9 cells — room inside for two of the least (8×3) tiles each way, under the
-    /// nesting's label rows and within its margin — then a row of the list on screen. Only those
+    /// nesting's label rows and within its margin — including nested tiles, then a row of the list on screen. Only those
     /// are read; the rest wait for a folder, a zoom or the list to show them.
     pub(super) fn want_visible_archives(&self) {
         if !self.rescans.has_unread_archives() {
@@ -256,23 +256,13 @@ impl<B: Backend> App<B> {
         let here: PathBuf = self.file_tree.current_folder_names.iter().collect();
         let is_archive =
             |name: &OsStr| libduscape::archive::is_archive_name(name.as_encoded_bytes());
-        let mut wanted: Vec<(u32, PathBuf)> = self
-            .board
-            .tiles
-            .iter()
-            .filter(|tile| {
-                tile.file_type == FileType::File
-                    && tile.width >= 18
-                    && tile.height >= 9
-                    && is_archive(&tile.name)
-            })
-            .map(|tile| {
-                (
-                    u32::from(tile.width) * u32::from(tile.height),
-                    here.join(&tile.name),
-                )
-            })
-            .collect();
+        let mut wanted: Vec<(u32, PathBuf)> = libduscape::tiles::archive_tiles(
+            &self.board.tiles,
+            self.display.nested_tiles(&self.board),
+            &here,
+            (18, 9),
+        )
+        .collect();
         if let Some(panel) = self.display.areas().side_panel {
             let listing = self.board.listing();
             let shown =

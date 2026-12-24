@@ -8,12 +8,12 @@ use ::std::sync::Arc;
 use ::std::sync::atomic::Ordering;
 use ::std::time::{Duration, Instant};
 
-// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the focus's lock and
+// With `shuttle` and `--cfg duscape_shuttle` (`make verify-threads`, docs/verification.md) the focus's lock and
 // counter are the Shuttle model checker's, so a viewer moving and a walker watching are run
 // in every order.
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
 use ::std::sync::{Mutex, atomic::AtomicU64};
-#[cfg(feature = "shuttle")]
+#[cfg(all(feature = "shuttle", duscape_shuttle))]
 use shuttle::sync::{Mutex, atomic::AtomicU64};
 
 #[cfg(feature = "cli")]
@@ -1016,7 +1016,7 @@ impl FocusWatch {
 
 /// The focus under the Shuttle model checker: a viewer moving it while a walker watches, in
 /// every order (`make verify-threads`).
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(test, feature = "shuttle", duscape_shuttle))]
 mod shuttle_tests {
     use ::std::path::{Path, PathBuf};
 

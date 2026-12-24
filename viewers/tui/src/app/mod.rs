@@ -413,7 +413,6 @@ where
         if self.focus() == Focus::List {
             self.sync_board_to_list();
         }
-        self.want_visible_archives();
         // Measured before the preview is asked for, so the very first request is sized for the
         // real cells and is not superseded by a second one as soon as the frame is drawn.
         self.display.refresh_cell_pixels();
@@ -447,6 +446,11 @@ where
                 panel: panel_state,
             },
         );
+        // Rendering updates the board dimensions and its cached nesting. Ask for archives
+        // afterward, so nested tiles are included in their first frame, including a resize.
+        if !matches!(self.ui_mode, UiMode::ScreenTooSmall) {
+            self.want_visible_archives();
+        }
         // Drawn over the frame just drawn, or taken away.
         self.graphics.show(placement);
     }

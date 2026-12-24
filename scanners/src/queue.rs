@@ -14,9 +14,9 @@
 use ::std::path::Path;
 use ::std::sync::PoisonError;
 
-// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the locks, the
+// With `shuttle` and `--cfg duscape_shuttle` (`make verify-threads`, docs/verification.md) the locks, the
 // channel and the threads are the Shuttle model checker's.
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
 use ::std::{
     sync::{
         Condvar, Mutex, MutexGuard,
@@ -25,7 +25,7 @@ use ::std::{
     },
     thread,
 };
-#[cfg(feature = "shuttle")]
+#[cfg(all(feature = "shuttle", duscape_shuttle))]
 use shuttle::{
     sync::{
         Condvar, Mutex, MutexGuard,
@@ -449,7 +449,7 @@ mod made_up {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(test, not(all(feature = "shuttle", duscape_shuttle))))]
 mod tests {
     use ::std::collections::HashSet;
     use ::std::path::Path;
@@ -523,7 +523,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(test, feature = "shuttle", duscape_shuttle))]
 mod shuttle_tests {
     use ::std::path::Path;
 

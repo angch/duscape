@@ -139,6 +139,15 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Payload start only when the local header and compressed bytes fit before the directory.
+fn data_start(header: u64, skip: u64, compressed: u64, directory: u64) -> Option<u64> {
+    let start = header.checked_add(skip)?;
+    start
+        .checked_add(compressed)
+        .filter(|end| *end <= directory)
+        .map(|_| start)
+}
+
 /// Where the central directory is and how many entries it holds, from the end of the file —
 /// the end record, or Zip64's for an archive past 4 GiB or 65,535 entries — and how far the
 /// offsets it gives are off: data before the archive (a self-extracting stub) shifts it all.
@@ -193,11 +202,24 @@ fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
 
 /// Read the index of the archive at `path`: every entry, with its sizes.
 pub fn read_index(path: &Path) -> io::Result<Index> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let (offset, size, entries, shift) = directory(&mut file, len)?;
-    let bytes = read_at(&mut file, offset, size as usize)?;
-    parse_index(&bytes, entries, shift, MAX_MEMBERS)
+    let (mut file, metadata) = crate::os::open_regular(path)?;
+    index_from(&mut file, metadata.len()).map(|(index, _)| index)
+}
+
+/// Keep the descriptor and the data boundary for a preview: reopening the pathname after
+/// reading the index could select a different file if the archive was replaced meanwhile.
+fn index_from(file: &mut File, len: u64) -> io::Result<(Index, u64)> {
+    let (offset, size, entries, shift) = directory(file, len)?;
+    let bytes = read_at(file, offset, size as usize)?;
+    let index = parse_index(&bytes, entries, shift, MAX_MEMBERS)?;
+    // Listing stays an index-only read, but no member can occupy bytes past the directory.
+    // Include its minimum local header; the variable fields are checked when previewed.
+    for member in &index.members {
+        if data_start(member.header, 30, member.compressed, offset).is_none() {
+            return Err(invalid("zip entry extends past its data area"));
+        }
+    }
+    Ok((index, offset))
 }
 
 fn parse_index(bytes: &[u8], entries: u64, shift: u64, limit: usize) -> io::Result<Index> {
@@ -235,7 +257,9 @@ fn parse_index(bytes: &[u8], entries: u64, shift: u64, limit: usize) -> io::Resu
                 method,
                 encrypted: flags & 1 != 0,
                 is_dir,
-                header: header.saturating_add(shift),
+                header: header
+                    .checked_add(shift)
+                    .ok_or_else(|| invalid("zip entry offset overflow"))?,
             }),
             None => {}
         }
@@ -430,7 +454,8 @@ fn read_member_capped(
     limit: u64,
     max_uncompressed: Option<u64>,
 ) -> io::Result<(Vec<u8>, Member)> {
-    let index = read_index(archive)?;
+    let (mut file, metadata) = crate::os::open_regular(archive)?;
+    let (index, data_end) = index_from(&mut file, metadata.len())?;
     let wanted: Vec<String> = inner
         .iter()
         .map(|name| name.to_string_lossy().into_owned())
@@ -451,7 +476,6 @@ fn read_member_capped(
     if member.encrypted {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "encrypted"));
     }
-    let mut file = File::open(archive)?;
     let local = read_at(&mut file, member.header, 30)?;
     if u32_at(&local, 0) != Some(LOCAL) {
         return Err(invalid("no entry where the index says"));
@@ -459,7 +483,9 @@ fn read_member_capped(
     let skip = 30
         + u64::from(u16_at(&local, 26).unwrap_or(0))
         + u64::from(u16_at(&local, 28).unwrap_or(0));
-    file.seek(SeekFrom::Start(member.header.saturating_add(skip)))?;
+    let start = data_start(member.header, skip, member.compressed, data_end)
+        .ok_or_else(|| invalid("zip local fields extend past its data area"))?;
+    file.seek(SeekFrom::Start(start))?;
     let packed = (&mut file).take(member.compressed);
     let mut bytes = Vec::new();
     match member.method {
@@ -621,6 +647,21 @@ mod properties {
 #[cfg(kani)]
 mod proofs {
     use super::zip64_sizes;
+
+    /// The wider sum is an independent oracle, including both kinds of u64 overflow.
+    #[kani::proof]
+    fn archive_member_data_is_within_the_file() {
+        let header: u64 = kani::any();
+        let skip: u64 = kani::any();
+        let compressed: u64 = kani::any();
+        let directory: u64 = kani::any();
+        let start = super::data_start(header, skip, compressed, directory);
+        let end = u128::from(header) + u128::from(skip) + u128::from(compressed);
+        assert_eq!(start.is_some(), end <= u128::from(directory));
+        if let Some(start) = start {
+            assert_eq!(u128::from(start), u128::from(header) + u128::from(skip));
+        }
+    }
 
     /// Every extra field of up to 24 bytes, whatever the sizes it is to complete.
     #[kani::proof]

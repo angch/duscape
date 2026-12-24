@@ -5,7 +5,6 @@ and regression coverage; platform execution limits are listed separately. Verifi
 and proof bounds are in [verification.md](verification.md).
 
 ## Completed
-
 - [x] Refuse recursive deletion into mounted filesystems, including same-device bind mounts;
   check the mount table before removing siblings and check each opened directory while walking.
 - [x] Refuse deletion targets containing path parts other than plain names. Reject separators
@@ -35,24 +34,62 @@ and proof bounds are in [verification.md](verification.md).
   label fitting. Reuse Linux listing buffers after benchmarks exposed allocator contention.
 - [x] Add bounded Kani proofs, Shuttle scheduling checks and properties with independent
   oracles. The proof inventory includes bounds and sampled alternatives.
+- [x] Record local mounted-volume UUIDs before reading a saved scan, invalidating it when a
+  different volume appears at the same mount path. A native macOS fixture replaces two HFS+
+  volumes with colliding root inode numbers. Cache format 5 re-walks older saved scans once.
+- [x] Share bounded cache-header reading between streaming, peeking and sweeping; handle short
+  reads and manifests larger than 4 KiB, reject overflowing varints, and decode names safely.
+- [x] Prepare archive folders on the archive workers and install them on the UI thread with a
+  path lookup and swap. Discarded prepared folders are freed off-thread. The million-member
+  benchmark moved roughly 100 ms of construction out of the UI; installation measured 0.002–0.005 ms.
+- [x] Retire archive passes when a folder rescan replaces their subtree, so an index prepared
+  before the rescan cannot overwrite the new archive's contents. The regression fails before
+  the fix and passes afterward.
+- [x] Share Linux block-device resolution across physical placement, ext4 and directory
+  prefetch, retaining the descriptor/device check before prefetch reads.
+- [x] Isolate Shuttle instrumentation behind an explicit compiler cfg set by
+  `make verify-threads`, so ordinary all-feature builds use standard synchronization. The
+  previous all-feature focus tests panicked outside Shuttle's scheduler.
+- [x] Reject archive compressed lengths and local-header fields that leave the data area;
+  use one open descriptor throughout an archive preview. A Kani check covers the shared
+  range arithmetic; the malformed-index and local-field regressions fail before the fix.
+- [x] Bound the archive workers' result channel and close it before joining blocked senders;
+  wake idle workers even if the report callback panics.
+- [x] Grow saved-record buffers only as data arrives, validate entry counts before reserving,
+  and reject cached paths that escape the scan root. Failed directory decoding publishes no
+  path; removing the containment guard makes the regression fail.
+- [x] Check the current mount table before native Trash calls on macOS and Linux. Real HFS+
+  image and Linux tmpfs/bind fixtures exercise mounted folders and their ancestors; ordinary
+  files and links remain eligible.
+- [x] Share archive tile visibility across terminal and desktop viewers, including nested
+  terminal tiles. Request after the frame layout, so a nested archive is read without first
+  entering its folder; the end-to-end terminal regression fails before the fix.
+- [x] Share stable FNV hashing for saved scans, builder routing and APFS clone tokens, retaining
+  byte-wise versus word-wise inputs and checking known byte vectors.
+- [x] Recreate Wayland keyboard and pointer objects when seat capabilities return; cancel held
+  keys and clear modifiers/hover on removal. A private compositor fixture caught lost input
+  after the first virtual keyboard disconnected and passes after the fix.
+- [x] Render native macOS snapshots without activation or saved-window changes, and report
+  write failures and invalid scan roots with nonzero status. The fixture samples foreground
+  ownership while the app runs and checks absolute/relative PNG output and error cases.
+- [x] Share regular-file inspection between previews, archive indexes and extent descriptions.
+  Validate the opened descriptor, use nonblocking Unix opens against FIFO replacement, and
+  enforce picture byte limits on the read itself if a file grows. Both guards have regressions
+  seen to fail when removed.
 
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.
 
-- [ ] **Saved scans across volume replacement:** investigate a different volume mounted at
-  the same path with matching inode numbers. Compare mount identity before reusing descendants;
-  add a deterministic fixture for replacement without a directory-name change.
-- [ ] **Trash behavior with nested mounts:** review each platform's Trash operation separately
-  from permanent deletion. Establish whether it renames or copies, and prevent traversal into
-  nested mounts on any copy fallback. The permanent-delete mount checks do not cover Trash.
+- [ ] **Trash behavior during mount changes:** macOS and Linux now refuse mounts found in
+  preflight. The native API still owns move/copy behavior after that snapshot; this is not
+  descriptor-relative protection against a new mount racing the call. Windows Recycle Bin
+  behavior and any native copy fallback still need platform-specific verification.
 - [ ] **Windows volumes mounted in directories:** retain the current refusal until ancestor
   reparse-point checks can distinguish volume mounts safely. Verify on native Windows.
-- [ ] **Large archive UI latency:** measure expansion near the member cap on the UI thread;
-  use the existing frame budget to decide whether construction needs background work.
-- [ ] **Optional deduplication:** assess shared archive-visibility selection, device lookup by
-  major/minor, dynamic-symbol loading, FNV helpers and cache-header reading. Require a concrete
-  reduction in complexity and benchmark changes to scan paths.
+- [ ] **Optional deduplication:** assess dynamic-symbol loading. Its typed function/data
+  pointers have different safety contracts; share only if that reduces complexity without
+  obscuring those contracts. Archive tile visibility and stable FNV helpers are now shared.
 - [ ] **Common painter interface:** deferred because the toolkit differences make this a larger
   architectural change. Shared layout and labels already remove part of the duplication.
 
@@ -68,8 +105,12 @@ Remaining execution checks:
 
 - [ ] Run the Windows viewer and deletion tests on native Windows.
 - [ ] Run the macOS window smoke script in an available desktop session; it takes focus and
-  uses the clipboard.
-- [ ] Exercise Wayland input, scaling and clipboard behavior interactively.
+  uses the clipboard. A separate background AppKit rendering fixture now passes
+  without activation or clipboard writes (`make test-macos-snapshot`).
+- [x] Exercise Wayland keyboard/pointer reconnection, integer scaling and native clipboard in
+  a private headless compositor, including a blocked clipboard reader. See
+  [the fixture](../fixtures/wayland/README.md). Real devices, fractional scaling and other
+  compositors still need interactive checks.
 - [ ] Run local-snapshot mounting on macOS as root in a disposable fixture.
 - [x] Build and benchmark the musl/jemalloc releases through the macOS Makefile recipes.
   Both architectures built and ran with exact fixture totals; ARM64 ran natively in the Linux

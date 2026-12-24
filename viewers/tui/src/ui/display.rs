@@ -216,6 +216,13 @@ where
             _ => crate::preview::queried_cell_pixels().unwrap_or(DEFAULT_CELL_PIXELS),
         }
     }
+    /// Tiles from the frame just drawn, only while they belong to this board layout.
+    pub fn nested_tiles(&self, board: &Board) -> &[libduscape::tiles::NestedTile] {
+        self.nested
+            .as_ref()
+            .filter(|(generation, _)| *generation == board.generation())
+            .map_or(&[], |(_, nested)| nested.tiles.as_slice())
+    }
     pub fn cell_pixels(&self) -> (u16, u16) {
         self.cell_pixels
     }

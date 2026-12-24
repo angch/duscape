@@ -2108,3 +2108,47 @@ mod kept_in_hand {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// An archive already drawn inside a folder tile is visible without entering the folder.
+#[test]
+fn a_nested_archive_is_requested_after_the_frame_is_laid_out() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = temp_app_dir("nested_archive_visibility");
+    fs::create_dir(dir.join("packages")).unwrap();
+    fs::write(
+        dir.join("packages/app.zip"),
+        libduscape::archive::stored_zip(&[("inside.txt", b"data")]),
+    )
+    .unwrap();
+    let mut app = app_with_scanned_dir(&dir, 160, 50);
+    app.file_tree
+        .archives
+        .push(PathBuf::from("packages/app.zip"));
+    let running = Arc::new(AtomicBool::new(true));
+    let (sent, answers) = mpsc::channel();
+    app.rescanner = Some(duscape_scan::rescan::Rescanner::new(
+        ScanOptions::default(),
+        Arc::clone(&running),
+        move |id, outcome| {
+            let _ = sent.send((id, outcome));
+        },
+    ));
+    app.rescans.start_idle(
+        app.rescanner.as_ref().unwrap(),
+        &mut app.file_tree,
+        app.scan_focus.clone(),
+    );
+    app.render_and_update_board();
+    let result = answers.recv_timeout(std::time::Duration::from_secs(2));
+    running.store(false, Ordering::Release);
+    app.rescans.cancel_all();
+    let (_, outcome) = result.expect("the archive drawn in the nested tile should be requested");
+    let duscape_scan::rescan::Outcome::Archives(read) = outcome else {
+        panic!("expected archive index")
+    };
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].0, Path::new("packages/app.zip"));
+    assert!(read[0].1.is_ok());
+    fs::remove_dir_all(dir).unwrap();
+}

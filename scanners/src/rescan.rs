@@ -835,6 +835,14 @@ impl Rescans {
         }
         if finished.changed {
             let replaced: PathBuf = rescan.relative.iter().collect();
+            if !rescan.relative.is_empty() && rescan.kind != Kind::Snapshots {
+                // A worker may have read the old archive before this folder was rescanned.
+                // Retire its pass id, retaining unrelated work and noting this subtree's
+                // new archives from the graft. Queued old folders must never replace them.
+                self.end_archive_pass();
+                self.unread_archives
+                    .retain(|path| !path.starts_with(&replaced));
+            }
             self.partial_archives
                 .retain(|path| !path.starts_with(&replaced));
         }
@@ -863,7 +871,7 @@ impl Rescans {
             let Ok(index) = read else {
                 continue;
             };
-            if tree.expand_archive(&relative, &index.members) {
+            if tree.install_archive(&relative, index.tree) {
                 self.partial_archives.remove(&relative);
                 if index.truncated {
                     self.partial_archives.insert(relative.clone());
@@ -941,6 +949,71 @@ mod archive_tests {
     use super::*;
 
     #[test]
+    fn an_archive_prepared_before_a_folder_rescan_cannot_replace_the_new_file() {
+        let root = PathBuf::from("/archive-race");
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        let meta = libduscape::scan::EntryMeta {
+            size: 100,
+            apparent: 100,
+            ..Default::default()
+        };
+        tree.add_entry(meta, &root.join("folder/a.zip"));
+        let mut rescans = Rescans {
+            next_id: 1,
+            archive_pass: Some(ArchivePass {
+                id: 1,
+                wanted: Arc::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            }),
+            ..Default::default()
+        };
+        rescans
+            .unread_archives
+            .extend([PathBuf::from("folder/a.zip"), PathBuf::from("other.zip")]);
+        let (id, _) = rescans.begin(Kind::Walk, vec!["folder".into()]);
+        let folder = root.join("folder");
+        let mut fresh = FileTree::new(Folder::new(&folder), &folder);
+        fresh.add_entry(meta, &folder.join("a.zip"));
+        rescans
+            .finish(
+                id,
+                Outcome::Scanned(Box::new(fresh), Duration::ZERO, SmallFiles::default()),
+                &mut tree,
+            )
+            .unwrap();
+        let stale = libduscape::archive::Index {
+            members: vec![libduscape::archive::Member::for_test(
+                &["old-member"],
+                8,
+                false,
+            )],
+            truncated: false,
+        };
+        assert!(
+            rescans
+                .finish(
+                    1,
+                    Outcome::Archives(vec![(PathBuf::from("folder/a.zip"), Ok(stale.into()))]),
+                    &mut tree
+                )
+                .is_none()
+        );
+        assert!(matches!(
+            tree.get_current_folder()
+                .path([OsString::from("folder"), OsString::from("a.zip")]),
+            Some(libduscape::FileOrFolder::File(_))
+        ));
+        assert!(
+            tree.archives.contains(&PathBuf::from("folder/a.zip")),
+            "the new archive is noted for another read"
+        );
+        assert!(
+            rescans.is_unread_archive(Path::new("other.zip")),
+            "work outside the rescan is still owed"
+        );
+    }
+
+    #[test]
     fn partial_archive_notice_survives_the_pass_and_clears_with_the_tree() {
         let root = PathBuf::from("archive-notice-test");
         let mut tree = FileTree::new(Folder::new(&root), root.clone());
@@ -969,7 +1042,7 @@ mod archive_tests {
         let result = rescans
             .finish(
                 1,
-                Outcome::Archives(vec![(PathBuf::from("large.zip"), Ok(index))]),
+                Outcome::Archives(vec![(PathBuf::from("large.zip"), Ok(index.into()))]),
                 &mut tree,
             )
             .unwrap();
@@ -980,7 +1053,7 @@ mod archive_tests {
                 1,
                 Outcome::Archives(vec![(
                     PathBuf::from("large.zip"),
-                    Ok(libduscape::archive::Index::default()),
+                    Ok(libduscape::archive::Index::default().into()),
                 )]),
                 &mut tree,
             )

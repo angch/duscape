@@ -442,6 +442,7 @@ pub fn events_while(
     // waiting for it, and a replay given up part way has batches arriving — so the queue,
     // which is serial, is waited out before the sender it reads is freed. The queue is
     // released last.
+    // SAFETY: stream and queue are live; the drain keeps the sender alive through every callback.
     unsafe {
         (api.stop)(stream);
         (api.invalidate)(stream);

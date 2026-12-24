@@ -16,15 +16,27 @@ pub fn points() -> io::Result<Vec<PathBuf>> {
 
 #[cfg(target_os = "macos")]
 pub fn points() -> io::Result<Vec<PathBuf>> {
-    let points: Vec<_> = table()
-        .iter()
-        .map(|mount| path(&mount.f_mntonname))
-        .collect();
-    if points.is_empty() {
-        // `/` at least is always mounted.
+    selected_points(false)
+}
+
+/// Local mount paths from a nonblocking kernel snapshot, for saved-scan identities. Remote
+/// mounts are not entered by the walker; asking them for metadata can wait on an offline server.
+#[cfg(target_os = "macos")]
+pub fn local_points() -> io::Result<Vec<PathBuf>> {
+    selected_points(true)
+}
+
+#[cfg(target_os = "macos")]
+fn selected_points(local_only: bool) -> io::Result<Vec<PathBuf>> {
+    let mounts = table();
+    if mounts.is_empty() {
         return Err(io::Error::other("the mount table cannot be read"));
     }
-    Ok(points)
+    Ok(mounts
+        .iter()
+        .filter(|mount| !local_only || mount.f_flags & libc::MNT_LOCAL as u32 != 0)
+        .map(|mount| path(&mount.f_mntonname))
+        .collect())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -74,24 +86,35 @@ pub fn unescape(field: &[u8]) -> ::std::ffi::OsString {
 /// delete's thread asking while the window lists its volumes would pull it from under it.
 #[cfg(target_os = "macos")]
 pub(super) fn table() -> Vec<libc::statfs> {
-    // SAFETY: a null buffer asks for the count alone.
-    let count = unsafe { libc::getfsstat(::std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    // Room for a few mounted between the two calls; more than that are cut off.
-    let capacity = usize::try_from(count).unwrap_or(0) + 16;
-    let mut mounts: Vec<libc::statfs> = Vec::with_capacity(capacity);
-    let bytes = capacity * ::std::mem::size_of::<libc::statfs>();
-    // SAFETY: the buffer has room for the `bytes` passed, and the call writes no further.
-    let filled = unsafe {
-        libc::getfsstat(
-            mounts.as_mut_ptr(),
-            libc::c_int::try_from(bytes).unwrap_or(0),
-            libc::MNT_NOWAIT,
-        )
-    };
-    let filled = usize::try_from(filled).unwrap_or(0).min(capacity);
-    // SAFETY: the call filled that many entries, and no more than there is room for.
-    unsafe { mounts.set_len(filled) };
-    mounts
+    for _ in 0..3 {
+        // SAFETY: a null buffer asks for the count alone.
+        let count = unsafe { libc::getfsstat(::std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        // Leave room for mounts added between the two calls. A completely full result may be
+        // truncated, so retry it: delete preflight and saved-cache identities need every mount.
+        let capacity = count + 16;
+        let Some(bytes) = capacity
+            .checked_mul(::std::mem::size_of::<libc::statfs>())
+            .and_then(|bytes| libc::c_int::try_from(bytes).ok())
+        else {
+            return Vec::new();
+        };
+        let mut mounts: Vec<libc::statfs> = Vec::with_capacity(capacity);
+        // SAFETY: the allocation has room for the byte count passed to getfsstat.
+        let filled = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        let Ok(filled) = usize::try_from(filled) else {
+            return Vec::new();
+        };
+        if filled >= capacity {
+            continue;
+        }
+        // SAFETY: the call initialized this many entries, fewer than the allocation holds.
+        unsafe { mounts.set_len(filled) };
+        return mounts;
+    }
+    Vec::new()
 }
 
 /// A name the kernel filled in, as the path it is.

@@ -314,7 +314,9 @@ fn perform(view: &DiskView, step: Step) {
                 eprintln!("script: no context menu open, or no item {title:?} in it");
             }
         }
-        Step::Snap(path) => view.snapshot(&path),
+        Step::Snap(path) => view
+            .snapshot(&path)
+            .unwrap_or_else(|error| eprintln!("script: snapshot: {error}")),
         Step::State(path) => {
             if let Err(error) = ::std::fs::write(&path, view.state_for_script()) {
                 eprintln!("script: {}: {error}", path.display());

@@ -1,4 +1,4 @@
-.PHONY: build run install test test-fs verify verify-threads quality coverage setup-ubuntu setup-windows installer third-party static static-aarch64 static-linux-gui static-linux-gui-aarch64 static-windows mac-universal mac-app pgo dos dos-tools dos-run
+.PHONY: build run install test test-fs test-wayland test-macos-snapshot verify verify-threads quality coverage setup-ubuntu setup-windows installer third-party static static-aarch64 static-linux-gui static-linux-gui-aarch64 static-windows mac-universal mac-app pgo dos dos-tools dos-run
 
 build:
 	cargo build --workspace
@@ -25,8 +25,16 @@ verify:
 
 # The Shuttle model checker over the thread protocols (docs/verification.md): the crates
 # built with their locks and channels swapped for Shuttle's, and only the `shuttle_` tests run.
+# The explicit cfg keeps `cargo test --all-features` and normal binaries on std synchronization.
 verify-threads:
-	cargo test -p libduscape -p duscape-scan -p duscape-viewer --features libduscape/shuttle,duscape-scan/shuttle,duscape-viewer/shuttle --lib shuttle_
+	RUSTFLAGS="$${RUSTFLAGS:+$$RUSTFLAGS }--cfg duscape_shuttle" cargo test -p libduscape -p duscape-scan -p duscape-viewer --features libduscape/shuttle,duscape-scan/shuttle,duscape-viewer/shuttle --lib shuttle_
+
+# An isolated compositor and clipboard; Docker works on Linux and macOS.
+test-wayland:
+	bash fixtures/wayland/run.sh
+
+test-macos-snapshot:
+	bash viewers/macos/tests/snapshot.sh
 
 # The source's measurements (AGENTS.md, "Quality"): lines, tests and `unsafe` per crate, every
 # `unsafe` block's SAFETY comment accounted for, the register of functions over clippy's size

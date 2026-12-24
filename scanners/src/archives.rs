@@ -13,19 +13,35 @@ use ::std::sync::mpsc;
 use ::std::thread;
 use ::std::time::{Duration, Instant};
 
-// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the lock and the
+// With `shuttle` and `--cfg duscape_shuttle` (`make verify-threads`, docs/verification.md) the lock and the
 // condition variable are the Shuttle model checker's, which explores the workers' and the
 // viewer's interleavings; `run` itself, with its disk reads, is not run there.
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
 use ::std::sync::{Condvar, Mutex};
-#[cfg(feature = "shuttle")]
+#[cfg(all(feature = "shuttle", duscape_shuttle))]
 use shuttle::sync::{Condvar, Mutex};
 
 use libduscape::archive::Index;
+use libduscape::model::ArchiveTree;
 
 /// An archive read: its path from the scan root, and its entries, or why it could not be read
 /// (it is no zip, or not readable), when it stays a file.
-pub type Read = (PathBuf, Result<Index, String>);
+pub type Read = (PathBuf, Result<Prepared, String>);
+
+/// An index turned into a folder on the worker, ready for the UI's constant-size swap.
+pub struct Prepared {
+    pub tree: ArchiveTree,
+    pub truncated: bool,
+}
+
+impl From<Index> for Prepared {
+    fn from(index: Index) -> Self {
+        Self {
+            tree: ArchiveTree::new(&index.members),
+            truncated: index.truncated,
+        }
+    }
+}
 
 /// What the viewer wants read, most wanted first, and what is being read.
 #[derive(Default)]
@@ -122,6 +138,20 @@ impl Wanted {
 /// archives, not one each, and soon enough to be on screen in the next frame or two.
 const GATHER: Duration = Duration::from_millis(30);
 
+/// Stop idle workers as well as senders if reporting returns early or unwinds.
+struct StopWorkers<'a> {
+    stop: &'a ::std::sync::atomic::AtomicBool,
+    wanted: &'a Wanted,
+}
+
+impl Drop for StopWorkers<'_> {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, ::std::sync::atomic::Ordering::Release);
+        self.wanted.stop();
+    }
+}
+
 /// Read what `wanted` asks for, archives under `root`, on `threads` threads, until
 /// `keep_going` says to stop, and hand each gathering to `report` (which says whether to go on).
 pub fn run(
@@ -131,12 +161,21 @@ pub fn run(
     keep_going: &(dyn Fn() -> bool + Sync),
     report: &mut dyn FnMut(Vec<Read>) -> bool,
 ) {
-    let (sender, results) = mpsc::channel::<Read>();
+    // A prepared folder can contain a million entries. Backpressure must reach the workers
+    // when the consumer is busy, rather than retaining an unbounded queue of finished trees.
+    let (sender, results) = mpsc::sync_channel::<Read>(1);
     // The workers' own stop, for when `report` says to: `keep_going` alone would keep them
     // waiting for more.
     let stop = ::std::sync::atomic::AtomicBool::new(false);
     let going = || keep_going() && !stop.load(::std::sync::atomic::Ordering::Acquire);
     thread::scope(|scope| {
+        // Owned inside the scope: cancellation or unwinding closes the receiver before the
+        // scope joins workers that may be blocked sending into its bounded channel.
+        let results = results;
+        let _stop_workers = StopWorkers {
+            stop: &stop,
+            wanted,
+        };
         for _ in 0..threads.max(1) {
             let sender = sender.clone();
             let going = &going;
@@ -148,6 +187,7 @@ pub fn run(
                         continue;
                     };
                     let read = libduscape::archive::read_index(&root.join(&relative))
+                        .map(Prepared::from)
                         .map_err(|error| error.to_string());
                     if sender.send((relative, read)).is_err() {
                         return;
@@ -187,14 +227,12 @@ pub fn run(
                 break;
             }
         }
-        stop.store(true, ::std::sync::atomic::Ordering::Release);
-        wanted.stop();
     });
 }
 
 /// The workers' protocol under the Shuttle model checker: every interleaving of two workers
 /// taking from [`Wanted`] and a viewer asking twice, then stopping (`make verify-threads`).
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(test, feature = "shuttle", duscape_shuttle))]
 mod shuttle_tests {
     use ::std::collections::HashSet;
     use ::std::path::PathBuf;
@@ -278,5 +316,69 @@ mod shuttle_tests {
     #[test]
     fn shuttle_the_workers_read_each_archive_once_at_a_time_depth_first() {
         shuttle::check_dfs(two_workers_and_a_viewer, Some(20_000));
+    }
+}
+
+#[cfg(all(test, not(all(feature = "shuttle", duscape_shuttle))))]
+mod tests {
+    use super::*;
+
+    /// Rejecting a batch must release workers already sending the next bounded batch.
+    #[test]
+    fn declining_reports_joins_archive_workers() {
+        let (finished, answer) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let wanted = Wanted::default();
+            wanted.set(
+                (0..1024)
+                    .map(|n| PathBuf::from(format!("{n}.zip")))
+                    .collect(),
+            );
+            let mut reports = 0;
+            run(
+                Path::new("/nonexistent-duscape-archives"),
+                &wanted,
+                4,
+                &|| true,
+                &mut |_| {
+                    reports += 1;
+                    false
+                },
+            );
+            finished.send(reports).unwrap();
+        });
+        assert_eq!(
+            answer
+                .recv_timeout(Duration::from_secs(5))
+                .expect("workers should stop"),
+            1
+        );
+        worker.join().unwrap();
+    }
+
+    /// Reporting can unwind with other workers idle on Wanted's condition variable.
+    #[test]
+    fn panicking_reports_wake_idle_archive_workers() {
+        let (finished, answer) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(|| {
+                let wanted = Wanted::default();
+                wanted.set(vec![PathBuf::from("missing.zip")]);
+                run(
+                    Path::new("/nonexistent-duscape-archives"),
+                    &wanted,
+                    4,
+                    &|| true,
+                    &mut |_| panic!("report failed"),
+                );
+            });
+            finished.send(unwound.is_err()).unwrap();
+        });
+        assert!(
+            answer
+                .recv_timeout(Duration::from_secs(5))
+                .expect("idle workers should wake")
+        );
+        worker.join().unwrap();
     }
 }

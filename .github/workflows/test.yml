@@ -11,6 +11,50 @@ permissions:
   contents: read
 
 jobs:
+  test-wayland:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build cache
+        uses: Swatinem/rust-cache@v2
+      - name: Install headless Wayland tools
+        run: sudo apt-get update && sudo apt-get install -y sway grim wtype wlrctl wl-clipboard jq fontconfig fonts-dejavu-core
+      - name: Build Linux viewer
+        run: cargo build --locked -p duscape-linux --bin duscape-linux
+      - name: Check input, scaling and native clipboard
+        run: bash fixtures/wayland/inside.sh target/debug/duscape-linux target/wayland-validation
+      - name: Upload display and protocol diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wayland-diagnostics
+          path: target/wayland-validation
+
+  # Volume UUIDs and FSEvents are native APIs: Linux tests and cross-compilation cannot
+  # exercise replacement of a mounted disk beneath a saved macOS scan.
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build cache
+        uses: Swatinem/rust-cache@v2
+      - name: Run native macOS tests
+        run: cargo test --workspace
+      - name: Check replacement-volume cache invalidation
+        run: cargo test -p duscape-scan replacing_a_nested_volume_changes_the_cache_manifest -- --ignored --nocapture
+      - name: Check background AppKit rendering
+        run: make test-macos-snapshot
+      - name: Upload native rendering diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-snapshot-diagnostics
+          path: target/macos-snapshot
+
   # The release binary is static musl (see deploy.yml); keep it building and passing between tags.
   test-musl:
     runs-on: ubuntu-latest

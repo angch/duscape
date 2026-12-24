@@ -143,11 +143,11 @@ fn clone_identity(clone_id: u64, flags: u64, inode: u64, device: u64) -> u64 {
     if clone_id == 0 || (flags & EF_SHARES_ALL_BLOCKS == 0 && clone_id == inode) {
         return 0;
     }
-    let mut identity: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut identity = crate::hash::Fnv::new();
     for value in [clone_id, device] {
-        identity = (identity ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+        identity.word(value);
     }
-    identity.max(1)
+    identity.finish().max(1)
 }
 
 /// Which size the scan asks for, decided per filesystem; the other one is not requested at all.

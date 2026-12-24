@@ -37,11 +37,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use flate2::Compression;
+
+use crate::hash::Fnv;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use libduscape::scan::{DirEntries, EntryMeta, ScanOptions, Unlisted};
@@ -51,8 +53,9 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// rather than shown: 3 when the macOS walker began keying APFS clones (`shared_extent`) and
 /// leaving a disk image's volume out where the scan counts its image — a version-2 file has
 /// neither, and a catch-up re-lists only the folders that changed, so it would have kept both
-/// overcounts until each folder did; 4 when the key took in who scanned.
-const VERSION: u32 = 4;
+/// overcounts until each folder did; 4 when the key took in who scanned; 5 when the stamp
+/// began checking mounted volumes inside the scan.
+const VERSION: u32 = 5;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
 const FOOTER: u8 = 1;
@@ -131,8 +134,31 @@ pub struct Stamp {
     pub log_uuid: String,
     /// The kernel's version: an OS update rewrites the sealed system volume with no events.
     pub system: String,
+    /// Mounted volumes the scan can reach, including the root, sorted by path. Inodes alone
+    /// cannot distinguish two disks mounted at the same path.
+    pub mounts: Vec<MountedVolume>,
     /// Seconds since the epoch, for the note the next scan carries.
     pub saved_at: u64,
+}
+
+/// A mounted volume as it was when the scan began. UUIDs survive remounts and distinguish
+/// different disks even when the kernel reuses their device and inode numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedVolume {
+    pub point: PathBuf,
+    pub device: u64,
+    pub uuid: [u8; 16],
+}
+
+impl Stamp {
+    /// Whether a saved scan is still of these volumes and its change log still applies.
+    #[must_use]
+    pub fn holds(&self, now: &Self) -> bool {
+        self.device == now.device
+            && self.log_uuid == now.log_uuid
+            && self.system == now.system
+            && self.mounts == now.mounts
+    }
 }
 
 /// A saved scan's footer: what it was, and how much of it there is.
@@ -173,7 +199,7 @@ impl<'a> Cursor<'a> {
         loop {
             let byte = *self.bytes.get(self.pos)?;
             self.pos += 1;
-            if shift >= 64 {
+            if shift >= 64 || shift == 63 && byte > 1 {
                 return None;
             }
             value |= u64::from(byte & 0x7f) << shift;
@@ -197,24 +223,6 @@ impl<'a> Cursor<'a> {
 
     fn done(&self) -> bool {
         self.pos >= self.bytes.len()
-    }
-}
-
-/// FNV-1a, 64-bit: the checksum over the body, and the file name's hash.
-struct Fnv(u64);
-
-impl Fnv {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-    fn update(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    fn finish(&self) -> u64 {
-        self.0
     }
 }
 
@@ -303,7 +311,18 @@ fn decode_directory(
         pos: 0,
     };
     let parent = cursor.varint()?;
-    let name = os_str(cursor.bytes()?);
+    let name = os_str(cursor.bytes()?)?;
+    // A saved pathname must stay under the scan root. Later records name exactly one child;
+    // records without a parent may name a relative path (or the root as the empty path).
+    let relative = Path::new(name);
+    if name.as_encoded_bytes().contains(&0)
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        || parent != 0 && relative.file_name() != Some(name)
+    {
+        return None;
+    }
     let (parent, path): (Option<usize>, Arc<Path>) = if parent == 0 {
         (
             None,
@@ -316,7 +335,6 @@ fn decode_directory(
             Arc::from(paths.get(index)?.join(name).as_path()),
         )
     };
-    paths.push(Arc::clone(&path));
     let failed = cursor.varint()?;
     let unlisted = Unlisted {
         size: cursor.varint()?,
@@ -324,11 +342,19 @@ fn decode_directory(
         count: cursor.varint()?,
     };
     let count = usize::try_from(cursor.varint()?).ok()?;
+    // Even an empty name needs a length, flags, size and inode byte. Do not reserve a million
+    // entries because a truncated record merely *claims* to hold them.
+    if count > (record.len() - cursor.pos) / 4 {
+        return None;
+    }
     let mut directory = DirEntries::with_capacity(path, count.min(1 << 20), 0);
     directory.failed = failed;
     directory.unlisted = unlisted;
     for _ in 0..count {
-        let name = os_str(cursor.bytes()?);
+        let name = os_str(cursor.bytes()?)?;
+        if Path::new(name).file_name() != Some(name) || name.as_encoded_bytes().contains(&0) {
+            return None;
+        }
         let flags = *record.get(cursor.pos)?;
         cursor.pos += 1;
         let size = cursor.varint()?;
@@ -360,15 +386,27 @@ fn decode_directory(
             },
         );
     }
-    cursor.done().then_some((parent, directory))
+    if !cursor.done() {
+        return None;
+    }
+    paths.push(Arc::clone(&directory.path));
+    Some((parent, directory))
 }
 
-fn os_str(bytes: &[u8]) -> &OsStr {
-    // SAFETY: the bytes were written from `OsStr::as_encoded_bytes` by `encode_directory`,
-    // and a file that was not written so is one whose names are read as this platform's
-    // encoding permits — a damaged name, not undefined behaviour, on Unix where every byte
-    // string is an `OsStr`. The cache is written and read on the same machine.
-    unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
+/// Cache names are arbitrary bytes on Unix. Elsewhere accept UTF-8 names only: a corrupt
+/// local file must never reach `OsStr::from_encoded_bytes_unchecked` with invalid encoding.
+// The shared callers must handle invalid names on non-Unix targets.
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn os_str(bytes: &[u8]) -> Option<&OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(OsStr::new)
+    }
 }
 
 /// The root itself is saved as the empty relative path.
@@ -395,6 +433,12 @@ fn encode_clear(key: &Key, stamp: &Stamp) -> Vec<u8> {
     put_bytes(&mut fields, stamp.log_uuid.as_bytes());
     put_bytes(&mut fields, stamp.system.as_bytes());
     put_varint(&mut fields, stamp.saved_at);
+    put_varint(&mut fields, stamp.mounts.len() as u64);
+    for mount in &stamp.mounts {
+        put_bytes(&mut fields, mount.point.as_os_str().as_encoded_bytes());
+        put_varint(&mut fields, mount.device);
+        fields.extend_from_slice(&mount.uuid);
+    }
     let mut out = Vec::with_capacity(MAGIC.len() + 8 + fields.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -413,11 +457,14 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
     }
     let mut outer = Cursor { bytes, pos: head };
     let fields = outer.bytes()?;
+    if fields.len() > MAX_HEADER {
+        return None;
+    }
     let mut cursor = Cursor {
         bytes: fields,
         pos: 0,
     };
-    let root = PathBuf::from(os_str(cursor.bytes()?));
+    let root = PathBuf::from(os_str(cursor.bytes()?)?);
     let max_depth = match cursor.varint()? {
         u64::MAX => None,
         depth => Some(usize::try_from(depth).ok()?),
@@ -431,6 +478,26 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
     let log_uuid = cursor.string()?;
     let system = cursor.string()?;
     let saved_at = cursor.varint()?;
+    let count = usize::try_from(cursor.varint()?).ok()?;
+    // Each entry has at least two one-byte lengths and its 16 UUID bytes.
+    if count > fields.len() / 18 {
+        return None;
+    }
+    let mut mounts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let point = PathBuf::from(os_str(cursor.bytes()?)?);
+        let device = cursor.varint()?;
+        let uuid = fields.get(cursor.pos..cursor.pos + 16)?.try_into().ok()?;
+        cursor.pos += 16;
+        mounts.push(MountedVolume {
+            point,
+            device,
+            uuid,
+        });
+    }
+    if !cursor.done() {
+        return None;
+    }
     Some((
         Key {
             root,
@@ -444,6 +511,7 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
             device,
             log_uuid,
             system,
+            mounts,
             saved_at,
         },
         outer.pos,
@@ -472,15 +540,55 @@ fn decode_footer(fields: &[u8]) -> Option<(u64, u64, u64)> {
     Some((directories, entries, checksum))
 }
 
+/// The most bytes a clear header may carry. It holds paths and volume identities, never
+/// listings; a length from a damaged file must not reserve arbitrary memory.
+const MAX_HEADER: usize = 1 << 20;
+
+/// One length-prefixed header, read exactly, leaving the reader at the gzip member. Short
+/// reads are normal for `Read`; a single read of 4 KiB both missed long headers and could
+/// accept only part of a short one.
+fn read_header(reader: &mut impl io::Read) -> Option<Vec<u8>> {
+    let mut head = vec![0u8; MAGIC.len() + 4];
+    reader.read_exact(&mut head).ok()?;
+    // A future version is left alone by the cache sweep, without interpreting its length.
+    if &head[..MAGIC.len()] != MAGIC
+        || u32::from_le_bytes(head[MAGIC.len()..].try_into().ok()?) != VERSION
+    {
+        return Some(head);
+    }
+    let length = read_number(reader)?;
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|len| *len <= MAX_HEADER)?;
+    put_varint(&mut head, length as u64);
+    let at = head.len();
+    head.resize(at + length, 0);
+    reader.read_exact(&mut head[at..]).ok()?;
+    Some(head)
+}
+
+/// A varint from a stream, with the same overflow checks as the in-memory cursor.
+fn read_number(reader: &mut impl io::Read) -> Option<u64> {
+    let mut encoded = [0u8; 10];
+    for at in 0..encoded.len() {
+        reader.read_exact(&mut encoded[at..=at]).ok()?;
+        if encoded[at] & 0x80 == 0 {
+            return Cursor {
+                bytes: &encoded[..=at],
+                pos: 0,
+            }
+            .varint();
+        }
+    }
+    None
+}
+
 /// The stamp of the saved scan for `key` in `dir`, from its clear header alone: enough to
 /// decide whether to start from it, before a byte of the body is read.
 #[must_use]
 pub fn peek(dir: &Path, key: &Key) -> Option<Stamp> {
     let mut file = File::open(dir.join(key.file_name())).ok()?;
-    let mut head = vec![0u8; 4096];
-    let read = io::Read::read(&mut file, &mut head).ok()?;
-    head.truncate(read);
-    let (saved_key, stamp, _) = decode_clear(&head)?;
+    let (saved_key, stamp, _) = decode_clear(&read_header(&mut file)?)?;
     (saved_key == *key).then_some(stamp)
 }
 
@@ -531,9 +639,12 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
             key.file_name(),
             std::process::id()
         ));
+        let header = encode_clear(&key, &stamp);
+        // Refuse a manifest larger than readers accept rather than publishing an unusable file.
+        decode_clear(&header)?;
         let file = open_private(&temp).ok()?;
         let mut plain = BufWriter::with_capacity(1 << 20, file);
-        plain.write_all(&encode_clear(&key, &stamp)).ok()?;
+        plain.write_all(&header).ok()?;
         // The default level: a sixth smaller than the fastest on a whole disk (31 MB against
         // 37), and the deflate runs on its own thread, so the walk does not pay for it.
         let mut file = GzEncoder::new(plain, Compression::default());
@@ -881,15 +992,11 @@ impl SavedStream {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Unusable::None),
             Err(_) => return Err(Unusable::Invalid),
         };
-        let mut head = vec![0u8; 4096];
-        let read = io::Read::read(&mut file, &mut head).map_err(|_| Unusable::Invalid)?;
-        head.truncate(read);
-        let (saved_key, stamp, body) = decode_clear(&head).ok_or(Unusable::Invalid)?;
+        let head = read_header(&mut file).ok_or(Unusable::Invalid)?;
+        let (saved_key, stamp, _) = decode_clear(&head).ok_or(Unusable::Invalid)?;
         if saved_key != *key {
             return Err(Unusable::Invalid);
         }
-        io::Seek::seek(&mut file, io::SeekFrom::Start(body as u64))
-            .map_err(|_| Unusable::Invalid)?;
         let reader = GzDecoder::new(io::BufReader::with_capacity(1 << 20, file));
         Ok(Self {
             records: Records { reader },
@@ -926,27 +1033,20 @@ impl<R: io::Read> Records<R> {
     fn next(&mut self) -> Option<(u8, Vec<u8>)> {
         let mut tag = [0u8; 1];
         self.reader.read_exact(&mut tag).ok()?;
-        let mut len = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let mut byte = [0u8; 1];
-            self.reader.read_exact(&mut byte).ok()?;
-            if shift >= 64 {
-                return None;
-            }
-            len |= u64::from(byte[0] & 0x7f) << shift;
-            if byte[0] & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-        }
+        let len = read_number(&mut self.reader)?;
         let len = usize::try_from(len).ok()?;
         if len > 1 << 30 {
             return None;
         }
-        let mut record = vec![0u8; len];
-        self.reader.read_exact(&mut record).ok()?;
-        Some((tag[0], record))
+        // Grow with bytes actually supplied: a tiny truncated file can advertise a 1 GiB
+        // record, and allocating its whole declared size before reading would exhaust memory.
+        let mut record = Vec::with_capacity(len.min(8192));
+        self.reader
+            .by_ref()
+            .take(len as u64)
+            .read_to_end(&mut record)
+            .ok()?;
+        (record.len() == len).then_some((tag[0], record))
     }
 }
 

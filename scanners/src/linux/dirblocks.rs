@@ -34,18 +34,9 @@ impl Device {
             let fd = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
             return Some(Self { fd });
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let (major, minor) = (
-            libc::major(device as libc::dev_t),
-            libc::minor(device as libc::dev_t),
-        );
-        let uevent =
-            ::std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/uevent")).ok()?;
-        let name = uevent
-            .lines()
-            .find_map(|line| line.strip_prefix("DEVNAME="))?;
+        let path = libduscape::os::block_device(device)?;
         let fd = open(
-            format!("/dev/{name}"),
+            path,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         )

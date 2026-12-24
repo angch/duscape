@@ -133,6 +133,18 @@ pub fn remove(file: &FileToDelete) -> io::Result<()> {
     remove_counting(file, &Tally::default())
 }
 
+/// Refuse a folder with a filesystem mounted in or at it before handing it to a native Trash
+/// API. Such APIs own their move/copy behavior; Duscape must not ask them to traverse another
+/// volume. Links are inspected without following them. A table failure refuses the operation.
+/// This is preflight against the current table, not a lock against later mount changes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn check_trash_target(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Ok(());
+    }
+    unix::refuse_mounts(&path.canonicalize()?, &crate::os::mounts::points()?)
+}
+
 /// [`remove`], counting each entry in `tally` as it goes and stopping, with
 /// [`io::ErrorKind::Interrupted`], once [`Tally::stop`] is called. Stopped or failed part way, a
 /// folder keeps what was not reached yet.

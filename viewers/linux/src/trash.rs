@@ -15,6 +15,8 @@ use rustix::fs::{self as at, AtFlags, Mode, OFlags};
 /// Move `path` to the Trash — a link itself, never what it points to.
 #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
 pub fn trash(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    libduscape::delete::check_trash_target(path).map_err(|error| error.to_string())?;
     if let Ok(status) = Command::new("gio")
         .arg("trash")
         .arg("--")

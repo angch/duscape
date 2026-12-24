@@ -8,21 +8,20 @@
 //! viewer's business, which it hands the reader as a closure.
 
 use ::std::fmt::Write as _;
-use ::std::fs::File;
 use ::std::io::Read;
 use ::std::path::Path;
 use ::std::sync::mpsc::RecvTimeoutError;
 use ::std::time::Duration;
 
-// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the reader's thread
+// With `shuttle` and `--cfg duscape_shuttle` (`make verify-threads`, docs/verification.md) the reader's thread
 // and channel are the Shuttle model checker's, so a selection moving while a picture waits is
 // run in every order.
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
 use ::std::{
     sync::mpsc::{Receiver, Sender, channel},
     thread,
 };
-#[cfg(feature = "shuttle")]
+#[cfg(all(feature = "shuttle", duscape_shuttle))]
 use shuttle::{
     sync::mpsc::{Receiver, Sender, channel},
     thread,
@@ -42,11 +41,6 @@ pub const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Width a tab is expanded to.
 const TAB_WIDTH: usize = 4;
-
-/// macOS's flag for a file whose contents are in iCloud, not on disk (`<sys/stat.h>`'s
-/// `SF_DATALESS`). Reading one starts a download, so it is described instead.
-#[cfg(target_os = "macos")]
-const SF_DATALESS: u32 = 0x4000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -296,8 +290,8 @@ pub fn read_head(path: &Path) -> Result<(Vec<u8>, u64), String> {
 /// [`read_head`], and for an entry of an archive (a path inside one, [`crate::archive`]) its
 /// start unpacked in memory, its unpacked length, and a line saying what it is in and how.
 fn head_of(path: &Path) -> Result<(Vec<u8>, u64, Option<String>), String> {
-    let metadata = match ::std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let (file, metadata) = match crate::os::open_regular(path) {
+        Ok(opened) => opened,
         Err(error) => {
             let Some((archive, inner)) = crate::archive::member_of(path) else {
                 return Err(error.to_string());
@@ -315,20 +309,9 @@ fn head_of(path: &Path) -> Result<(Vec<u8>, u64, Option<String>), String> {
             return Ok((head, member.uncompressed, Some(note)));
         }
     };
-    // A FIFO or a device would block, or never end; only regular files are read.
-    if !metadata.is_file() {
-        return Err("not a regular file".to_string());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use ::std::os::macos::fs::MetadataExt;
-        if metadata.st_flags() & SF_DATALESS != 0 {
-            return Err("in iCloud, not downloaded".to_string());
-        }
-    }
     let mut head = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(HEAD_BYTES).read_to_end(&mut head))
+    file.take(HEAD_BYTES)
+        .read_to_end(&mut head)
         .map_err(|error| error.to_string())?;
     Ok((head, metadata.len(), None))
 }
@@ -343,10 +326,12 @@ impl<T: ::std::io::BufRead + ::std::io::Seek> Source for T {}
 
 /// A reader of the picture at `path`: the file, or an archive's entry unpacked in memory.
 fn picture_reader(path: &Path) -> Result<image::ImageReader<Box<dyn Source>>, String> {
-    let source: Box<dyn Source> = match picture_member(path) {
+    let source: Box<dyn Source> = match picture_member(path, MAX_MEMBER_PICTURE) {
         Some(bytes) => Box::new(::std::io::Cursor::new(bytes?)),
         None => Box::new(::std::io::BufReader::new(
-            File::open(path).map_err(|error| error.to_string())?,
+            crate::os::open_regular(path)
+                .map_err(|error| error.to_string())?
+                .0,
         )),
     };
     image::ImageReader::new(source)
@@ -356,10 +341,10 @@ fn picture_reader(path: &Path) -> Result<image::ImageReader<Box<dyn Source>>, St
 
 /// For a path inside an archive, the entry unpacked whole, up to [`MAX_MEMBER_PICTURE`];
 /// `None` for a path on disk.
-fn picture_member(path: &Path) -> Option<Result<Vec<u8>, String>> {
+fn picture_member(path: &Path, limit: u64) -> Option<Result<Vec<u8>, String>> {
     let (archive, inner) = crate::archive::member_of(path)?;
     Some(
-        crate::archive::read_member_whole(&archive, &inner, MAX_MEMBER_PICTURE)
+        crate::archive::read_member_whole(&archive, &inner, limit.min(MAX_MEMBER_PICTURE))
             .map(|(bytes, _)| bytes)
             .map_err(|error| error.to_string()),
     )
@@ -368,22 +353,27 @@ fn picture_member(path: &Path) -> Option<Result<Vec<u8>, String>> {
 /// The bytes of the picture at `path`, at most `limit` of them: the file, or an archive's entry
 /// unpacked. For a viewer that decodes the picture itself (macOS, Linux). The error says why.
 pub fn picture_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = picture_member(path) {
-        return bytes.and_then(|bytes| {
-            if bytes.len() as u64 > limit {
-                Err("too large to preview".to_string())
-            } else {
-                Ok(bytes)
-            }
-        });
+    if let Some(bytes) = picture_member(path, limit) {
+        return bytes;
     }
-    let size = ::std::fs::metadata(path)
-        .map_err(|error| error.to_string())?
-        .len();
+    let (file, metadata) = crate::os::open_regular(path).map_err(|error| error.to_string())?;
+    read_picture_bytes(file, metadata.len(), limit)
+}
+
+/// The file may grow after metadata was read. The read itself enforces the byte cap too.
+fn read_picture_bytes(reader: impl Read, size: u64, limit: u64) -> Result<Vec<u8>, String> {
     if size > limit {
         return Err("too large to preview".to_string());
     }
-    ::std::fs::read(path).map_err(|error| format!("unreadable: {error}"))
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("unreadable: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("too large to preview".to_string());
+    }
+    Ok(bytes)
 }
 
 /// Describe a picture without decoding it, from its header: `PNG image · 1920×1080`.
@@ -489,14 +479,14 @@ impl<R: Wanted> Reader<R> {
 }
 
 /// Wait for a newer request, [`IMAGE_DEBOUNCE`] at most.
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
 fn rested<R>(incoming: &Receiver<R>) -> Result<R, RecvTimeoutError> {
     incoming.recv_timeout(IMAGE_DEBOUNCE)
 }
 
 /// Shuttle has no time, and would wait for ever: the other threads run on for as long as it
 /// pleases, and then a request has come or has not, which is all a timeout says.
-#[cfg(feature = "shuttle")]
+#[cfg(all(feature = "shuttle", duscape_shuttle))]
 fn rested<R>(incoming: &Receiver<R>) -> Result<R, RecvTimeoutError> {
     thread::sleep(IMAGE_DEBOUNCE);
     incoming.try_recv().map_err(|error| match error {
@@ -548,6 +538,39 @@ fn run<R: Wanted, P>(
 mod tests {
     use super::{Kind, hex_dump, sniff, text_lines};
     use image::ImageFormat;
+
+    /// Metadata can describe a shorter file than the bytes available after it grows.
+    #[test]
+    fn picture_bytes_are_bounded_even_if_the_file_grows() {
+        use std::cell::Cell;
+        use std::io::Read;
+        struct Counted<'a> {
+            bytes: &'a [u8],
+            read: &'a Cell<usize>,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.bytes.read(out)?;
+                self.read.set(self.read.get() + count);
+                Ok(count)
+            }
+        }
+        let read = Cell::new(0);
+        let source = Counted {
+            bytes: &[7; 64],
+            read: &read,
+        };
+        assert!(super::read_picture_bytes(source, 0, 8).is_err());
+        assert_eq!(
+            read.get(),
+            9,
+            "at most the limit and one byte to detect growth"
+        );
+        assert_eq!(
+            super::read_picture_bytes(&b"exact"[..], 5, 5).unwrap(),
+            b"exact"
+        );
+    }
 
     /// Scaled down to fit, keeping its shape, and never up.
     #[test]
@@ -789,7 +812,7 @@ mod tests {
 
 /// The reader under the Shuttle model checker: a selection moving through a folder of pictures
 /// and other files, in every order against the thread that reads them (`make verify-threads`).
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(test, feature = "shuttle", duscape_shuttle))]
 mod shuttle_tests {
     use ::std::path::{Path, PathBuf};
 

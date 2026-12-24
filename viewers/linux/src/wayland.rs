@@ -414,9 +414,33 @@ impl Dispatch<WlSeat, ()> for State {
         };
         if capabilities.contains(Capability::Keyboard) && state.keyboard.is_none() {
             state.keyboard = Some(seat.get_keyboard(qh, ()));
+        } else if !capabilities.contains(Capability::Keyboard)
+            && let Some(keyboard) = state.keyboard.take()
+        {
+            // A wl_keyboard stops producing events when the seat loses the capability.
+            // Reusing it on reconnection silently loses every later key (virtual keyboards
+            // expose this on every invocation; physical hotplug can do the same).
+            if keyboard.version() >= 3 {
+                keyboard.release();
+            }
+            state.held.fetch_add(1, Ordering::AcqRel);
+            state.shift = false;
+            state.control = false;
+            state.lock = false;
+            state.num_lock = false;
+            (state.deliver)(Input::Focus(false));
         }
         if capabilities.contains(Capability::Pointer) && state.pointer.is_none() {
             state.pointer = Some(seat.get_pointer(qh, ()));
+        } else if !capabilities.contains(Capability::Pointer)
+            && let Some(pointer) = state.pointer.take()
+        {
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+            state.axis = 0.0;
+            state.discrete_seen = false;
+            (state.deliver)(Input::Leave);
         }
     }
 }

@@ -21,6 +21,7 @@ duscape/
 │   ├── shared/        # duscape-viewer: what the desktop viewers share — the window's
 │   │                  #   state and layout (`Viewer`), the first scan with its outline, the previewer
 │   └── dos/           # not a crate: the MS-DOS treemap in 16-bit FASM assembly, `make dos`
+├── fixtures/wayland/  # isolated headless compositor: hotplug, scale, keyboard and native clipboard; make test-wayland
 ├── docs/              # features.md (every feature, per viewer), sizes.md (how sizes are counted),
 │                      #   security.md (defenses against malicious/bad files), terminal.md, viewers.md,
 │                      #   benchmarking.md, scan-performance.md (the measurements),
@@ -104,6 +105,8 @@ cargo test --workspace           # Run all tests
 cargo clippy --workspace --all-targets -- -D warnings   # Lint
 cargo fmt --all                  # Format code
 cargo fmt --all -- --check       # Format check (CI)
+make test-wayland                # Headless Linux GUI fixture in Docker (also runs on macOS)
+make test-macos-snapshot         # Native AppKit rendering without activation or clipboard writes
 ```
 
 On Windows without `make`: `.\make <target>` runs the same Makefile — `make.cmd` starts
@@ -174,7 +177,7 @@ out and painting.
 | `fill_N` | macOS, once the catch-up's tree has landed: lists the folders the saved scan trimmed, the one in view first, and reports batches of 256 (or every 100 ms) as `Outcome::Filled` under one id until `left` is `None` (`Rescanner::spawn_fill`, `fill::fill`); a delete does not restart it, and a fill adds only what the tree lacks |
 | `snapshots_N` | The last idle pass, macOS, root only (`Rescans::start_idle`, once nothing else reads the disk: the first scan, its catch-up and fill done; `Rescanner::spawn_snapshots`): each of the volume's local snapshots mounted read-only and `nobrowse` in a private folder (`mount_apfs -s` on the volume's device), read on the walk's thread count where the change log named folders since it (one replay on `/` for every snapshot, its id from `.fseventsd`; whole where the log does not reach) against the live volume by file id and, for a file written over in place, by its physical extents (`snapshots::gone_from_live`), unmounted, one tree for them all → `Outcome::Snapshots`, grafted at the root's `(local snapshots)` folder. A whole rescan cancels it; the new tree's idle call starts it again |
 | `deleter` | The desktop viewers, one a delete (`duscape_viewer::deleting::Deletion`): removes the entries confirmed with `delete::remove_counting` (or a Trash's call), counting each into a shared `Tally`, and reports how each went → the window's `Viewer::delete_done`. Meanwhile the window takes no input but Esc and the box's Cancel (`Tally::stop`), and draws the box (`DeletionLayout`) once it has run `SHOW_AFTER` (100 ms), every `REDRAW_EVERY`; a folder removed only in part (stopped, or a failure inside it) is rescanned. On the window's thread, a package cache's thousands of files froze the window for seconds |
-| `archives_N` | The archives' pass (`Rescans::start_archives`, from `start_idle` once a tree is in hand and nothing replaces it; `archives::run`): idle until a viewer says which noted archives are on screen (`Rescans::want_archives`, after every relayout, from `Viewer::want_visible_archives` and the TUI's `App::want_visible_archives`: an archive's tile, nested or not, large enough to show a nested level — 3 × `MIN_TILE_PIXELS` either way — largest first, then the list's visible rows; the terminal's top-level tiles of 18×9 cells and up, and its rows), then reads those indexes on a few threads that block while nothing is asked (`Wanted`, woken by `want_archives` and by a stop) → `Outcome::Archives`, grafted by `Rescans::finish` (`FileTree::expand_archive`) and reported as a fill's batch (`filled`: the folders changed, the archives left). An archive no layout would change for is never read until one does: a zoom, a folder entered. It ends when none is left unread, and a stale pass's batches are dropped by id. Stopped by a whole-tree rescan, which notes the archives afresh; a folder's rescan brings its archives back unread (`FileTree::graft`), and they are read again when on screen (`Wanted::done` forgets an archive once reported: kept, a rescanned archive stayed a file). The graft is on the window's thread, its folder built whole there: not measured for an archive near `MAX_MEMBERS` (a million entries), owed |
+| `archives_N` | The archives' pass (`Rescans::start_archives`, from `start_idle` once a tree is in hand and nothing replaces it; `archives::run`): idle until a viewer says which noted archives are on screen (`Rescans::want_archives`, after every relayout, from `Viewer::want_visible_archives` and the TUI's `App::want_visible_archives`: an archive's tile, nested or not, large enough to show a nested level — 3 × `MIN_TILE_PIXELS` either way — largest first, then the list's visible rows; the terminal's top-level tiles of 18×9 cells and up, and its rows), then reads those indexes on a few threads that block while nothing is asked (`Wanted`, woken by `want_archives` and by a stop) → `Outcome::Archives`, grafted by `Rescans::finish` (`FileTree::install_archive`) and reported as a fill's batch (`filled`: the folders changed, the archives left). An archive no layout would change for is never read until one does: a zoom, a folder entered. It ends when none is left unread, and a stale pass's batches are dropped by id. Stopped by a whole-tree rescan, which notes the archives afresh; a folder's rescan brings its archives back unread (`FileTree::graft`), and they are read again when on screen (`Wanted::done` forgets an archive once reported: kept, a rescanned archive stayed a file). The folder is prepared on the worker (`ArchiveTree`), then installed on the window's thread; discarded results are freed by `drop_later`. At a million members, construction measured about 100 ms and installation 0.002–0.005 ms (`common/tests/archive_speed.rs`) |
 | `previewer` | Reads the file in hand for the preview: first 64 KB as text, or a picture decoded and scaled (PNG, JPEG, WebP, GIF, BMP, ICO, TIFF, QOI, HDR, PNM, DDS:
 the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after a 100 ms debounce (a newer request supersedes it) → `Instruction::PreviewReady(generation, _)`; answers to an older generation are dropped |
 | **main** | App state mutations + ratatui rendering. During the scan it renders from the *outline*; on `ScanComplete` it swaps in the finished tree, keeping the current folder |
@@ -184,6 +187,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
 ### Crate Responsibilities
 
 **`libduscape`** (`common/`) — what every viewer shares, no user interface:
+- `model/files/archive.rs` — `ArchiveTree`: a virtual archive folder prepared on a worker,
+  installed by `FileTree::install_archive`, and freed off-thread if its result is discarded
 - `model/files/file_tree.rs` — `FileTree`: hierarchical navigation, deletion tracking;
   `deferring_shared_blocks` / `merge_from` / `replay_deferred` for the parallel build;
   `add_summary` for the outline; `graft`, `apply_found`
@@ -191,6 +196,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
 - `model/mod.rs` — `drop_later`: a replaced tree or folder freed on a thread of its own, for
   every viewer (dropping one walks every folder in it); should the thread not start, the
   value is leaked, never dropped on the drawing thread
+- `os::block_device` — Linux's one sysfs lookup for a device number: the preview's physical
+  placement, the ext4 reader and directory-block prefetch share it
 - `scan/args.rs` — `ScanArgs`: the scan's flags as every program takes them (clap, behind the
   `cli` feature), their `ScanOptions`, and `flags`, the options as arguments again for the
   elevated window: taken apart field by field, so an option without its flag does not compile
@@ -303,19 +310,24 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   inside an archive into the archive and the inner path (no file at the path, an archive above
   it), `on_disk` the file to open or reveal for it; `read_member` unpacks an entry's start or
   whole, stored or deflated (`flate2`, pure Rust), in memory. The walk notes an archive by its
-  name (`FileTree::archives`) and reads nothing; `FileTree::expand_archive` turns the file into
+  name (`FileTree::archives`) and reads nothing; `ArchiveTree::new` prepares the folder on the
+  worker, and `FileTree::install_archive` turns the file into
   a folder of its entries sized by their *compressed* lengths (the first of a name kept, a file where a folder is left out: a zip may name `a` a file and hold `a/b`, which ended the build), the folder's sizes the file's (the
   headers stay in the folder's size, so a tiny archive's entry is a sliver beside them — honest,
   and no `unlisted` sum, which would make the macOS fill take it for a trimmed folder). An entry
   is refused by `delete::refused`, previewed by `preview::read`/`picture_bytes` from inside the
   archive, and a rescan of it rescans the folder holding the archive (`Rescans::start`)
+- `tiles/archives.rs` — `archive_tiles`: visible top-level and nested archive files, with
+  area and path, shared by terminal and desktop viewers; each supplies its minimum useful size
 - `tiles/marks.rs` — `Marks`: the rows marked, each by its path, in the order picked with a set
   beside it; the desktop viewers' and the TUI's
 - `delete.rs` — `remove` (from disk, a link itself never its target) and `refused` (NTFS metadata,
   a snapshot's, an archive's, a path with a part that is no plain name). A folder with a mount
   in it or at it is refused (`delete/unix.rs`: the mount table, then `openat2` with
   `RESOLVE_NO_XDEV`, the descriptor's mount id or, on macOS, `st_dev` on the way down): a
-  recursive delete would go on into the volume mounted there. A Trash is not asked;
+  recursive delete would go on into the volume mounted there. Before a native Trash call on
+  macOS or Linux, `check_trash_target` also refuses current mounts (a preflight, not a lock
+  against mount changes afterward);
   `remove_counting`, a walk of its own counting into a `Tally` and stoppable (`remove_dir_all`
   says nothing until done), a read-only file deleted ignoring the attribute as `remove_dir_all`
   deletes it (`FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`): cleared, it was cleared on every
@@ -522,7 +534,10 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   naming each directory by its parent's record index, deflated on a thread of its own
   (`scan_recorder`), to `~/Library/Caches/duscape/<key>.scan`, renamed into place only when
   the stream ends; the key and stamp in the clear at the front (`peek`), the counts and
-  checksum in a footer record. `SavedStream` (`Cache::Saved`, the viewers' first scan):
+  checksum in a footer record. Format 5 includes local mounted-volume UUIDs in the stamp, so a
+  disk replaced at the same path cannot reuse old descendants; `Stamp::holds` checks them before
+  saved display or catch-up. Every header reader shares the same bounded exact read (1 MiB),
+  including short reads and manifests past 4 KiB. `SavedStream` (`Cache::Saved`, the viewers' first scan):
   the file read as it is, inflating as it goes, the first directory in milliseconds, the
   root noted `NOTE_OWED` so `FileTree::from_saved_scan` says a catch-up is owed. `Saved`
   (`Cache::CatchUp`, the whole-tree rescan a viewer starts behind that tree): the file read
@@ -581,6 +596,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   since is known; `None`, no log, means nothing is saved), `system_version`, and `replay`, the
   stream since an id on a dispatch queue, ended by `HistoryDone` or a time bounded by the walk
   it would save; `MustScanSubDirs`/dropped → walked whole, wrapped or root changed → lost
+- `hash.rs` — stable non-cryptographic FNV byte hashing for cache checksums and builder
+  routing; the existing word-wise variant for APFS clone tokens, preserving stored values
 - `focus.rs` — steering a walk toward the folder shown: `arrange` puts a worker's jobs toward
   the focus (under it, or on the way down to it) where its stack pops them next, `take_toward` a
   steal's pick from the shared queue; the macOS walker partitions its one queue as it fills
@@ -588,7 +605,9 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
 - `archives.rs` — the archives' pass (`run`, behind `Rescanner::spawn_archives`): `Wanted`, the
   archives a viewer has on screen, replaced whole each time it asks (`Rescans::want_archives`, in
   the order asked: the viewers ask largest tile first), a few workers reading indexes and a
-  coordinator that sends what they read every `GATHER` (30 ms) as one `Outcome::Archives`
+  coordinator that sends what they read every `GATHER` (30 ms) as one `Outcome::Archives`.
+  Prepared folders travel over a bounded channel; cancellation or a reporting panic closes
+  its receiver and wakes idle workers before the scope joins them
 - `refine.rs` — the second pass (`SmallFiles`, `refine`)
 - `rescan.rs` — `Rescanner` and `Refiner`: rescans and the second pass on threads of their own,
   results through a callback, for any viewer; `Rescans`, which are under way and what lands:
@@ -603,7 +622,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   ext4 reader's too). The end — an empty queue is not a finished walk while a worker is reading —
   is checked over the interleavings (`make verify-threads`)
 - `mount.rs` — macOS: the mount a path or descriptor is on (`statfs`: from, on, kind), for the
-  walker, the disk images and the snapshots
+  walker, disk images and snapshots; local volume UUIDs for the saved-scan stamp (native fixtures
+  and the metadata-cost benchmark in `mount/tests.rs`)
 
 **`duscape-windows`** (`viewers/windows/`) — the Win32/GDI viewer, over `duscape-viewer`, at
 feature parity with the TUI bar configurable keys (`docs/features.md`). Behaviour goes in the
@@ -862,7 +882,9 @@ shared `Viewer`, not in `win/`:
   Quick Look, drag and drop. Other threads come back through `on_main` (the main dispatch queue).
   The `Viewer` is in a `RefCell`; never hold a borrow across a modal (`NSAlert::runModal`, the
   open panel), which runs the event loop inside the call. `DUSCAPE_MAC_SNAPSHOT=out.png` writes
-  the view to a PNG after the scan and quits — how to look at the drawing without screen access
+  the view to a PNG after the scan and quits — with a folder and no script, hidden, without
+  activation or saved geometry; `tests/snapshot.sh` checks rendering and error status, while
+  `tests/smoke.sh` remains interactive
 - `mac/appkit.rs` — AppKit loaded when the window starts, not when `duscape` does: both
   binaries link with `-dead_strip_dylibs` (`build.rs`) and name no framework symbol, since objc2
   finds classes by name, so `load` (first in `run_with`) `dlopen`s AppKit and QuickLookUI and
@@ -1434,10 +1456,12 @@ prints the live figures; `make coverage` the test coverage.
   against an oracle that shares no code), run by `cargo test`. A change to one of those
   files keeps its proofs green; a new parser of what the disk hands over gets a proof that no
   input panics it. A thread protocol — a lock and condition variable, a generation counter,
-  a channel drained for the latest — has a `#[cfg(all(test, feature = "shuttle"))] mod
-  shuttle_tests` beside it, its `std` types swapped for Shuttle's behind that feature, run
+  a channel drained for the latest — has a `#[cfg(all(test, feature = "shuttle", duscape_shuttle))] mod
+  shuttle_tests` beside it, its `std` types swapped for Shuttle's only with the feature and
+  explicit compiler cfg, run
   over every interleaving by `make verify-threads` (the archives' `Wanted`, the scan
-  `Focus`, the shared previewer). Shuttle has no time: a protocol that needs a timeout to
+  `Focus`, the shared previewer). `make verify-threads` sets the cfg; ordinary all-feature
+  tests and builds keep standard synchronization. Shuttle has no time: a protocol that needs a timeout to
   notice a stop deadlocks there, as `Wanted::wake` did.
 - **Speed.** The performance goals at the top are a quality measure like the others: a change
   that touches the walk, the layout or the paint says what it measured (`--benchmark`,
@@ -1465,16 +1489,16 @@ Regenerated by hand from `wc -l` when this file is touched; `make quality` print
 |------|---------|
 | `viewers/tui/src/lib.rs` | ~530 lines — which viewer (`front`), terminal setup, thread/channel setup |
 | `viewers/tui/src/app/mod.rs` | ~1140 lines — TUI state, navigation, input, and rendering |
-| `viewers/tui/src/app/scan.rs` | ~330 lines — the TUI's initial scan, rescans and refinement |
+| `viewers/tui/src/app/scan.rs` | ~320 lines — the TUI's initial scan, rescans and refinement |
 | `viewers/tui/src/preview.rs` | ~1290 lines — preview thread, kitty/sixel/half-block output, detection |
 | `viewers/windows/src/win/mod.rs` | ~1340 lines — the Windows window: input → `Viewer`, threads, messages, the start-up timeline |
 | `viewers/windows/src/win/paint.rs` | ~1250 lines — drawing by `Viewer::layout`: pixels into a DIB section, GDI text |
 | `viewers/shared/src/state.rs` | ~450 lines — the desktop viewers' shared `Viewer`: the struct, its constants and setup; its behaviour in `state/`, ~2300 lines more, one file a concern (relayout ~710, list ~330, removal ~270, pointer ~230, marking ~220, scanning ~220, words ~200, navigation ~130) |
-| `viewers/shared/src/state/layout.rs` | ~225 lines — desktop panel geometry and treemap coordinates |
+| `viewers/shared/src/state/layout.rs` | ~230 lines — desktop panel geometry and treemap coordinates |
 | `viewers/shared/src/deleting.rs` | ~400 lines — a delete on a thread of its own: its outcome, its box's words and layout |
 | `viewers/shared/src/state/tween.rs` | ~200 lines — tiles sliding from one steady layout to the next |
-| `viewers/macos/src/mac/view.rs` | ~1450 lines — the macOS viewer's view, events and commands |
-| `viewers/linux/src/wayland.rs` | ~1120 lines — the Wayland backend: shm, xdg-shell, seat, clipboard |
+| `viewers/macos/src/mac/view.rs` | ~1460 lines — the macOS viewer's view, events and commands |
+| `viewers/linux/src/wayland.rs` | ~1150 lines — the Wayland backend: shm, xdg-shell, seat, clipboard |
 | `viewers/linux/src/app.rs` | ~1080 lines — the Linux viewer's loop, keys, mouse, dialogs, context menu, title bar |
 | `viewers/linux/src/draw.rs` | ~960 lines — the Linux viewer's painting: the tree, the nesting, the menu, the dialogs |
 | `viewers/linux/src/x11.rs` | ~830 lines — the X11 backend: window, events, `PutImage`, keymap, clipboard |
@@ -1482,15 +1506,15 @@ Regenerated by hand from `wc -l` when this file is touched; `make quality` print
 | `common/src/tiles/board.rs` | ~590 lines — tile nav/zoom, steady relayouts, the free and unscanned space's strip |
 | `common/src/tiles/treemap.rs` | ~660 lines — squarify, in a `Grid`; the steady layout (`Plan`) |
 | `common/src/tiles/nested.rs` | ~950 lines — the nesting, steady or not |
-| `common/src/model/files/file_tree.rs` | ~820 lines — folder tree, hard-link accounting, the build profile |
+| `common/src/model/files/file_tree.rs` | ~780 lines — folder tree, hard-link accounting, the build profile |
 | `scanners/src/lib.rs` | ~840 lines — walker selection, parallel build, `environment` |
 | `scanners/src/queue.rs` | ~640 lines — the walkers' work queues and batches, with their Shuttle checks |
-| `scanners/src/ext4.rs` | ~860 lines — ext4 read from its block device: the sweeps, the generations |
-| `scanners/src/ext4_layout.rs` | ~870 lines — ext4's structures parsed and checked, with their tests and proofs |
+| `scanners/src/ext4.rs` | ~850 lines — ext4 read from its block device: the sweeps, the generations |
+| `scanners/src/ext4_layout.rs` | ~890 lines — ext4's structures parsed and checked, with their tests and proofs |
 | `scanners/src/ntfs.rs` | ~420 lines — NTFS records: attributes, run lists, fixups, for `mft.rs` and `windows.rs` |
-| `scanners/src/rescan.rs` | ~1180 lines — rescans and the passes behind the tree: which are under way, what lands |
+| `scanners/src/rescan.rs` | ~1300 lines — rescans and the passes behind the tree: which are under way, what lands |
 | `viewers/shared/src/input.rs` | ~410 lines — the desktop windows' keys and clicks |
-| `common/src/delete.rs` | ~730 lines — deleting: what is refused, the walk; `delete/unix.rs` ~430 more |
+| `common/src/delete.rs` | ~740 lines — deleting: what is refused, the walk; `delete/unix.rs` ~430 more |
 | `scanners/src/portable.rs` | ~220 lines — the portable walk on `std::fs`: the BSDs, the benchmark's baseline |
 | `scanners/src/linux.rs` | ~700 lines — Linux `getdents64`/`statx` walker, inode order; `linux/` ~1190 more: mounts, filesystems, btrfs, reflinks, block prefetch, the `fstatat` fallback |
 | `scanners/src/macos.rs` | ~1120 lines — macOS `getattrlistbulk` walker, APFS clones |
@@ -1501,16 +1525,16 @@ Regenerated by hand from `wc -l` when this file is touched; `make quality` print
 | `viewers/dos/SOFTFP.ASM` | ~810 lines — IEEE doubles on a 286 |
 | `viewers/dos/PREVIEW.ASM` | ~1280 lines — its previews: text, blocks, the palette |
 | `scanners/src/mft.rs` | ~1620 lines — NTFS read from its master file table: the parser, the running totals for the view, the tree, and the volume read (its probe, the live and seeding threads) |
-| `scanners/src/cache/sweep.rs` | ~210 lines — the saved scans kept to what can be used, within a room |
-| `scanners/src/cache.rs` | ~1400 lines — the saved scan: the trimmed format, the recorder, the stream as saved, the replay with the log's changes applied |
-| `scanners/src/fsevents.rs` | ~520 lines — macOS's change log through CoreServices, `dlopen`ed |
-| `scanners/src/fill.rs` | ~170 lines — the fill pass over the folders a saved scan trimmed |
+| `scanners/src/cache/sweep.rs` | ~200 lines — the saved scans kept to what can be used, within a room |
+| `scanners/src/cache.rs` | ~1500 lines — the saved scan: the trimmed format, the recorder, bounded header reads, the stream as saved, replay with the log's changes applied |
+| `scanners/src/fsevents.rs` | ~530 lines — macOS's change log through CoreServices, `dlopen`ed |
+| `scanners/src/fill.rs` | ~180 lines — the fill pass over the folders a saved scan trimmed |
 | `scanners/src/snapshots.rs` | ~710 lines — a volume's local snapshots read against the live volume: the narrowed walk, the tree; `snapshots/` ~760 more: macOS, the change log, extents |
-| `common/src/snapshots.rs` | ~100 lines — the snapshots' virtual folder: its name, what is noted, descriptions |
-| `viewers/tui/src/ui/display.rs` | ~360 lines — the frame: what every mode shows, each mode's modal, the nesting's cache |
+| `common/src/snapshots.rs` | ~90 lines — the snapshots' virtual folder: its name, what is noted, descriptions |
+| `viewers/tui/src/ui/display.rs` | ~370 lines — the frame: what every mode shows, each mode's modal, the nesting's cache |
 | `viewers/tui/src/ui/grid/rectangle_grid.rs` | ~220 lines — the terminal's treemap: tiles, the nesting, corners, highlight frames |
 | `common/src/scan/mod.rs` | ~1390 lines — the scan protocol: options, entries, whom they are for, issues, the outline, the focus |
 | `common/src/scan/places.rs` | ~310 lines — `--issues`' failures by where, rolled up into a tree |
-| `common/src/archive.rs` | ~640 lines — zip archives as folders: the central directory, an entry unpacked in memory |
-| `scanners/src/archives.rs` | ~280 lines — the archives' pass: the ones on screen read, largest first |
+| `common/src/archive.rs` | ~680 lines — zip archives as folders: the central directory, an entry unpacked in memory |
+| `scanners/src/archives.rs` | ~380 lines — the archives' pass: the ones on screen read, largest first |
 | `common/src/nas.rs` | ~270 lines — the folders a NAS (or macOS, Windows) keeps for itself, by name: left out, described |

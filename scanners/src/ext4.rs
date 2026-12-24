@@ -47,19 +47,8 @@ pub fn device_for(path: &Path) -> Result<PathBuf, String> {
     let dev = ::std::fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .dev();
-    #[allow(clippy::cast_possible_truncation)]
-    let (major, minor) = (
-        libc::major(dev as libc::dev_t),
-        libc::minor(dev as libc::dev_t),
-    );
-    let link = ::std::fs::read_link(format!("/sys/dev/block/{major}:{minor}"))
-        .map_err(|_| format!("{} is not on a block device this can name", path.display()))?;
-    let name = link
-        .file_name()
-        .ok_or_else(|| "unnamed block device".to_string())?
-        .to_string_lossy()
-        .to_string();
-    Ok(PathBuf::from(format!("/dev/{name}")))
+    libduscape::os::block_device(dev)
+        .ok_or_else(|| format!("{} is not on a block device this can name", path.display()))
 }
 
 /// An ext4 filesystem open on its device: the superblock's geometry and the group descriptors.

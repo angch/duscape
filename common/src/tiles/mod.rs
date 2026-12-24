@@ -1,3 +1,4 @@
+mod archives;
 pub mod area;
 pub mod board;
 pub mod dust;
@@ -14,6 +15,7 @@ pub mod tile;
 pub mod tree_rows;
 pub mod treemap;
 
+pub use archives::archive_tiles;
 pub use area::*;
 pub use board::*;
 pub use dust::*;

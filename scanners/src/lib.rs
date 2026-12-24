@@ -65,6 +65,7 @@ pub mod fill;
 pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
+mod hash;
 mod queue;
 pub mod refine;
 pub mod rescan;
@@ -123,15 +124,13 @@ pub mod parallel {
     pub fn shard_of(root: &Path, path: &Path, depth: usize, shards: usize) -> usize {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let depth = if depth == 0 { usize::MAX } else { depth };
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut hash = crate::hash::Fnv::new();
         for component in relative.components().take(depth) {
-            for byte in component.as_os_str().as_encoded_bytes() {
-                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
+            hash.update(component.as_os_str().as_encoded_bytes());
             // A separator, so that `ab/c` and `a/bc` do not hash alike.
-            hash = (hash ^ u64::from(b'/')).wrapping_mul(0x0000_0100_0000_01b3);
+            hash.word(u64::from(b'/'));
         }
-        (hash % shards as u64) as usize
+        (hash.finish() % shards as u64) as usize
     }
 
     /// Whether `directory` came from a saved scan read as it was: its root says so, and the
@@ -510,24 +509,18 @@ fn macos_stamp(root: &Path) -> Option<cache::Stamp> {
         device,
         log_uuid: fsevents::log_uuid(device)?,
         system: fsevents::system_version(),
+        mounts: mount::cache_volumes(root)?,
         saved_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_secs()),
     })
 }
 
-/// Whether the log since `then` can still say what changed: the same device, the same log,
-/// the same system.
-#[cfg(target_os = "macos")]
-fn stamp_holds(then: &cache::Stamp, now: &cache::Stamp) -> bool {
-    then.device == now.device && then.log_uuid == now.log_uuid && then.system == now.system
-}
-
 /// The saved scan for `key` as it is, streamed, if its stamp holds.
 #[cfg(target_os = "macos")]
 fn macos_saved(dir: &Path, key: &cache::Key, now: &cache::Stamp) -> Option<cache::SavedStream> {
     let then = cache::peek(dir, key)?;
-    if !stamp_holds(&then, now) {
+    if !then.holds(now) {
         return None;
     }
     let note = format!(
@@ -553,7 +546,7 @@ fn macos_cached<'a>(
     let timing = std::env::var_os("DUSCAPE_CACHE_TIMES").is_some();
     let started = std::time::Instant::now();
     let then = cache::peek(dir, key)?;
-    if !stamp_holds(&then, now) {
+    if !then.holds(now) {
         return None;
     }
     let (saved, replay) = std::thread::scope(|scope| {

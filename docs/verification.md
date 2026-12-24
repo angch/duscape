@@ -35,6 +35,7 @@ the arithmetic is the point. Here:
 | `ext4_layout::proofs::a_superblock_accepted_keeps_offsets_on_the_device` | every superblock and group descriptor, any device length | parsed or refused without a panic, and one accepted gives no offset off the device |
 | `ext4_layout::proofs::no_inode_makes_the_parser_panic`, `no_directory_block_gives_a_name_that_leaves_it`, `no_extent_leaves_the_device` | every 128-byte inode; every 12-byte directory entry; every entry of an extent tree | no panic; a name is never `.`, `..`, empty or holding `/` or NUL; no block off the filesystem, nor more than the directory has |
 | `cache::proofs::a_number_written_reads_back`, `no_damaged_field_is_read_past_its_end` | every `u64`; every 12 bytes | the saved scan's varints come back exact, and a damaged file is refused, not read past |
+| `archive::proofs::archive_member_data_is_within_the_file` | any header, local-field length, compressed size and directory boundary (`u64`) | accepted payload ranges fit before the directory; a `u128` sum detects overflow independently |
 | `archive::proofs::no_extra_field_makes_zip64_panic` | every 24-byte extra field, any sizes | likewise for the Zip64 field |
 | `placement::runs::proofs::summing_runs_never_overflows` | every three `(vcn, lcn)` pairs and cluster size | the Windows retrieval-pointer sum neither overflows nor miscounts the allocated runs. Writing it made the sum saturating: the pairs are the driver's, but a preview must not panic on a damaged volume's |
 | `board::proofs::a_foot_and_the_rest_are_the_whole_strip`, `the_board_is_cut_with_nothing_lost` | every board and share | the free and unscanned space cut off a board and what is left are the board, with no cell lost or taken twice |
@@ -59,9 +60,12 @@ then under two minutes.
 
 [Shuttle](https://github.com/awslabs/shuttle) runs a test's threads under a scheduler of its
 own, in thousands of orders. A protocol's `std` locks, channels and threads are swapped for
-Shuttle's behind the `shuttle` feature, and its checks are in `#[cfg(all(test, feature =
-"shuttle"))] mod shuttle_tests` beside it, run by `make verify-threads`. It has no time: a
-protocol that needs a timeout to end deadlocks there.
+Shuttle's with both the `shuttle` feature and `--cfg duscape_shuttle`. Its checks live beside
+it in `#[cfg(all(test, feature = "shuttle", duscape_shuttle))] mod shuttle_tests`.
+`make verify-threads` sets both and runs only the scheduling checks. The explicit compiler cfg
+keeps ordinary `cargo test --all-features` and all-feature binaries on standard synchronization:
+Shuttle primitives panic outside its scheduler. It has no time: a protocol that needs a timeout
+to end deadlocks there.
 
 | Protocol | Holds |
 |----------|-------|
@@ -100,13 +104,30 @@ its grouping, a second tree for the first.
 | a folder holds each linked file once | a set of inodes a folder | the ledger against the naive count |
 | only what the user picked is chosen or marked | a model of the picks | a state machine over the desktop `Viewer`: random keys, clicks, deletes, rescans |
 
+Cache properties also compare streamed and in-memory varints, round-trip volume manifests and
+feed arbitrary header fields through both readers. Deterministic tests cover short reads,
+truncation, oversized headers, nonminimal length encodings and overflowing ten-byte numbers.
+Random directory records publish a path only after successful decoding; every successful path
+stays below the scan root. Named regressions cover escaping names, truncated large records,
+and archive worker cancellation and callback unwinding.
+The explicitly ignored macOS replacement-volume fixture uses two disposable HFS+ images at the
+same mount path, with matching root inode numbers and different UUIDs. It also checks the
+Trash mount preflight on the mounted folder and its ancestor without moving anything into
+the user's Trash:
+
+```bash
+cargo test -p duscape-scan replacing_a_nested_volume_changes_the_cache_manifest -- --ignored --nocapture
+```
+
 A property test that fails prints the shrunk input; put that input in an ordinary test
 beside it, so the case stays named once the property is green again.
 
 ## What is not verified this way, and why
 
 - The walkers and the window: they wait on the disk and the display, and what they decide
-  is tested by fixtures (`make test-fs`) and snapshots instead.
+  is tested by fixtures (`make test-fs`), snapshots, and `make test-wayland` instead. The latter
+  runs a private compositor with virtual input devices, 1×/2× scaling and native clipboard
+  transfers; it does not cover physical input hardware or every compositor.
 - The threads at large: Shuttle covers the protocols above; the rest of the thread
   model is held by its tests and by the design in AGENTS.md ("Thread Model").
 - The DOS port: a port by hand, checked against `TreeMap` by `viewers/dos/test.py`.
@@ -117,3 +138,14 @@ every other one under 10 s — `make verify` about six minutes with the build. A
 re-bounded or sampled, never left to run: extents gathered in a `Vec` did not finish, the
 arithmetic that says which are sound took a quarter of a second. Each new proof was seen to fail
 on a line broken for it (two did not at first, and were tightened). `make verify-threads`: 4 s.
+
+
+Native rendering also has a background fixture, `make test-macos-snapshot`. It captures the
+AppKit view without activation, samples the foreground process every 10 ms while the child
+runs, validates PNG dimensions, and checks relative paths and nonzero status for invalid roots
+and output paths. It leaves the interactive shortcut/modal smoke test separate. The hidden view
+was inspected on macOS; the new CI jobs have not yet run remotely.
+
+The inspection regressions include a reader that grows beyond its reported length and a FIFO
+presented to the descriptor-opening stage after pathname preflight. Removing the byte cap or
+nonblocking flag makes the respective test fail. Ordinary files and symlinks to them still read.

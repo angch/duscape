@@ -44,7 +44,7 @@ mod imp {
     }
 
     fn extents(path: &Path, len: u64) -> Option<Extents> {
-        let file = fs::File::open(path).ok()?;
+        let (file, _) = crate::os::open_regular(path).ok()?;
         let mut sum = Extents {
             count: 0,
             allocated: 0,
@@ -106,13 +106,12 @@ mod imp {
     /// The block device a file's `st_dev` names, by sysfs name: `sda3`, `dm-0`. None for
     /// btrfs (an anonymous device per subvolume), tmpfs, and network filesystems.
     fn device_of(dev: u64) -> Option<String> {
-        #[allow(clippy::cast_possible_truncation)]
-        let (major, minor) = (
-            libc::major(dev as libc::dev_t),
-            libc::minor(dev as libc::dev_t),
-        );
-        let target = fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-        Some(target.file_name()?.to_string_lossy().to_string())
+        Some(
+            crate::os::block_device(dev)?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     fn parent_disk(partition: &str) -> Option<String> {
@@ -707,7 +706,11 @@ mod imp {
         let Some(cluster) = cluster_size(&root) else {
             return lines;
         };
-        let Some(runs) = fs::File::open(path).ok().as_ref().and_then(runs_of) else {
+        let Some(runs) = crate::os::open_regular(path)
+            .ok()
+            .as_ref()
+            .and_then(|(file, _)| runs_of(file))
+        else {
             return lines;
         };
         let found = runs::sum(&runs, cluster);

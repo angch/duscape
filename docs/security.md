@@ -48,8 +48,12 @@ Adversarial images can attack via two vectors: excessive file size on disk, or s
 4. **Debounced Background Execution**:
    - Moving the cursor quickly across a folder of photos debounces requests (`IMAGE_DEBOUNCE = 100ms`, `DEBOUNCE = 60ms`). Stale queued requests are discarded unread, so rapid navigation decodes nothing until the selection rests on an entry.
 
+Picture byte reads enforce their limit while reading, including after a file grows beyond its
+reported size. A one-byte lookahead detects excess data; archive member reads honor the smaller
+of the caller's limit and `MAX_MEMBER_PICTURE` before decompression.
+
 ### B. Corrupted Images and Format Sniffing
-- **Magic-Byte Sniffing**: Files are classified by inspecting their first bytes (`sniff`), not their file extensions. A malicious binary or script named `photo.jpg` is detected as `Kind::Binary` (showing a hex dump) or `Kind::Text`, preventing image decoder fuzzing.
+- **Magic-Byte Sniffing**: Files are classified by inspecting their first bytes (`sniff`), not their file extensions. A malicious binary or script named `photo.jpg` is detected as `Kind::Binary` (showing a hex dump) or `Kind::Text`, avoiding dispatch of obvious non-images to image decoders. Malformed images still require the decoder limits above.
 - **Header Plausibility**: Formats with short 2-byte magic signatures (such as BMP, PNM, and QOI) are cross-checked against their header fields (`plausible`, `pnm_header`) before handing them to `image`.
 - **Decoding Errors**: Truncated streams, bit flips, or corrupt markers in JPEG, PNG, WebP, etc., return `ImageError`, which surfaces cleanly in the info panel without panics.
 
@@ -59,8 +63,8 @@ Adversarial images can attack via two vectors: excessive file size on disk, or s
 - **Lossy UTF-8**: Invalid byte sequences are replaced lossily using `String::from_utf8_lossy`.
 
 ### D. Special and Non-Regular Files
-- `head_of` requires `metadata.is_file()`. FIFOs, block/character devices (`/dev/zero`, `/dev/urandom`), and Unix domain sockets are rejected with `"not a regular file"`.
-- On macOS, files stored only in iCloud (`SF_DATALESS` flag) are rejected with `"in iCloud, not downloaded"` to prevent blocking on network downloads.
+- `os::open_regular` checks regular-file metadata before opening and again on the opened descriptor. Previews, archive reads and extent descriptions share it. Unix opens use `O_NONBLOCK`, so a FIFO substituted after the pathname check cannot leave the worker waiting for a writer. Non-regular files are rejected with `"not a regular file"`.
+- On macOS, the `SF_DATALESS` flag is checked before opening and on the descriptor; flagged files are rejected with `"in iCloud, not downloaded"`.
 
 ---
 
@@ -72,11 +76,16 @@ Zip archive handling in `libduscape::archive` lists central directories and read
 1. **Never Decompressed on Scan**:
    - During filesystem scanning, archives are identified by extension (`is_archive_name`) and noted. When visible on screen, an idle pass reads only the central directory at the end of the file (`read_index`). Entries are never decompressed during scanning or treemap layout.
 2. **Treemap Folder Clamping**:
-   - In `FileTree::expand_archive`, archive members are added using their **compressed** sizes (`member.compressed`), not their uncompressed sizes.
+   - In `ArchiveTree::new`, archive members are added using their **compressed** sizes (`member.compressed`), not their uncompressed sizes.
    - The total size of the expanded folder is fixed to the archive's size on disk (`inside.sizes = sizes;`). A 42 KB zip bomb claiming petabytes of uncompressed data occupies only 42 KB in the treemap.
 3. **Decompression Streaming Caps**:
    - When previewing text in an archive, decompression is strictly bounded by `.take(limit)` with `HEAD_BYTES` (64 KiB).
    - When previewing pictures in an archive, `read_member_whole` pre-checks declared uncompressed size against `MAX_MEMBER_PICTURE` (64 MiB) **before** decompression begins. If declared size is within bounds, decompression is still bounded by `.take(max_uncompressed + 1)`, catching archives with falsified headers before they can allocate excessive memory.
+
+Archive members must fit before the central directory, including their minimum local header.
+Previewing also checks variable local-header fields against that boundary, using the same
+open descriptor as the index read. Both additions use checked arithmetic; a Kani proof compares
+it with a wider sum. Listing still reads only the index, not each local header.
 
 ### B. High-Entry & Fifield Non-Recursive Bombs
 Fifield zip bombs overlap compressed data across thousands or millions of directory entries, or provide massive central directories to cause CPU/RAM exhaustion.
@@ -88,7 +97,7 @@ Fifield zip bombs overlap compressed data across thousands or millions of direct
 3. **Depth Limit**:
    - `MAX_DEPTH` (256) caps how many folders deep a member may be; a deeper one is left out and the listing marked `truncated`. A name of 64 KiB may otherwise hold 32,000 of them, each a folder in the tree.
 4. **Path Deduplication**:
-   - `FileTree::expand_archive` uses a `HashSet<&[String]>` to discard duplicate paths declared within a malformed or adversarial central directory.
+   - `ArchiveTree::new` uses a `HashSet<&[String]>` to discard duplicate paths declared within a malformed or adversarial central directory.
 
 ### C. Recursive Zip Bombs (Nested Archives)
 - The archive scanner notes archives only from entries found on the real filesystem.
@@ -219,3 +228,36 @@ While macOS relies on operating-system frameworks for zero-cost image downscalin
    - **The Roadmap**:
      - The optimal path is to avoid adopting heavy third-party crates now, and instead **wait until `zune-jpeg` natively exposes IDCT fractional scaling (1/2, 1/4, 1/8) in its public API**, OR
      - **Fork / clone `zune-jpeg`** to add the fractional IDCT sub-sampling feature specifically needed for memory-optimal thumbnail generation in Duscape, contributing the enhancement upstream.
+
+## Saved scans and mounted volumes
+
+The macOS saved-scan stamp records local mount paths, device numbers and persistent volume UUIDs,
+including the root. Reusing a path and inode number on another disk does not reuse that disk's
+predecessor's descendants: the manifest must match before either saved-stream display or catch-up.
+A local disk that cannot report its UUID disables caching for that scan. Remote mounts, which the
+walker does not enter, are excluded using `getfsstat(MNT_NOWAIT)` without probing their contents.
+
+Cache format 5 includes the manifest; older formats are walked afresh. Header reads are bounded
+to 1 MiB and exact, so short reads are retried and truncated fields are refused. Varints wider
+than `u64` are rejected. Saved records grow with bytes actually read, rather than reserving up to 1 GiB from a
+truncated record's declared length. Entry counts must fit the remaining encoded bytes.
+Directory paths stay below the scan root, child names have one component and no NUL,
+and a failed directory decode does not publish a parent path.
+
+Unix cache names use the safe raw-byte `OsStr` constructor; other
+platforms accept UTF-8 names only. Randomized properties cover malformed fields and manifests.
+
+
+## Trash mount preflight
+
+The macOS and Linux viewers call `delete::check_trash_target` before their native Trash API
+or `gio`. A directory with a mount at or below it is refused, and an unreadable mount table
+refuses the operation. Symbolic links are inspected without following their targets.
+Fixtures cover HFS+ image mounts and Linux tmpfs and same-device bind mounts.
+
+This is a snapshot of the current table, not a lock against mounts arriving afterward. The
+native operation owns its move/copy behavior; the descriptor-relative checks in permanent
+deletion do not extend into it. Apple's [Trash API documentation](https://developer.apple.com/documentation/foundation/filemanager/trashitem%28at%3Aresultingitemurl%3A%29)
+describes the result of the move and its destination URL. This audit does not infer race
+protection or copy-fallback behavior from that contract. Windows Recycle Bin and native
+copy fallbacks remain in the queue.

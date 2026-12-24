@@ -1431,3 +1431,77 @@ mod properties {
         }
     }
 }
+
+/// A worker may finish after an archive has gone or after its size changed during a rescan.
+/// Installing uses the live entry's sizes, and never overwrites a different kind of entry.
+#[test]
+fn a_prepared_archive_uses_live_sizes_and_only_replaces_a_file() {
+    use crate::archive::Member;
+    use crate::model::ArchiveTree;
+    let root = PathBuf::from("/prepared-archive");
+    let mut tree = FileTree::new(Folder::new(&root), &root);
+    let members = [Member::for_test(&["inside", "file"], 8, false)];
+    let prepared = ArchiveTree::new(&members);
+    tree.add_entry(
+        crate::scan::EntryMeta {
+            size: 1234,
+            apparent: 5678,
+            ..Default::default()
+        },
+        &root.join("a.zip"),
+    );
+    assert!(tree.install_archive(::std::path::Path::new("a.zip"), prepared));
+    assert_eq!(tree.get_total_size(), 1234);
+    assert_eq!(tree.get_total_descendants(), 2);
+    let entry = tree
+        .item_in_current_folder(::std::ffi::OsStr::new("a.zip"))
+        .unwrap();
+    assert_eq!(entry.sizes().apparent, 5678);
+    let count = tree.get_total_descendants();
+    assert!(!tree.install_archive(::std::path::Path::new("a.zip"), ArchiveTree::new(&members)));
+    assert!(!tree.install_archive(
+        ::std::path::Path::new("gone.zip"),
+        ArchiveTree::new(&members)
+    ));
+    assert_eq!(tree.get_total_descendants(), count);
+}
+
+#[test]
+fn an_empty_member_path_does_not_panic_archive_preparation() {
+    use crate::model::ArchiveTree;
+    let root = PathBuf::from("/empty-member");
+    let mut tree = FileTree::new(Folder::new(&root), &root);
+    tree.add_entry(
+        crate::scan::EntryMeta {
+            size: 10,
+            ..Default::default()
+        },
+        &root.join("a.zip"),
+    );
+    let prepared = ArchiveTree::new(&[crate::archive::Member::for_test(&[], 4, false)]);
+    assert!(tree.install_archive(::std::path::Path::new("a.zip"), prepared));
+    assert_eq!(tree.get_total_descendants(), 1);
+}
+
+/// Archive member lengths add up in u128, including when their sum exceeds u64.
+#[test]
+fn archive_member_totals_keep_their_full_width() {
+    use crate::archive::Member;
+    let root = PathBuf::from("/wide-archive");
+    let mut tree = FileTree::new(Folder::new(&root), &root);
+    tree.add_entry(
+        crate::scan::EntryMeta {
+            size: 42,
+            ..Default::default()
+        },
+        &root.join("a.zip"),
+    );
+    let members = [
+        Member::for_test(&["nested", "a"], u64::MAX, false),
+        Member::for_test(&["nested", "b"], 1, false),
+    ];
+    assert!(tree.expand_archive(::std::path::Path::new("a.zip"), &members));
+    assert_eq!(tree.get_total_size(), 42);
+    let inside = folder_at(&tree, &["a.zip", "nested"]);
+    assert_eq!(inside.sizes.disk, u128::from(u64::MAX) + 1);
+}

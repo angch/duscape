@@ -1,3 +1,6 @@
+mod read;
+pub(crate) use read::open_regular;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -35,6 +38,17 @@ mod tests;
 pub mod fiemap;
 #[cfg(unix)]
 pub mod mounts;
+
+/// The Linux block device named by `st_dev`, as `/dev/sda1` or `/dev/dm-0`. Anonymous
+/// devices (btrfs subvolumes, tmpfs, network filesystems) have no matching sysfs entry.
+/// Resolve once per device; opening it and checking `st_rdev` remains the caller's job.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn block_device(device: u64) -> Option<PathBuf> {
+    let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
+    let target = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    Some(Path::new("/dev").join(target.file_name()?))
+}
 
 mod volumes;
 pub use volumes::{Volume, volumes};

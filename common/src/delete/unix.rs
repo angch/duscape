@@ -107,7 +107,7 @@ fn mounted_at(at: &Path) -> io::Error {
 }
 
 /// An error if one of `points` is `root` or inside it. `root` is canonical, as they are.
-fn refuse_mounts(root: &Path, points: &[PathBuf]) -> io::Result<()> {
+pub(super) fn refuse_mounts(root: &Path, points: &[PathBuf]) -> io::Result<()> {
     let root = without_firmlink(root);
     points
         .iter()
@@ -214,6 +214,25 @@ fn explained(error: Errno, root: &Path, below: &[&CStr]) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn trash_preflight_refuses_mounts_but_does_not_follow_links() {
+        let root = temp("trash-preflight");
+        std::fs::write(root.join("file"), b"untouched").unwrap();
+        std::os::unix::fs::symlink("/", root.join("link")).unwrap();
+        assert_eq!(
+            crate::delete::check_trash_target(Path::new("/"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::CrossesDevices
+        );
+        for path in [&root, &root.join("file"), &root.join("link")] {
+            crate::delete::check_trash_target(path).unwrap();
+        }
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"untouched");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let root =
@@ -354,6 +373,12 @@ mod tests {
 
             mount();
             for target in [&folder, &at] {
+                assert_eq!(
+                    crate::delete::check_trash_target(target)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::CrossesDevices
+                );
                 let error = remove_tree(target, &Tally::default()).unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::CrossesDevices, "{error}");
             }

@@ -36,6 +36,18 @@ cargo run -p duscape-mac --release -- ~   # or run with no argument, or drop a f
 - **Also:** breadcrumbs, zoom (⌘+/⌘-/⌘0, a pinch or a mouse's wheel over the treemap), apparent
   sizes (`a`), rescans (⌘R/⇧⌘R), a binary file previewed as a hex dump, light and dark mode.
 
+A noninteractive native rendering check runs without activating a window or writing the
+clipboard:
+
+```sh
+make test-macos-snapshot
+```
+
+With a folder argument and no `DUSCAPE_MAC_SCRIPT`, `DUSCAPE_MAC_SNAPSHOT=out.png` renders a hidden
+view and exits, without restoring or saving window geometry. Invalid output paths report failure;
+invalid scan roots return status 2 instead of waiting in an alert. Scripts retain their interactive
+window behavior. The full `viewers/macos/tests/smoke.sh` still takes focus and uses the clipboard.
+
 ## Linux GUI (experimental)
 
 `duscape-linux` is a window on the same walker and model for Linux (FreeBSD too in principle: it

@@ -8,6 +8,14 @@
 //! The walkers are in `duscape-scan`, which depends on this crate. `docs/features.md` has the
 //! whole map, and which viewer offers what.
 
+// The feature makes the checker available; `duscape_shuttle` selects its runtime. Keep this
+// intentional dependency visible to Cargo's dependency lint in ordinary all-feature builds.
+#[cfg(feature = "shuttle")]
+use shuttle as _;
+
+#[cfg(all(duscape_shuttle, not(feature = "shuttle")))]
+compile_error!("duscape_shuttle needs the shuttle Cargo feature; use make verify-threads");
+
 pub mod about;
 pub mod archive;
 pub mod clipboard;

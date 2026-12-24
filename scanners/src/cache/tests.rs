@@ -168,6 +168,7 @@ fn stamp() -> Stamp {
         log_uuid: "uuid".into(),
         system: "kernel".into(),
         saved_at: 1_000_000,
+        mounts: vec![],
     }
 }
 
@@ -805,4 +806,276 @@ fn a_save_sweeps_the_directory() {
     settle(|| !older.exists());
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&cache);
+}
+
+/// A reader is allowed to return one byte even when the buffer has room for many.
+#[test]
+fn a_header_survives_short_reads_and_leaves_the_body_unread() {
+    struct OneByte<R>(R);
+    impl<R: io::Read> io::Read for OneByte<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let length = out.len().min(1);
+            self.0.read(&mut out[..length])
+        }
+    }
+    let key = key(Path::new("/header"));
+    let stamp = Stamp {
+        system: "s".repeat(9000),
+        ..stamp()
+    };
+    let header = encode_clear(&key, &stamp);
+    let mut file = header.clone();
+    file.extend_from_slice(b"body");
+    let mut reader = OneByte(io::Cursor::new(file));
+    let read = read_header(&mut reader).expect("one byte at a time is a valid read");
+    assert_eq!(read, header);
+    assert_eq!(decode_clear(&read), Some((key, stamp, header.len())));
+    let mut body = Vec::new();
+    io::Read::read_to_end(&mut reader, &mut body).unwrap();
+    assert_eq!(body, b"body");
+}
+
+#[test]
+fn a_truncated_or_oversized_header_is_refused() {
+    let header = encode_clear(&key(Path::new("/header")), &stamp());
+    for length in 0..header.len() {
+        assert!(
+            read_header(&mut &header[..length]).is_none(),
+            "cut at {length}"
+        );
+    }
+    let mut oversized = header[..MAGIC.len() + 4].to_vec();
+    put_varint(&mut oversized, MAX_HEADER as u64 + 1);
+    assert!(read_header(&mut oversized.as_slice()).is_none());
+}
+
+/// A tenth byte can carry one bit, not seven: previously high bits were silently lost.
+#[test]
+fn a_varint_wider_than_u64_is_refused_in_memory_and_on_a_stream() {
+    for last in 2..=255u8 {
+        let mut bytes = [0xFF; 10];
+        bytes[9] = last;
+        assert!(
+            Cursor {
+                bytes: &bytes,
+                pos: 0
+            }
+            .varint()
+            .is_none()
+        );
+        assert!(read_number(&mut bytes.as_slice()).is_none());
+    }
+    let mut bytes = Vec::new();
+    put_varint(&mut bytes, u64::MAX);
+    assert_eq!(read_number(&mut bytes.as_slice()), Some(u64::MAX));
+}
+
+#[test]
+fn a_different_volume_at_the_same_path_invalidates_the_saved_scan() {
+    let volume = MountedVolume {
+        point: PathBuf::from("/scan/mounted"),
+        device: 99,
+        uuid: [1; 16],
+    };
+    let then = Stamp {
+        mounts: vec![volume.clone()],
+        ..stamp()
+    };
+    let mut now = then.clone();
+    assert!(then.holds(&now));
+    // Root/log/system/device and mount path all match. Root inode numbers can match too;
+    // the persistent UUID is what distinguishes the replacement volume.
+    now.mounts[0].uuid = [2; 16];
+    assert!(!then.holds(&now));
+    now.mounts.clear();
+    assert!(
+        !then.holds(&now),
+        "unmounting also changes what the saved tree shows"
+    );
+    now.mounts = vec![volume];
+    now.mounts[0].device += 1;
+    assert!(
+        !then.holds(&now),
+        "a remount under a different device is re-read"
+    );
+    let key = key(Path::new("/scan"));
+    let encoded = encode_clear(&key, &then);
+    assert_eq!(decode_clear(&encoded).unwrap().1, then);
+}
+
+#[test]
+fn every_header_reader_accepts_a_large_volume_manifest() {
+    let dir = temp_dir("large-manifest");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let key = key(&root);
+    let then = Stamp {
+        mounts: (0..150)
+            .map(|index| MountedVolume {
+                point: PathBuf::from(format!("/scan/volume-{index:03}")),
+                device: index,
+                uuid: [1; 16],
+            })
+            .collect(),
+        ..stamp()
+    };
+    assert!(encode_clear(&key, &then).len() > 4096);
+    let _: Vec<_> =
+        Recorder::new(walk_std(&root).into_iter(), &dir, key.clone(), then.clone()).collect();
+    settle(|| Saved::open(&dir, &key).is_ok());
+    assert_eq!(peek(&dir, &key), Some(then.clone()));
+    let saved = Saved::open(&dir, &key).unwrap();
+    let stream = SavedStream::open(&dir, &key, "saved".into()).unwrap();
+    assert_eq!(stream.stamp, then);
+    assert_eq!(stream.count() as u64, saved.header.directories);
+    let removed = sweep(&dir, &then, &key.file_name(), ROOM);
+    assert!(
+        removed.is_empty(),
+        "a large manifest is not a damaged header"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn streamed_and_memory_numbers_agree(bytes in prop::collection::vec(any::<u8>(), 0..20)) {
+            let memory = Cursor { bytes: &bytes, pos: 0 }.varint();
+            prop_assert_eq!(memory, read_number(&mut bytes.as_slice()));
+        }
+
+        /// Both entry points must reject malformed fields without panicking. Prefix the bytes
+        /// with a valid version and exact length so cases reach the newly added volume list.
+        #[cfg(unix)]
+        #[test]
+        fn arbitrary_header_fields_are_refused_or_decoded_safely(fields in prop::collection::vec(any::<u8>(), 0..1024)) {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&VERSION.to_le_bytes());
+            put_bytes(&mut bytes, &fields);
+            let read = read_header(&mut bytes.as_slice()).unwrap();
+            prop_assert_eq!(decode_clear(&read), decode_clear(&bytes));
+        }
+
+        #[test]
+        fn volume_manifests_round_trip(volumes in prop::collection::vec(("[a-z]{1,20}", any::<u64>(), prop::array::uniform16(any::<u8>())), 0..16)) {
+            let stamp = Stamp {
+                mounts: volumes.into_iter().map(|(point, device, uuid)| MountedVolume { point: PathBuf::from(point), device, uuid }).collect(),
+                ..stamp()
+            };
+            let key = key(Path::new("/manifest"));
+            let encoded = encode_clear(&key, &stamp);
+            prop_assert_eq!(decode_clear(&encoded).unwrap().1, stamp);
+        }
+    }
+}
+
+#[test]
+fn a_nonminimal_header_length_still_leaves_the_body_at_its_start() {
+    let key = key(Path::new("/short"));
+    let stamp = stamp();
+    let header = encode_clear(&key, &stamp);
+    let prefix = MAGIC.len() + 4;
+    assert!(header[prefix] < 128);
+    let mut bytes = header[..prefix].to_vec();
+    bytes.extend_from_slice(&[header[prefix] | 0x80, 0]);
+    bytes.extend_from_slice(&header[prefix + 1..]);
+    bytes.extend_from_slice(b"body");
+    let mut reader = bytes.as_slice();
+    let read = read_header(&mut reader).unwrap();
+    assert_eq!(decode_clear(&read).unwrap().1, stamp);
+    assert_eq!(reader, b"body");
+}
+
+fn decoded_listing(
+    parent: Option<u64>,
+    name: &[u8],
+    listing: &DirEntries,
+    paths: &mut Vec<Arc<Path>>,
+) -> Option<DirEntries> {
+    let mut bytes = Vec::new();
+    encode_directory(&mut bytes, parent, name, listing);
+    let mut cursor = Cursor {
+        bytes: &bytes,
+        pos: 1,
+    };
+    decode_directory(cursor.bytes()?, Path::new("/saved-root"), paths).map(|(_, listing)| listing)
+}
+
+#[test]
+fn saved_paths_cannot_leave_the_root_or_inject_entry_components() {
+    let listing = DirEntries::new(Arc::from(Path::new("/saved-root")));
+    let mut paths = vec![Arc::from(Path::new("/saved-root"))];
+    for name in [
+        b"/outside".as_slice(),
+        b"../outside",
+        b"a/../../outside",
+        b"a\0b",
+    ] {
+        assert!(decoded_listing(None, name, &listing, &mut paths).is_none());
+        assert_eq!(
+            paths.len(),
+            1,
+            "a failed decode must not publish a parent path"
+        );
+    }
+    for name in [b"a/b".as_slice(), b"", b".", b".."] {
+        assert!(decoded_listing(Some(0), name, &listing, &mut paths).is_none());
+        assert_eq!(paths.len(), 1);
+    }
+    for name in ["/outside", "..", "a/b", "a\0b", ""] {
+        let mut bad = DirEntries::new(Arc::from(Path::new("/saved-root")));
+        bad.push(
+            name.as_ref(),
+            EntryMeta {
+                size: KEEP_FROM,
+                ..Default::default()
+            },
+        );
+        assert!(decoded_listing(None, b"", &bad, &mut paths).is_none());
+        assert_eq!(paths.len(), 1);
+    }
+    assert!(decoded_listing(None, b"a/b", &listing, &mut paths).is_some());
+    assert!(decoded_listing(Some(1), b"child", &listing, &mut paths).is_some());
+    assert_eq!(
+        paths.last().unwrap().as_ref(),
+        Path::new("/saved-root/a/b/child")
+    );
+}
+
+#[test]
+fn a_truncated_large_record_is_not_read_as_an_empty_record() {
+    let mut bytes = vec![DIRECTORY];
+    put_varint(&mut bytes, 1 << 30);
+    let mut records = Records {
+        reader: bytes.as_slice(),
+    };
+    assert!(records.next().is_none());
+}
+
+mod directory_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_directory_fields_cannot_publish_a_path_on_failure(
+            record in prop::collection::vec(any::<u8>(), 0..1024)
+        ) {
+            let root = Path::new("/saved-root");
+            let mut paths = vec![Arc::from(root)];
+            if let Some((_, directory)) = decode_directory(&record, root, &mut paths) {
+                prop_assert!(directory.path.starts_with(root));
+                prop_assert_eq!(paths.len(), 2);
+                for (name, _) in directory.iter() {
+                    prop_assert_eq!(Path::new(name).file_name(), Some(name));
+                    prop_assert!(!name.as_encoded_bytes().contains(&0));
+                }
+            } else {
+                prop_assert_eq!(paths, vec![Arc::from(root)]);
+            }
+        }
+    }
 }

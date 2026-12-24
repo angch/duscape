@@ -1,3 +1,5 @@
+mod archive;
+pub use archive::ArchiveTree;
 mod contents;
 mod file_or_folder;
 mod file_tree;

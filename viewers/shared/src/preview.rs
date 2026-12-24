@@ -5,15 +5,15 @@
 use ::std::path::{Path, PathBuf};
 use ::std::time::Duration;
 
-// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the thread and the
+// With `shuttle` and `--cfg duscape_shuttle` (`make verify-threads`, docs/verification.md) the thread and the
 // channel are the Shuttle model checker's, so a window asking faster than the previewer reads
 // is run in every order.
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
 use ::std::{
     sync::mpsc::{Sender, channel},
     thread,
 };
-#[cfg(feature = "shuttle")]
+#[cfg(all(feature = "shuttle", duscape_shuttle))]
 use shuttle::{
     sync::mpsc::{Sender, channel},
     thread,
@@ -73,7 +73,7 @@ impl Loaded {
 pub struct Previewer {
     requests: Sender<(u64, PathBuf)>,
     /// The thread, for the Shuttle test to wait for; a window lets it end with the window.
-    #[cfg(feature = "shuttle")]
+    #[cfg(all(feature = "shuttle", duscape_shuttle))]
     #[cfg_attr(not(test), allow(dead_code))]
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -94,11 +94,11 @@ impl Previewer {
                 }
             })
             .ok();
-        #[cfg(not(feature = "shuttle"))]
+        #[cfg(not(all(feature = "shuttle", duscape_shuttle)))]
         drop(thread);
         Self {
             requests,
-            #[cfg(feature = "shuttle")]
+            #[cfg(all(feature = "shuttle", duscape_shuttle))]
             thread,
         }
     }
@@ -291,7 +291,7 @@ mod tests {
 
 /// The previewer under the Shuttle model checker: a window asking for one file after another,
 /// in every order against the thread that reads them (`make verify-threads`).
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(test, feature = "shuttle", duscape_shuttle))]
 mod shuttle_tests {
     use ::std::path::PathBuf;
 

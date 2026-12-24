@@ -26,8 +26,8 @@ use objc2_app_kit::{
     NSView, NSWindowDelegate, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSData, NSDictionary, NSFileManager, NSInteger, NSPoint, NSRect,
-    NSSize, NSString, NSURL,
+    MainThreadMarker, NSArray, NSData, NSDataWritingOptions, NSDictionary, NSFileManager,
+    NSInteger, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use objc2_quick_look_ui::{
     QLPreviewItem, QLPreviewPanel, QLPreviewPanelDataSource, QLPreviewPanelDelegate,
@@ -939,7 +939,10 @@ impl DiskView {
             ::std::thread::spawn(move || {
                 ::std::thread::sleep(::std::time::Duration::from_millis(500));
                 on_main(move |view| {
-                    view.snapshot(Path::new(&path));
+                    if let Err(error) = view.snapshot(Path::new(&path)) {
+                        eprintln!("snapshot: {error}");
+                        ::std::process::exit(1);
+                    }
                     NSApplication::sharedApplication(view.mtm()).terminate(None);
                 });
             });
@@ -948,11 +951,11 @@ impl DiskView {
 
     /// Draw the window's contents into a PNG at `path`: a way to look at the drawing without
     /// screen access, for development (`DUSCAPE_MAC_SNAPSHOT=out.png duscape-mac FOLDER`).
-    pub fn snapshot(&self, path: &Path) {
+    pub fn snapshot(&self, path: &Path) -> Result<(), String> {
         let bounds = self.bounds();
-        let Some(bitmap) = self.bitmapImageRepForCachingDisplayInRect(bounds) else {
-            return;
-        };
+        let bitmap = self
+            .bitmapImageRepForCachingDisplayInRect(bounds)
+            .ok_or_else(|| "could not create the snapshot bitmap".to_string())?;
         self.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
         // SAFETY: no properties are passed.
         let png = unsafe {
@@ -960,10 +963,11 @@ impl DiskView {
                 NSBitmapImageFileType::PNG,
                 &NSDictionary::new(),
             )
-        };
-        if let Some(png) = png {
-            png.writeToFile_atomically(&NSString::from_str(&path.to_string_lossy()), true);
         }
+        .ok_or_else(|| "could not encode the snapshot as PNG".to_string())?;
+        let url = NSURL::from_file_path(path).ok_or_else(|| "not a file path".to_string())?;
+        png.writeToURL_options_error(&url, NSDataWritingOptions::Atomic)
+            .map_err(|error| format!("{}: {}", path.display(), error.localizedDescription()))
     }
 
     fn preview_arrived(&self, generation: u64, loaded: Loaded) {
@@ -1376,6 +1380,7 @@ fn shared_key(event: &NSEvent) -> Option<Key> {
 
 /// Move `path` to the Trash — a link itself, never what it points to.
 fn trash(path: &Path) -> Result<(), String> {
+    libduscape::delete::check_trash_target(path).map_err(|error| error.to_string())?;
     let url = NSURL::from_file_path(path).ok_or_else(|| "not a file path".to_string())?;
     NSFileManager::defaultManager()
         .trashItemAtURL_resultingItemURL_error(&url, None)
