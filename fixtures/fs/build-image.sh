@@ -8,7 +8,7 @@
 set -euo pipefail
 
 image=${IMAGE:-duscape-fs-fixtures}
-tools=(bash sh find mount umount losetup findmnt setpriv truncate cp mkdir stat du dd sync head tail
+tools=(bash sh find mount umount losetup findmnt setpriv truncate cp mkdir mkfifo stat du dd sync head tail
        cat chown chmod ls rm seq tee sed grep awk xargs cut sort tr wc touch mv ln sleep id env
        date basename dirname yes timeout pkill ps fallocate)
 # Used when present; a filesystem whose mkfs is missing is skipped by inside.sh, not failed.
@@ -60,7 +60,7 @@ for deb in "$debs"/*.deb; do
 done
 if [ -d "$debs/x" ]; then
   export LD_LIBRARY_PATH="$debs/x/usr/lib/x86_64-linux-gnu:$debs/x/lib/x86_64-linux-gnu"
-  for bin in "$debs"/x/usr/sbin/* "$debs"/x/sbin/* "$debs"/x/usr/bin/*; do
+  for bin in "$debs"/x/usr/sbin/* "$debs"/x/sbin/* "$debs"/x/usr/bin/* "$debs"/x/bin/*; do
     if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then continue; fi
     case $bin in */bin/*) target=/usr/bin/$(basename "$bin") ;; *) target=/usr/sbin/$(basename "$bin") ;; esac
     if [ -e "$root$target" ]; then continue; fi

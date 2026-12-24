@@ -651,6 +651,13 @@ fn the_sweep_removes_what_cannot_be_used_again() {
     let current = saved_file(&dir, "/current", &now, VERSION, 10);
     let older = saved_file(&dir, "/older", &now, VERSION - 1, 10);
     let newer = saved_file(&dir, "/newer", &now, VERSION + 1, 10);
+    // A newer version need not have the same header layout after its version number.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&newer)
+        .unwrap()
+        .set_len((MAGIC.len() + 4) as u64)
+        .unwrap();
     let updated = saved_file(
         &dir,
         "/updated",
@@ -698,6 +705,35 @@ fn the_sweep_removes_what_cannot_be_used_again() {
     }
     assert!(dir.join("notes.txt").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sweep_keeps_a_saved_scan_with_a_large_mount_table() {
+    let root = temp_dir("sweep-mounts");
+    let cache = root.join("cache");
+    let key = key(&root);
+    let mut saved = stamp();
+    for n in 0..72 {
+        saved.mounts.push(MountStamp {
+            path: format!("/Volumes/Example{n}").into(),
+            source: format!("/dev/disk{n}").into(),
+            kind: "apfs".into(),
+            identity: Some((n, format!("{n:036}"))),
+        });
+    }
+    let length = encode_clear(&key, &saved).len();
+    assert!(length > 4096 && length <= MAX_HEADER);
+    let listing = DirEntries::new(Arc::from(root.as_path()));
+    Recorder::new(std::iter::once(listing), &cache, key.clone(), saved.clone()).count();
+    settle(|| cache.join(key.file_name()).exists());
+    assert_eq!(peek(&cache, &key), Some(saved.clone()));
+
+    let removed = sweep(&cache, &stamp(), "other.scan", ROOM);
+    assert!(removed.is_empty(), "{removed:?}");
+    let stream = SavedStream::open(&cache, &key, String::new()).unwrap();
+    assert_eq!(stream.count(), 1);
+    assert_eq!(Saved::open(&cache, &key).unwrap().header.stamp, saved);
+    let _ = fs::remove_dir_all(root);
 }
 
 /// Past the room, the least recently saved go first; the file just saved never does, however

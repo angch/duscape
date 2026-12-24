@@ -80,6 +80,30 @@ Linux.
   APIs used here do not provide an atomic identity-conditional unlink. Delegated Trash
   backends receive a pathname after revalidation and retain their own race and mount behavior.
 
+## Follow-up after `06e037e`
+
+- [x] Cache cleanup now uses the same bounded header reader as `peek` and `SavedStream`.
+  The old 4 KiB read could cut off a valid mount table and cause cleanup to delete the
+  scan as damaged. A regression records 72 mounts, sweeps the cache for another scan,
+  then streams and fully loads the retained file. Cleanup also leaves newer formats
+  alone even when they use a different header layout.
+- [x] The archive queue keeps the first request for each path in display order and
+  skips paths already being read or awaiting a viewer response. A regression fills all
+  four slots with tiles also shown in the list and checks that the next slot goes to
+  the first list-only archive. A second test covers relayout during a read and a fresh
+  request after a rescan.
+
+The four-ZIP reproduction issued eight requests and produced four reads, down from
+seven. Linux passed 634 workspace tests and 623 musl tests, with five ignored in each
+run. All 20 Kani proofs and ten Shuttle checks passed. Clippy passed on Linux and for
+the Windows GNU and macOS ARM64 targets. The cache test used simulated mount records on
+Linux. Cleanup with a large live mount table still needs a native macOS run.
+
+The Linux fixture image now includes `mkfifo` for the named-pipe regression and
+collects tools installed under `/bin` by downloaded packages, including `btrfs`.
+With the rebuilt image, 79 filesystem checks passed. The known limit on measuring
+compressed Btrfs files without root remains.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.
@@ -92,8 +116,8 @@ These items are intentionally open; completion of the audit does not imply they 
 - [ ] **Large archive UI latency:** measure installation and relayout at the new component
   cap in a live desktop session.
 - [ ] **Optional deduplication:** assess shared archive-visibility selection, device lookup by
-  major/minor, dynamic-symbol loading, FNV helpers and cache-header reading. Require a concrete
-  reduction in complexity and benchmark changes to scan paths.
+  major/minor, dynamic-symbol loading and FNV helpers. Require a concrete reduction in
+  complexity and benchmark changes to scan paths.
 - [ ] **Common painter interface:** deferred because the toolkit differences make this a larger
   architectural change. Shared layout and labels already remove part of the duplication.
 

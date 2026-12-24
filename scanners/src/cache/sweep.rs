@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{MAGIC, Stamp, VERSION, decode_clear};
+use super::{HeaderError, Stamp, VERSION, read_header};
 
 /// The most the saved scans may take together, in bytes. A whole terabyte disk's file is
 /// 10–60 MB (61 MB for this Mac's `/`, its 830k APFS clones kept one by one), so this holds a
@@ -133,7 +133,7 @@ fn remove(path: &Path, bytes: u64, why: &'static str, removed: &mut Vec<Removed>
 enum Judged {
     /// Never readable again, for this reason.
     Dead(&'static str),
-    /// Another build's: a newer format, left alone.
+    /// A newer format or an I/O failure, left alone.
     Foreign,
     /// Usable, saved at this time.
     Live(u64),
@@ -141,28 +141,20 @@ enum Judged {
 
 /// What a saved scan's clear header says about whether it can be used again.
 fn judge(path: &Path, now: &Stamp) -> Judged {
-    let mut head = vec![0u8; 4096];
-    let read = fs::File::open(path).and_then(|mut file| io_read(&mut file, &mut head));
-    let Ok(read) = read else {
+    let Ok(mut file) = fs::File::open(path) else {
         return Judged::Foreign;
     };
-    head.truncate(read);
-    let at = MAGIC.len() + 4;
-    if head.len() < at || &head[..MAGIC.len()] != MAGIC {
-        return Judged::Dead("not a saved scan");
-    }
-    let version = u32::from_le_bytes(head[MAGIC.len()..at].try_into().unwrap_or_default());
-    if version > VERSION {
-        return Judged::Foreign;
-    }
-    if version < VERSION {
-        return Judged::Dead("an older format, which this build cannot read");
-    }
-    let Some((_, stamp, _)) = decode_clear(&head) else {
-        return Judged::Dead("a damaged header");
+    let stamp = match read_header(&mut file) {
+        Ok((_, stamp)) => stamp,
+        Err(HeaderError::NotAScan) => return Judged::Dead("not a saved scan"),
+        Err(HeaderError::Damaged) => return Judged::Dead("a damaged header"),
+        Err(HeaderError::OtherVersion(version)) if version < VERSION => {
+            return Judged::Dead("an older format, which this build cannot read");
+        }
+        Err(HeaderError::OtherVersion(_) | HeaderError::Unreadable) => return Judged::Foreign,
     };
     // An OS update rewrites the sealed system volume with no events: every saved scan made
-    // before it is walked afresh (`stamp_holds`), so none can be used again.
+    // before it is walked afresh (`Stamp::same_volumes`), so none can be used again.
     if stamp.system != now.system {
         return Judged::Dead("saved under another system version");
     }
@@ -172,10 +164,6 @@ fn judge(path: &Path, now: &Stamp) -> Judged {
         return Judged::Dead("its volume's change log was reset since");
     }
     Judged::Live(stamp.saved_at)
-}
-
-fn io_read(file: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
-    std::io::Read::read(file, buffer)
 }
 
 /// Whether a recording's part file (`<key>.scan.<pid>.part`) belongs to no live process. A

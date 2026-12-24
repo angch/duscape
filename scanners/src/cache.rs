@@ -435,18 +435,19 @@ fn encode_clear(key: &Key, stamp: &Stamp) -> Vec<u8> {
     out
 }
 
+fn version(bytes: &[u8]) -> Option<u32> {
+    let field = bytes.strip_prefix(MAGIC)?.first_chunk()?;
+    Some(u32::from_le_bytes(*field))
+}
+
 /// The key and stamp from the front of a file, and where the gzip member begins.
 fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
-    let head = MAGIC.len() + 4;
-    if bytes.len() < head || &bytes[..MAGIC.len()] != MAGIC {
-        return None;
-    }
-    if u32::from_le_bytes(bytes[MAGIC.len()..head].try_into().ok()?) != VERSION {
+    if version(bytes)? != VERSION {
         return None;
     }
     let mut outer = Cursor {
         bytes: &bytes[..bytes.len().min(MAX_HEADER)],
-        pos: head,
+        pos: MAGIC.len() + 4,
     };
     let fields = outer.bytes()?;
     let mut cursor = Cursor {
@@ -534,18 +535,40 @@ fn decode_footer(fields: &[u8]) -> Option<(u64, u64, u64)> {
 #[must_use]
 pub fn peek(dir: &Path, key: &Key) -> Option<Stamp> {
     let mut file = File::open(dir.join(key.file_name())).ok()?;
-    let head = read_header(&mut file).ok()?;
-    let (saved_key, stamp, _) = decode_clear(&head)?;
+    let (saved_key, stamp) = read_header(&mut file).ok()?;
     (saved_key == *key).then_some(stamp)
 }
 
-fn read_header(file: &mut File) -> io::Result<Vec<u8>> {
+/// The sweep can discard a damaged scan but must leave newer formats and I/O failures alone.
+enum HeaderError {
+    NotAScan,
+    OtherVersion(u32),
+    Damaged,
+    Unreadable,
+}
+
+impl From<io::Error> for HeaderError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::UnexpectedEof => Self::Damaged,
+            _ => Self::Unreadable,
+        }
+    }
+}
+
+/// Read exactly the clear header, leaving the file at the start of the gzip member.
+fn read_header(file: &mut File) -> Result<(Key, Stamp), HeaderError> {
     use io::Read;
-    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let mut head = vec![0; MAGIC.len() + 4];
-    file.read_exact(&mut head)?;
-    if &head[..MAGIC.len()] != MAGIC || head[MAGIC.len()..] != VERSION.to_le_bytes() {
-        return Err(invalid());
+    if let Err(error) = file.read_exact(&mut head) {
+        return Err(match error.kind() {
+            io::ErrorKind::UnexpectedEof => HeaderError::NotAScan,
+            _ => HeaderError::Unreadable,
+        });
+    }
+    let version = version(&head).ok_or(HeaderError::NotAScan)?;
+    if version != VERSION {
+        return Err(HeaderError::OtherVersion(version));
     }
     let mut length = 0u64;
     for shift in (0..64).step_by(7) {
@@ -558,17 +581,18 @@ fn read_header(file: &mut File) -> io::Result<Vec<u8>> {
         }
         length |= value << shift;
         if byte[0] & 0x80 == 0 {
-            let length = usize::try_from(length).map_err(|_| invalid())?;
+            let length = usize::try_from(length).map_err(|_| HeaderError::Damaged)?;
             let header = head.len();
             if length > MAX_HEADER - header {
                 break;
             }
             head.resize(header + length, 0);
             file.read_exact(&mut head[header..])?;
-            return Ok(head);
+            let (key, stamp, _) = decode_clear(&head).ok_or(HeaderError::Damaged)?;
+            return Ok((key, stamp));
         }
     }
-    Err(invalid())
+    Err(HeaderError::Damaged)
 }
 
 // --- writing -------------------------------------------------------------------------------
@@ -972,13 +996,10 @@ impl SavedStream {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Unusable::None),
             Err(_) => return Err(Unusable::Invalid),
         };
-        let head = read_header(&mut file).map_err(|_| Unusable::Invalid)?;
-        let (saved_key, stamp, body) = decode_clear(&head).ok_or(Unusable::Invalid)?;
+        let (saved_key, stamp) = read_header(&mut file).map_err(|_| Unusable::Invalid)?;
         if saved_key != *key {
             return Err(Unusable::Invalid);
         }
-        io::Seek::seek(&mut file, io::SeekFrom::Start(body as u64))
-            .map_err(|_| Unusable::Invalid)?;
         let reader = GzDecoder::new(io::BufReader::with_capacity(1 << 20, file));
         Ok(Self {
             records: Records { reader },

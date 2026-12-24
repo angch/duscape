@@ -384,13 +384,8 @@ impl Viewer {
             }
         }
         wanted.sort_by_key(|(area, _)| ::std::cmp::Reverse(*area));
-        let mut seen = ::std::collections::HashSet::new();
-        self.rescans.want_archives(
-            wanted
-                .into_iter()
-                .map(|(_, path)| path)
-                .filter(|path| seen.insert(path.clone())),
-        );
+        self.rescans
+            .want_archives(wanted.into_iter().map(|(_, path)| path));
     }
 
     /// The tiles inside the folder tiles, when the tree view is on; none otherwise. `started`

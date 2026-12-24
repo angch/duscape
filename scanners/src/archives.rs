@@ -7,7 +7,7 @@
 //! folder change or a scroll brings it into view. A package cache of a hundred thousand jars
 //! costs a read an archive the user can see, not a hundred thousand reads up front.
 
-use ::std::collections::HashSet;
+use ::std::collections::{HashSet, VecDeque};
 use ::std::path::{Path, PathBuf};
 use ::std::sync::mpsc;
 use ::std::thread;
@@ -36,7 +36,7 @@ pub struct Wanted {
 
 #[derive(Default)]
 struct WantedState {
-    queue: Vec<PathBuf>,
+    queue: VecDeque<PathBuf>,
     /// Taken by a worker and not yet [`Wanted::done`]: asked for again meanwhile (the viewer
     /// asks at every relayout), it is not read twice. Kept only until it is reported — kept for
     /// good, an archive a folder's rescan brought back as a file was never read again.
@@ -48,12 +48,19 @@ struct WantedState {
 impl Wanted {
     /// The archives to read now, in the order to read them; what was asked before and not yet
     /// taken is dropped — it is no longer on screen.
-    pub fn set(&self, paths: Vec<PathBuf>) {
+    pub fn set(&self, mut paths: Vec<PathBuf>) {
+        // A tile and a list row can name the same archive. Keep its first (highest
+        // priority) request, then exclude work already taken under the same lock as next.
+        let mut seen = HashSet::new();
+        paths.retain(|path| seen.insert(path.clone()));
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(::std::sync::PoisonError::into_inner);
-        state.queue = paths;
+        // Waiting until dispatch to check this is too late: done can free a slot
+        // while a duplicate request is still waiting behind the in-flight limit.
+        paths.retain(|path| !state.reading.contains(path));
+        state.queue = paths.into();
         self.changed.notify_all();
     }
 
@@ -91,11 +98,11 @@ impl Wanted {
             if state.stopped {
                 return None;
             }
-            while state.reading.len() < IN_FLIGHT && !state.queue.is_empty() {
-                let path = state.queue.remove(0);
-                if state.reading.insert(path.clone()) {
-                    return Some(path);
-                }
+            if state.reading.len() < IN_FLIGHT
+                && let Some(path) = state.queue.pop_front()
+            {
+                state.reading.insert(path.clone());
+                return Some(path);
             }
             let (next, timeout) = self
                 .changed
@@ -292,6 +299,41 @@ mod shuttle_tests {
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_and_list_requests_share_a_read_even_when_every_slot_is_full() {
+        let wanted = Wanted::default();
+        let tiles: Vec<_> = (0..IN_FLIGHT)
+            .map(|n| PathBuf::from(format!("{n}.zip")))
+            .collect();
+        let row_only = PathBuf::from("row.zip");
+        let mut visible = tiles.clone();
+        visible.extend_from_slice(&tiles);
+        visible.push(row_only.clone());
+        wanted.set(visible);
+
+        for path in &tiles {
+            assert_eq!(wanted.next(Duration::ZERO).as_ref(), Some(path));
+        }
+        wanted.done(&tiles[0]);
+        assert_eq!(wanted.next(Duration::ZERO), Some(row_only));
+        assert!(wanted.is_idle());
+    }
+
+    #[test]
+    fn relayout_omits_in_flight_archives_but_a_later_rescan_can_request_them() {
+        let wanted = Wanted::default();
+        let archive = PathBuf::from("app.zip");
+        wanted.set(vec![archive.clone()]);
+        assert_eq!(wanted.next(Duration::ZERO).as_ref(), Some(&archive));
+
+        wanted.set(vec![archive.clone()]);
+        wanted.done(&archive);
+        assert_eq!(wanted.next(Duration::ZERO), None);
+
+        wanted.set(vec![archive.clone()]);
+        assert_eq!(wanted.next(Duration::ZERO), Some(archive));
+    }
 
     #[test]
     fn work_waits_for_the_viewer_when_all_slots_are_in_flight() {
