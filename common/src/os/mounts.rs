@@ -27,6 +27,30 @@ pub fn points() -> io::Result<Vec<PathBuf>> {
     Ok(points)
 }
 
+/// A macOS mount-table entry, read without opening the mounted path.
+#[cfg(target_os = "macos")]
+pub struct MacMount {
+    pub on: PathBuf,
+    pub from: PathBuf,
+    pub kind: PathBuf,
+    pub local: bool,
+}
+
+/// List mounted filesystems, including the source and kind needed by saved scans.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn mac_mounts() -> Vec<MacMount> {
+    table()
+        .iter()
+        .map(|mount| MacMount {
+            on: path(&mount.f_mntonname),
+            from: path(&mount.f_mntfromname),
+            kind: path(&mount.f_fstypename),
+            local: mount.f_flags & libc::MNT_LOCAL as u32 != 0,
+        })
+        .collect()
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn points() -> io::Result<Vec<PathBuf>> {
     Err(io::Error::from(io::ErrorKind::Unsupported))

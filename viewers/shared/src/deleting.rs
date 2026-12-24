@@ -115,6 +115,7 @@ pub fn moving(
     tally: &Tally,
     trash: fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    libduscape::delete::verify_target(file).map_err(|error| error.to_string())?;
     trash(&file.full_path())?;
     tally.add(entries_in(file));
     Ok(())
@@ -342,6 +343,7 @@ mod tests {
 
     fn file(name: &str, descendants: Option<u64>) -> FileToDelete {
         FileToDelete {
+            identity: None,
             path_in_filesystem: "/data".into(),
             path_to_file: vec![name.into()],
             file_type: if descendants.is_some() {

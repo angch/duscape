@@ -51,8 +51,10 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// rather than shown: 3 when the macOS walker began keying APFS clones (`shared_extent`) and
 /// leaving a disk image's volume out where the scan counts its image — a version-2 file has
 /// neither, and a catch-up re-lists only the folders that changed, so it would have kept both
-/// overcounts until each folder did; 4 when the key took in who scanned.
-const VERSION: u32 = 4;
+/// overcounts until each folder did; 4 when the key took in who scanned; 5 when the stamp
+/// started recording nested mount identities.
+const VERSION: u32 = 5;
+const MAX_HEADER: usize = 64 * 1024;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
 const FOOTER: u8 = 1;
@@ -129,10 +131,30 @@ pub struct Stamp {
     /// device that shows another has had its log reset, and nothing since is known.
     pub device: u64,
     pub log_uuid: String,
+    pub mounts: Vec<MountStamp>,
     /// The kernel's version: an OS update rewrites the sealed system volume with no events.
     pub system: String,
     /// Seconds since the epoch, for the note the next scan carries.
     pub saved_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MountStamp {
+    pub path: PathBuf,
+    pub source: PathBuf,
+    pub kind: PathBuf,
+    pub identity: Option<(u64, String)>,
+}
+
+impl Stamp {
+    /// Reuse descendants only when the root and all mount boundaries still agree.
+    #[must_use]
+    pub fn same_volumes(&self, now: &Self) -> bool {
+        self.device == now.device
+            && self.log_uuid == now.log_uuid
+            && self.system == now.system
+            && self.mounts == now.mounts
+    }
 }
 
 /// A saved scan's footer: what it was, and how much of it there is.
@@ -395,6 +417,17 @@ fn encode_clear(key: &Key, stamp: &Stamp) -> Vec<u8> {
     put_bytes(&mut fields, stamp.log_uuid.as_bytes());
     put_bytes(&mut fields, stamp.system.as_bytes());
     put_varint(&mut fields, stamp.saved_at);
+    put_varint(&mut fields, stamp.mounts.len() as u64);
+    for mount in &stamp.mounts {
+        put_bytes(&mut fields, mount.path.as_os_str().as_encoded_bytes());
+        put_bytes(&mut fields, mount.source.as_os_str().as_encoded_bytes());
+        put_bytes(&mut fields, mount.kind.as_os_str().as_encoded_bytes());
+        fields.push(u8::from(mount.identity.is_some()));
+        if let Some((device, uuid)) = &mount.identity {
+            put_varint(&mut fields, *device);
+            put_bytes(&mut fields, uuid.as_bytes());
+        }
+    }
     let mut out = Vec::with_capacity(MAGIC.len() + 8 + fields.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -411,7 +444,10 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
     if u32::from_le_bytes(bytes[MAGIC.len()..head].try_into().ok()?) != VERSION {
         return None;
     }
-    let mut outer = Cursor { bytes, pos: head };
+    let mut outer = Cursor {
+        bytes: &bytes[..bytes.len().min(MAX_HEADER)],
+        pos: head,
+    };
     let fields = outer.bytes()?;
     let mut cursor = Cursor {
         bytes: fields,
@@ -431,6 +467,26 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
     let log_uuid = cursor.string()?;
     let system = cursor.string()?;
     let saved_at = cursor.varint()?;
+    let count = cursor.varint()?;
+    let mut mounts = Vec::new();
+    for _ in 0..count {
+        let path = PathBuf::from(os_str(cursor.bytes()?));
+        let source = PathBuf::from(os_str(cursor.bytes()?));
+        let kind = PathBuf::from(os_str(cursor.bytes()?));
+        let has_identity = *fields.get(cursor.pos)? != 0;
+        cursor.pos += 1;
+        let identity = if has_identity {
+            Some((cursor.varint()?, cursor.string()?))
+        } else {
+            None
+        };
+        mounts.push(MountStamp {
+            path,
+            source,
+            kind,
+            identity,
+        });
+    }
     Some((
         Key {
             root,
@@ -443,6 +499,7 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
             event_id,
             device,
             log_uuid,
+            mounts,
             system,
             saved_at,
         },
@@ -477,11 +534,41 @@ fn decode_footer(fields: &[u8]) -> Option<(u64, u64, u64)> {
 #[must_use]
 pub fn peek(dir: &Path, key: &Key) -> Option<Stamp> {
     let mut file = File::open(dir.join(key.file_name())).ok()?;
-    let mut head = vec![0u8; 4096];
-    let read = io::Read::read(&mut file, &mut head).ok()?;
-    head.truncate(read);
+    let head = read_header(&mut file).ok()?;
     let (saved_key, stamp, _) = decode_clear(&head)?;
     (saved_key == *key).then_some(stamp)
+}
+
+fn read_header(file: &mut File) -> io::Result<Vec<u8>> {
+    use io::Read;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut head = vec![0; MAGIC.len() + 4];
+    file.read_exact(&mut head)?;
+    if &head[..MAGIC.len()] != MAGIC || head[MAGIC.len()..] != VERSION.to_le_bytes() {
+        return Err(invalid());
+    }
+    let mut length = 0u64;
+    for shift in (0..64).step_by(7) {
+        let mut byte = [0u8];
+        file.read_exact(&mut byte)?;
+        head.push(byte[0]);
+        let value = u64::from(byte[0] & 0x7f);
+        if shift == 63 && value > 1 {
+            break;
+        }
+        length |= value << shift;
+        if byte[0] & 0x80 == 0 {
+            let length = usize::try_from(length).map_err(|_| invalid())?;
+            let header = head.len();
+            if length > MAX_HEADER - header {
+                break;
+            }
+            head.resize(header + length, 0);
+            file.read_exact(&mut head[header..])?;
+            return Ok(head);
+        }
+    }
+    Err(invalid())
 }
 
 // --- writing -------------------------------------------------------------------------------
@@ -523,6 +610,10 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
         // last recording is still ending, and the one would remove the other's file. The
         // process comes last, where the sweep reads it.
         static PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let header = encode_clear(&key, &stamp);
+        if header.len() > MAX_HEADER {
+            return None;
+        }
         fs::create_dir_all(dir).ok()?;
         let final_path = dir.join(key.file_name());
         let part = PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -533,7 +624,7 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
         ));
         let file = open_private(&temp).ok()?;
         let mut plain = BufWriter::with_capacity(1 << 20, file);
-        plain.write_all(&encode_clear(&key, &stamp)).ok()?;
+        plain.write_all(&header).ok()?;
         // The default level: a sixth smaller than the fastest on a whole disk (31 MB against
         // 37), and the deflate runs on its own thread, so the walk does not pay for it.
         let mut file = GzEncoder::new(plain, Compression::default());
@@ -742,7 +833,7 @@ impl<I> Drop for Recorder<I> {
 /// The file holds every name on the disk: readable by its owner alone.
 fn open_private(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -881,9 +972,7 @@ impl SavedStream {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Unusable::None),
             Err(_) => return Err(Unusable::Invalid),
         };
-        let mut head = vec![0u8; 4096];
-        let read = io::Read::read(&mut file, &mut head).map_err(|_| Unusable::Invalid)?;
-        head.truncate(read);
+        let head = read_header(&mut file).map_err(|_| Unusable::Invalid)?;
         let (saved_key, stamp, body) = decode_clear(&head).ok_or(Unusable::Invalid)?;
         if saved_key != *key {
             return Err(Unusable::Invalid);
@@ -1295,6 +1384,12 @@ impl Iterator for CachedScan<'_> {
 /// `~/.cache/duscape` elsewhere; `DUSCAPE_CACHE_DIR` overrides (the tests use it).
 #[must_use]
 pub fn directory() -> Option<PathBuf> {
+    // A retained HOME or override can point at a directory writable by the invoking user.
+    // Privileged scans do not need to trust that directory for either reading or writing.
+    #[cfg(target_os = "macos")]
+    if !cache_allowed(effective_user()) {
+        return None;
+    }
     if let Some(dir) = std::env::var_os("DUSCAPE_CACHE_DIR") {
         return Some(PathBuf::from(dir));
     }
@@ -1309,6 +1404,11 @@ pub fn directory() -> Option<PathBuf> {
         }
         std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/duscape"))
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn cache_allowed(effective_user: u32) -> bool {
+    effective_user != 0
 }
 
 /// Whether the log names too much of the saved scan for it to be worth bringing up to date.

@@ -28,10 +28,13 @@ use ::std::os::unix::ffi::OsStrExt;
 use ::std::os::unix::fs::{FileExt, MetadataExt};
 use ::std::path::{Path, PathBuf};
 use ::std::sync::Arc;
+#[cfg(not(feature = "shuttle"))]
 use ::std::sync::mpsc::SyncSender;
 use ::std::thread::JoinHandle;
 use ::std::time::{Duration, Instant};
 use libduscape::model::files::hash::{FastMap, FastSet};
+#[cfg(feature = "shuttle")]
+use shuttle::sync::mpsc::SyncSender;
 
 use super::{DirEntries, EntryMeta, ScanOptions};
 use crate::ext4_layout::{

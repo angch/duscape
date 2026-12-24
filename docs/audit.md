@@ -36,20 +36,61 @@ and proof bounds are in [verification.md](verification.md).
 - [x] Add bounded Kani proofs, Shuttle scheduling checks and properties with independent
   oracles. The proof inventory includes bounds and sampled alternatives.
 
+## Follow-up after `eec131b`
+
+- [x] Capture the selected entry's identity before confirmation and recheck it before
+  removal. Unix walks from a checked root through directory descriptors and verifies the
+  opened directory before descending. Windows holds the ancestors against rename and
+  submits deletion through the handle it verifies. A TUI regression replaces a selected
+  file after the prompt, and a Unix fixture replaces an intermediate directory with a symlink.
+- [x] Disable saved-scan reads and writes for effective UID 0 on macOS. Create recorder
+  part files exclusively, with mode `0600` on Unix. Tests cover the UID policy and an
+  existing part pathname that is a symlink.
+- [x] Stream ZIP central directories within the existing on-disk size cap. Limit each index
+  to 131,072 path components and 16 MiB of decoded names. Every possible output tree node
+  is charged to the component budget, including implicit directories. Prepare subtrees
+  on workers and limit the pass to four outstanding archives until the viewer consumes
+  them. Tests cover aggregate truncation and backpressure.
+- [x] Open archives with regular-file checks and a nonblocking Unix open. Reuse the
+  validated handle for both the central directory and member data. A Unix fixture covers
+  rejection of a named pipe without a writer.
+- [x] Check picture lengths on the open handle. Native picture reads stop after the limit
+  plus one byte, and seekable decoders see a fixed-length view. Tests cover the byte limit
+  and file growth while a decoder holds a handle.
+- [x] Version the macOS cache stamp with the nested mount table and the device and FSEvents
+  log identity of each local volume. A changed mount invalidates both initial display
+  and catch-up. A local volume without a verifiable identity forces a fresh walk. The
+  deterministic regression keeps the mount path and device number and changes the log ID.
+
+The Linux workspace build, formatting and tests passed with 631 tests and five ignored.
+All ten Shuttle checks passed after fixing the pre-existing ext4 channel import for that
+feature. The 20,000-file deletion fixture on ext4 took 597 ms for counted deletion and
+602 ms for the standard library in this run. Windows GNU and macOS ARM64 were checked from
+Linux.
+
+### Verification gaps for this follow-up
+
+- Native Windows runs still need to exercise handle-based deletion on NTFS and other
+  filesystems, including directory reparse points, read-only hard links and sharing
+  conflicts. Read-only deletion requires filesystem support for the ignore-read-only
+  disposition flag.
+- Native macOS runs still need to exercise elevated startup with a retained home directory
+  and replacement of a mounted volume at the same path, including under a firmlink.
+- Unix verifies a leaf through its parent descriptor before unlinking by name. The kernel
+  APIs used here do not provide an atomic identity-conditional unlink. Delegated Trash
+  backends receive a pathname after revalidation and retain their own race and mount behavior.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.
 
-- [ ] **Saved scans across volume replacement:** investigate a different volume mounted at
-  the same path with matching inode numbers. Compare mount identity before reusing descendants;
-  add a deterministic fixture for replacement without a directory-name change.
 - [ ] **Trash behavior with nested mounts:** review each platform's Trash operation separately
   from permanent deletion. Establish whether it renames or copies, and prevent traversal into
   nested mounts on any copy fallback. The permanent-delete mount checks do not cover Trash.
 - [ ] **Windows volumes mounted in directories:** retain the current refusal until ancestor
   reparse-point checks can distinguish volume mounts safely. Verify on native Windows.
-- [ ] **Large archive UI latency:** measure expansion near the member cap on the UI thread;
-  use the existing frame budget to decide whether construction needs background work.
+- [ ] **Large archive UI latency:** measure installation and relayout at the new component
+  cap in a live desktop session.
 - [ ] **Optional deduplication:** assess shared archive-visibility selection, device lookup by
   major/minor, dynamic-symbol loading, FNV helpers and cache-header reading. Require a concrete
   reduction in complexity and benchmark changes to scan paths.

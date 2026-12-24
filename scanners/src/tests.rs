@@ -423,6 +423,7 @@ fn deleting_every_link_in_a_folder_does_not_underflow() {
 
     for name in ["one", "two"] {
         tree.delete_file(&libduscape::FileToDelete {
+            identity: None,
             path_in_filesystem: dir.clone(),
             path_to_file: vec![std::ffi::OsString::from(name)],
             file_type: libduscape::tiles::FileType::File,
@@ -1617,6 +1618,7 @@ fn outside_scan_is_recorded_for_volume_roots_and_holds_across_deletes() {
     tree.volume_used = Some(total + 500);
     assert_eq!(tree.outside_scan(), Some(500));
     tree.delete_file(&libduscape::FileToDelete {
+        identity: None,
         path_in_filesystem: dir.clone(),
         path_to_file: vec![std::ffi::OsString::from("file")],
         file_type: libduscape::tiles::FileType::File,

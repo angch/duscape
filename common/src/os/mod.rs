@@ -66,3 +66,33 @@ pub fn scan_root(path: PathBuf) -> PathBuf {
     }
     path
 }
+
+/// Open a regular file for background inspection without waiting for a FIFO writer.
+pub(crate) fn open_regular(path: &Path) -> ::std::io::Result<::std::fs::File> {
+    // Reject known special files before opening them, then check the opened object in case
+    // the path changed. On Unix a FIFO substituted in between cannot block the open.
+    let check = |metadata: &::std::fs::Metadata| {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(::std::io::Error::new(
+                ::std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ))
+        }
+    };
+    check(&::std::fs::metadata(path)?)?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        ::std::fs::File::from(rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = ::std::fs::File::open(path)?;
+    check(&file.metadata()?)?;
+    Ok(file)
+}

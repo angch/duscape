@@ -1161,6 +1161,27 @@ fn d_deletes_every_marked_entry() {
 }
 
 #[test]
+fn confirmation_leaves_a_replacement_at_the_selected_name_alone() {
+    let (dir, mut app) = app_with_two_folders("delete_replaced_file");
+    let _recorder = recording(&mut app, &dir);
+    let (column, row) = list_row_of(&app, "loose.txt");
+    app.ctrl_click(column, row);
+    press(&mut app, 'd');
+    assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
+
+    fs::rename(dir.join("loose.txt"), dir.join("original.txt")).unwrap();
+    fs::write(dir.join("loose.txt"), "replacement").unwrap();
+    press(&mut app, 'y');
+
+    assert!(matches!(app.ui_mode, UiMode::ErrorMessage(_)));
+    assert_eq!(
+        fs::read_to_string(dir.join("loose.txt")).unwrap(),
+        "replacement"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn cancelling_a_marked_deletion_deletes_nothing() {
     let (dir, mut app) = app_with_two_folders("delete_marked_cancel");
     let _recorder = recording(&mut app, &dir);

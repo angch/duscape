@@ -21,11 +21,11 @@ use ::std::sync::{Condvar, Mutex};
 #[cfg(feature = "shuttle")]
 use shuttle::sync::{Condvar, Mutex};
 
-use libduscape::archive::Index;
+use libduscape::model::ArchiveContents;
 
 /// An archive read: its path from the scan root, and its entries, or why it could not be read
 /// (it is no zip, or not readable), when it stays a file.
-pub type Read = (PathBuf, Result<Index, String>);
+pub type Read = (PathBuf, Result<(ArchiveContents, bool), String>);
 
 /// What the viewer wants read, most wanted first, and what is being read.
 #[derive(Default)]
@@ -65,6 +65,7 @@ impl Wanted {
             .unwrap_or_else(::std::sync::PoisonError::into_inner)
             .reading
             .remove(path);
+        self.changed.notify_one();
     }
 
     /// End the pass: every worker waiting in `next` returns at once, and nothing
@@ -90,7 +91,7 @@ impl Wanted {
             if state.stopped {
                 return None;
             }
-            while !state.queue.is_empty() {
+            while state.reading.len() < IN_FLIGHT && !state.queue.is_empty() {
                 let path = state.queue.remove(0);
                 if state.reading.insert(path.clone()) {
                     return Some(path);
@@ -101,7 +102,7 @@ impl Wanted {
                 .wait_timeout(state, wait)
                 .unwrap_or_else(::std::sync::PoisonError::into_inner);
             state = next;
-            if timeout.timed_out() && state.queue.is_empty() {
+            if timeout.timed_out() {
                 return None;
             }
         }
@@ -118,6 +119,10 @@ impl Wanted {
     }
 }
 
+// This covers parses in progress, prepared subtrees in the result channel, and batches
+// waiting for the viewer. A slot is released only after the UI handles its result.
+const IN_FLIGHT: usize = 4;
+
 /// How long the pass gathers what it read before reporting it: one relayout for a burst of
 /// archives, not one each, and soon enough to be on screen in the next frame or two.
 const GATHER: Duration = Duration::from_millis(30);
@@ -131,7 +136,7 @@ pub fn run(
     keep_going: &(dyn Fn() -> bool + Sync),
     report: &mut dyn FnMut(Vec<Read>) -> bool,
 ) {
-    let (sender, results) = mpsc::channel::<Read>();
+    let (sender, results) = mpsc::sync_channel::<Read>(IN_FLIGHT);
     // The workers' own stop, for when `report` says to: `keep_going` alone would keep them
     // waiting for more.
     let stop = ::std::sync::atomic::AtomicBool::new(false);
@@ -148,6 +153,7 @@ pub fn run(
                         continue;
                     };
                     let read = libduscape::archive::read_index(&root.join(&relative))
+                        .map(|index| (ArchiveContents::new(&index.members), index.truncated))
                         .map_err(|error| error.to_string());
                     if sender.send((relative, read)).is_err() {
                         return;
@@ -176,7 +182,8 @@ pub fn run(
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let due = since.is_some_and(|since| since.elapsed() >= GATHER) || gathered.len() >= 256;
+            let due =
+                since.is_some_and(|since| since.elapsed() >= GATHER) || gathered.len() >= IN_FLIGHT;
             if !gathered.is_empty() && (due || wanted.is_idle()) {
                 since = None;
                 if !report(::std::mem::take(&mut gathered)) {
@@ -189,6 +196,7 @@ pub fn run(
         }
         stop.store(true, ::std::sync::atomic::Ordering::Release);
         wanted.stop();
+        drop(results);
     });
 }
 
@@ -278,5 +286,25 @@ mod shuttle_tests {
     #[test]
     fn shuttle_the_workers_read_each_archive_once_at_a_time_depth_first() {
         shuttle::check_dfs(two_workers_and_a_viewer, Some(20_000));
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_waits_for_the_viewer_when_all_slots_are_in_flight() {
+        let wanted = Wanted::default();
+        let paths: Vec<_> = (0..=IN_FLIGHT)
+            .map(|n| PathBuf::from(n.to_string()))
+            .collect();
+        wanted.set(paths.clone());
+        for path in &paths[..IN_FLIGHT] {
+            assert_eq!(wanted.next(Duration::ZERO).as_ref(), Some(path));
+        }
+        assert_eq!(wanted.next(Duration::ZERO), None);
+        wanted.done(&paths[0]);
+        assert_eq!(wanted.next(Duration::ZERO).as_ref(), paths.last());
     }
 }

@@ -166,6 +166,7 @@ fn stamp() -> Stamp {
         event_id: 42,
         device: 7,
         log_uuid: "uuid".into(),
+        mounts: Vec::new(),
         system: "kernel".into(),
         saved_at: 1_000_000,
     }
@@ -805,4 +806,53 @@ fn a_save_sweeps_the_directory() {
     settle(|| !older.exists());
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn root_disables_the_environment_selected_cache() {
+    assert!(!cache_allowed(0));
+    assert!(cache_allowed(501));
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_part_creation_is_exclusive() {
+    use std::os::unix::fs::symlink;
+
+    let temp = temp_dir("exclusive-part");
+    let victim = temp.join("existing");
+    let part = temp.join("part");
+    fs::write(&victim, b"keep").unwrap();
+    symlink(&victim, &part).unwrap();
+    assert_eq!(
+        open_private(&part).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn a_replaced_nested_volume_invalidates_the_saved_scan_stamp() {
+    let root = temp_dir("relocated-volume");
+    let key = key(&root);
+    let mut then = stamp();
+    then.mounts.push(MountStamp {
+        path: root.join("mounted"),
+        source: "/dev/disk7".into(),
+        kind: "apfs".into(),
+        identity: Some((7, "first-volume-log".into())),
+    });
+    let (decoded_key, saved, _) = decode_clear(&encode_clear(&key, &then)).unwrap();
+    assert_eq!(decoded_key, key);
+    assert_eq!(saved, then);
+    let mut now = then.clone();
+    now.event_id += 1;
+    assert!(saved.same_volumes(&now));
+    // A different filesystem can appear with the same mount path, device name and inode.
+    now.mounts[0].identity.as_mut().unwrap().1 = "replacement-volume-log".into();
+    assert!(!saved.same_volumes(&now));
+    now.mounts.clear();
+    assert!(!saved.same_volumes(&now));
+    fs::remove_dir_all(root).unwrap();
 }

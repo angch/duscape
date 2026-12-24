@@ -13,7 +13,7 @@
 //! By mount and not by `st_dev`, which a folder bound inside another on the same filesystem
 //! shares with it, and which differs on a btrfs subvolume that is no mount and is deleted with
 //! its folder.
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,12 +21,17 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::Tally;
+use super::{FileToDelete, Tally, changed, check_identity};
 
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+#[cfg(target_os = "linux")]
+const ANCESTOR: OFlags = DIRECTORY.difference(OFlags::RDONLY).union(OFlags::PATH);
+#[cfg(not(target_os = "linux"))]
+const ANCESTOR: OFlags = DIRECTORY;
 
 /// A directory being emptied. One descriptor, the listing's own, which entries are removed
 /// through too: with a second beside it a tree half as deep ran out of them (macOS allows a
@@ -124,21 +129,152 @@ fn without_firmlink(path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
-    let name = root
-        .file_name()
-        .ok_or_else(|| io::Error::other("cannot remove a filesystem root"))?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    root: PathBuf,
+    root_id: Location,
+    parent_id: Location,
+    entry: Entry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Location {
+    device: fs::Dev,
+    inode: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    location: Location,
+    kind: fs::FileType,
+    generation: Option<(i64, u32)>,
+}
+
+#[allow(clippy::unnecessary_cast)] // stat field widths differ between Unix targets.
+fn location(stat: &fs::Stat) -> Location {
+    Location {
+        device: stat.st_dev,
+        inode: stat.st_ino as u64,
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn entry(stat: &fs::Stat, dir: BorrowedFd<'_>, name: &OsStr) -> Entry {
+    Entry {
+        location: location(stat),
+        kind: fs::FileType::from_raw_mode(stat.st_mode as _),
+        generation: generation(stat, dir, name),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn generation(_: &fs::Stat, dir: BorrowedFd<'_>, name: &OsStr) -> Option<(i64, u32)> {
+    use fs::StatxFlags;
+    let stat = fs::statx(
+        dir,
+        name,
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::BTIME,
+    )
+    .ok()?;
+    (stat.stx_mask & StatxFlags::BTIME.bits() != 0)
+        .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec))
+}
+
+#[cfg(target_os = "macos")]
+fn generation(stat: &fs::Stat, _: BorrowedFd<'_>, _: &OsStr) -> Option<(i64, u32)> {
+    let time = (stat.st_birthtime, stat.st_birthtime_nsec as u32);
+    (time != (0, 0)).then_some(time)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn generation(_: &fs::Stat, _: BorrowedFd<'_>, _: &OsStr) -> Option<(i64, u32)> {
+    None
+}
+
+fn open_root(path: &Path) -> rustix::io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    match fs::openat2(
+        fs::CWD,
+        path,
+        ANCESTOR,
+        Mode::empty(),
+        fs::ResolveFlags::NO_SYMLINKS,
+    ) {
+        Err(Errno::NOSYS | Errno::PERM) => {}
+        opened => return opened,
+    }
+    let mut directory = fs::open("/", ANCESTOR, Mode::empty())?;
+    for component in path.components().skip(1) {
+        directory = fs::openat(&directory, component.as_os_str(), ANCESTOR, Mode::empty())?;
+    }
+    Ok(directory)
+}
+
+fn target(file: &FileToDelete) -> io::Result<(Identity, OwnedFd, &OsStr)> {
+    let (name, parents) = file.path_to_file.split_last().ok_or_else(changed)?;
+    let root = file.path_in_filesystem.canonicalize()?;
+    let mut parent = open_root(&root)?;
+    let root_id = location(&fs::fstat(&parent)?);
+    for name in parents {
+        parent = fs::openat(&parent, name.as_os_str(), ANCESTOR, Mode::empty())?;
+    }
+    let parent_id = location(&fs::fstat(&parent)?);
+    let entry = entry(
+        &fs::statat(&parent, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?,
+        parent.as_fd(),
+        name,
+    );
+    Ok((
+        Identity {
+            root,
+            root_id,
+            parent_id,
+            entry,
+        },
+        parent,
+        name,
+    ))
+}
+
+pub(super) fn identity(file: &FileToDelete) -> io::Result<Identity> {
+    target(file).map(|(identity, _, _)| identity)
+}
+
+pub(super) fn remove(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
+    let (current, parent, name) = target(file)?;
+    check_identity(file, &current)?;
+    if current.entry.kind == fs::FileType::Directory {
+        let path = current
+            .root
+            .join(file.path_to_file.iter().collect::<PathBuf>());
+        if let Ok(points) = crate::os::mounts::points() {
+            refuse_mounts(&path, &points)?;
+        }
+        walk(&parent, &path, tally, Some(&current.entry), &mut || {})
+    } else {
+        fs::unlinkat(&parent, name, AtFlags::empty())?;
+        tally.add(1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
     let above = root
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+        .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    // With no table to read, a mount is met when the walk comes to it: not entered all the
-    // same, but its siblings may be gone.
-    if let Ok(points) = crate::os::mounts::points() {
-        refuse_mounts(&above.canonicalize()?.join(name), &points)?;
-    }
-    let parent = fs::open(above, DIRECTORY, Mode::empty())?;
-    walk(&parent, root, tally, &mut || {})
+    let file = FileToDelete {
+        path_in_filesystem: above.to_path_buf(),
+        path_to_file: vec![root.file_name().unwrap_or_default().to_os_string()],
+        identity: None,
+        file_type: crate::tiles::FileType::Folder,
+        num_descendants: None,
+        size: 0,
+        sizes: crate::model::Sizes::ZERO,
+    };
+    remove(&file, tally)
 }
 
 /// Remove the folder at `root`, which is in `parent`, and everything in it.
@@ -146,11 +282,22 @@ fn walk(
     parent: &OwnedFd,
     root: &Path,
     tally: &Tally,
+    expected: Option<&Entry>,
     before_open: &mut impl FnMut(),
 ) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let name = CString::new(root.file_name().unwrap_or_default().as_bytes())?;
-    let mut stack = vec![open(parent.as_fd(), &name).map_err(|error| explained(error, root, &[]))?];
+    let first = open(parent.as_fd(), &name).map_err(|error| explained(error, root, &[]))?;
+    if let Some(expected) = expected
+        && entry(
+            &fs::fstat(first.entries.fd()?)?,
+            first.entries.fd()?,
+            OsStr::new("."),
+        ) != *expected
+    {
+        return Err(changed());
+    }
+    let mut stack = vec![first];
     while let Some(frame) = stack.last_mut() {
         if tally.stopped() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
@@ -189,6 +336,11 @@ fn walk(
                 Some(frame) => frame.entries.fd()?,
                 None => parent.as_fd(),
             };
+            let held = fs::fstat(done.entries.fd()?)?;
+            let named = fs::statat(above, done.name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            if location(&held) != location(&named) {
+                return Err(changed());
+            }
             fs::unlinkat(above, &done.name, AtFlags::REMOVEDIR)?;
             tally.add(1);
         }
@@ -234,6 +386,7 @@ mod tests {
             &parent,
             &root.join("selected"),
             &Tally::default(),
+            None,
             &mut || {
                 std::fs::rename(root.join("selected/child"), root.join("moved")).unwrap();
                 std::os::unix::fs::symlink(root.join("outside"), root.join("selected/child"))
@@ -365,7 +518,8 @@ mod tests {
             run("umount", &[target]);
 
             let parent = fs::open(&root, DIRECTORY, Mode::empty()).unwrap();
-            let error = walk(&parent, &folder, &Tally::default(), &mut || mount()).unwrap_err();
+            let error =
+                walk(&parent, &folder, &Tally::default(), None, &mut || mount()).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::CrossesDevices, "{error}");
             assert!(error.to_string().contains(target), "{error}");
             assert!(at.join("keep").exists());
@@ -402,10 +556,12 @@ mod tests {
     /// level overran. The limit is the process's, so a process of its own does it.
     #[test]
     fn a_deep_folder_takes_one_descriptor_a_level() {
+        let (_, module) = module_path!().split_once("::").unwrap();
         let output = std::process::Command::new("sh")
             .args(["-c", "ulimit -n 100 && exec \"$0\" \"$@\""])
             .arg(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "delete::unix::tests::deep_folder"])
+            .args(["--ignored", "--exact"])
+            .arg(format!("{module}::deep_folder"))
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&output.stdout);

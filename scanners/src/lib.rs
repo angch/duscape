@@ -325,9 +325,14 @@ fn walker_words(root: &Path, options: ScanOptions) -> String {
         let key = cache::Key::new(root, options);
         let saved = match options.cache {
             Cache::Off => None,
-            Cache::Saved | Cache::CatchUp => {
-                cache::directory().map(|dir| (cache::peek(&dir, &key), dir))
-            }
+            Cache::Saved | Cache::CatchUp => cache::directory()
+                .and_then(|dir| macos_stamp(root).map(|now| (dir, now)))
+                .map(|(dir, now)| {
+                    (
+                        cache::peek(&dir, &key).filter(|then| then.same_volumes(&now)),
+                        dir,
+                    )
+                }),
         };
         match saved {
             Some((Some(stamp), dir)) => format!(
@@ -509,6 +514,7 @@ fn macos_stamp(root: &Path) -> Option<cache::Stamp> {
         event_id: fsevents::current_event_id()?,
         device,
         log_uuid: fsevents::log_uuid(device)?,
+        mounts: macos_mount_stamp(root)?,
         system: fsevents::system_version(),
         saved_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -516,25 +522,57 @@ fn macos_stamp(root: &Path) -> Option<cache::Stamp> {
     })
 }
 
-/// Whether the log since `then` can still say what changed: the same device, the same log,
-/// the same system.
+/// Identify the nested mounts in both the presented and firmlink-expanded paths. A
+/// local volume without a verifiable identity requires a fresh scan. Network and pseudo
+/// filesystems still participate in topology checks, without opening their mount paths.
 #[cfg(target_os = "macos")]
-fn stamp_holds(then: &cache::Stamp, now: &cache::Stamp) -> bool {
-    then.device == now.device && then.log_uuid == now.log_uuid && then.system == now.system
+fn macos_mount_stamp(root: &Path) -> Option<Vec<cache::MountStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let mounts = libduscape::os::mounts::mac_mounts();
+    if mounts.is_empty() {
+        return None;
+    }
+    let real_root = disk_image::real_path(root);
+    let mut stamps = Vec::new();
+    for mount in mounts {
+        let below = mount.on != root && mount.on.starts_with(root)
+            || real_root
+                .as_ref()
+                .is_some_and(|real| mount.on != *real && mount.on.starts_with(real));
+        if !below || real_root.as_ref().is_some_and(|real| mount.on == *real) {
+            continue;
+        }
+        let pseudo = matches!(mount.kind.to_str(), Some("autofs" | "devfs" | "fdesc"));
+        let identity = if mount.local && !pseudo {
+            let device = std::fs::metadata(&mount.on).ok()?.dev();
+            Some((device, fsevents::log_uuid(device)?))
+        } else {
+            None
+        };
+        stamps.push(cache::MountStamp {
+            path: mount.on,
+            source: mount.from,
+            kind: mount.kind,
+            identity,
+        });
+    }
+    stamps.sort_unstable();
+    Some(stamps)
 }
 
 /// The saved scan for `key` as it is, streamed, if its stamp holds.
 #[cfg(target_os = "macos")]
 fn macos_saved(dir: &Path, key: &cache::Key, now: &cache::Stamp) -> Option<cache::SavedStream> {
     let then = cache::peek(dir, key)?;
-    if !stamp_holds(&then, now) {
+    if !then.same_volumes(now) {
         return None;
     }
     let note = format!(
         "read as saved {}; being brought up to date",
         cache::age_words_ago(then.saved_at)
     );
-    cache::SavedStream::open(dir, key, note).ok()
+    let saved = cache::SavedStream::open(dir, key, note).ok()?;
+    (saved.stamp == then).then_some(saved)
 }
 
 /// The saved scan for `key` brought up to date, if there is one and the log since it can be
@@ -553,7 +591,7 @@ fn macos_cached<'a>(
     let timing = std::env::var_os("DUSCAPE_CACHE_TIMES").is_some();
     let started = std::time::Instant::now();
     let then = cache::peek(dir, key)?;
-    if !stamp_holds(&then, now) {
+    if !then.same_volumes(now) {
         return None;
     }
     let (saved, replay) = std::thread::scope(|scope| {
@@ -575,6 +613,9 @@ fn macos_cached<'a>(
         (saved, replay.join().ok())
     });
     let saved = saved.ok()?;
+    if saved.header.stamp != then {
+        return None;
+    }
     let fsevents::Replay::Changes(changes) = replay? else {
         return None;
     };

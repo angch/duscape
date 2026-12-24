@@ -15,7 +15,7 @@
 
 use ::std::ffi::{OsStr, OsString};
 use ::std::fs::File;
-use ::std::io::{self, Read, Seek, SeekFrom};
+use ::std::io::{self, BufReader, Read, Seek, SeekFrom};
 use ::std::path::{Path, PathBuf};
 
 /// The extensions of the archives shown as folders: zip and the package formats built on it.
@@ -25,8 +25,8 @@ pub const EXTENSIONS: [&str; 17] = [
     "snupkg", "vsix", "xpi", "appx", "msix",
 ];
 
-/// An index larger than this is not read: a central directory is about 80 bytes an entry, so
-/// this is millions of entries, and reading one costs the memory it takes.
+/// An index larger than this is not read. The directory streams in record order, and
+/// separate name and component budgets bound what is retained.
 const MAX_DIRECTORY: u64 = 256 * 1024 * 1024;
 /// At most this many entries of one archive are listed; the rest are left out of its folder.
 pub const MAX_MEMBERS: usize = 1_000_000;
@@ -36,6 +36,10 @@ pub const MAX_MEMBERS: usize = 1_000_000;
 /// window's thread (2026-12-23). No archive meant to be unpacked comes near it: Linux takes no
 /// path over 4096 bytes, which is 256 names of 15.
 pub const MAX_DEPTH: usize = 256;
+// Each component can become a distinct tree node. Charge shared prefixes too, so the
+// budget is enforceable before building a tree or deduplicating names.
+pub const MAX_COMPONENTS: usize = 128 * 1024;
+const MAX_NAME_BYTES: usize = 16 * 1024 * 1024;
 
 const END: u32 = 0x0605_4b50;
 const ZIP64_LOCATOR: u32 = 0x0706_4b50;
@@ -111,8 +115,7 @@ impl Member {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
     pub members: Vec<Member>,
-    /// Not all of it is listed: only the first [`MAX_MEMBERS`] entries, and none deeper than
-    /// [`MAX_DEPTH`].
+    /// Some entries were omitted due to the count, depth, or total name budgets.
     pub truncated: bool,
 }
 
@@ -193,63 +196,110 @@ fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
 
 /// Read the index of the archive at `path`: every entry, with its sizes.
 pub fn read_index(path: &Path) -> io::Result<Index> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let (offset, size, entries, shift) = directory(&mut file, len)?;
-    let bytes = read_at(&mut file, offset, size as usize)?;
-    parse_index(&bytes, entries, shift, MAX_MEMBERS)
+    index_from(&mut crate::os::open_regular(path)?)
 }
 
+fn index_from(file: &mut File) -> io::Result<Index> {
+    let len = file.metadata()?.len();
+    let (offset, size, entries, shift) = directory(file, len)?;
+    file.seek(SeekFrom::Start(offset))?;
+    parse_directory(
+        BufReader::new(file.take(size)),
+        size,
+        entries,
+        shift,
+        MAX_MEMBERS,
+    )
+}
+
+#[cfg(test)]
 fn parse_index(bytes: &[u8], entries: u64, shift: u64, limit: usize) -> io::Result<Index> {
+    parse_directory(bytes, bytes.len() as u64, entries, shift, limit)
+}
+
+fn parse_directory(
+    reader: impl Read,
+    size: u64,
+    entries: u64,
+    shift: u64,
+    limit: usize,
+) -> io::Result<Index> {
+    let mut reader = reader.take(size);
     let mut index = Index::default();
-    let mut at = 0usize;
-    let mut seen = 0u64;
-    while seen < entries.min(limit as u64) {
-        if bytes.get(at..at + 46).is_none() || u32_at(bytes, at) != Some(CENTRAL) {
+    let mut header_bytes = [0; 46];
+    let mut fields = Vec::new();
+    let mut components = 0;
+    let mut name_bytes = 0;
+    for _ in 0..entries.min(limit as u64) {
+        reader
+            .read_exact(&mut header_bytes)
+            .map_err(|_| invalid("truncated zip index entry"))?;
+        if u32_at(&header_bytes, 0) != Some(CENTRAL) {
             return Err(invalid("missing or malformed zip index entry"));
         }
-        let field = |offset: usize| u16_at(bytes, at + offset).unwrap_or(0);
+        let field = |offset| u16_at(&header_bytes, offset).unwrap_or(0);
         let flags = field(8);
         let method = field(10);
-        let mut compressed = u64::from(u32_at(bytes, at + 20).unwrap_or(0));
-        let mut uncompressed = u64::from(u32_at(bytes, at + 24).unwrap_or(0));
+        let mut compressed = u64::from(u32_at(&header_bytes, 20).unwrap_or(0));
+        let mut uncompressed = u64::from(u32_at(&header_bytes, 24).unwrap_or(0));
         let (name_len, extra_len, comment_len) =
             (field(28) as usize, field(30) as usize, field(32) as usize);
-        let mut header = u64::from(u32_at(bytes, at + 42).unwrap_or(0));
-        let name_at = at + 46;
-        let end = name_at + name_len + extra_len + comment_len;
-        if end > bytes.len() {
-            return Err(invalid("truncated zip index entry"));
-        }
-        let name = &bytes[name_at..name_at + name_len];
-        let extra = &bytes[name_at + name_len..name_at + name_len + extra_len];
-        zip64_sizes(extra, &mut uncompressed, &mut compressed, &mut header)?;
+        let mut header = u64::from(u32_at(&header_bytes, 42).unwrap_or(0));
+        fields.resize(name_len + extra_len + comment_len, 0);
+        reader
+            .read_exact(&mut fields)
+            .map_err(|_| invalid("truncated zip index entry"))?;
+        let (name, rest) = fields.split_at(name_len);
+        zip64_sizes(
+            &rest[..extra_len],
+            &mut uncompressed,
+            &mut compressed,
+            &mut header,
+        )?;
         let text = name_text(name, flags & 0x0800 != 0);
         let is_dir = text.ends_with('/') || text.ends_with('\\');
-        match member_path(&text) {
-            Some(path) if path.len() > MAX_DEPTH => index.truncated = true,
-            Some(path) => index.members.push(Member {
-                path,
-                compressed,
-                uncompressed,
-                method,
-                encrypted: flags & 1 != 0,
-                is_dir,
-                header: header.saturating_add(shift),
-            }),
-            None => {}
+        if text
+            .split(['/', '\\'])
+            .filter(|part| !matches!(*part, "" | "."))
+            .take(MAX_DEPTH + 1)
+            .count()
+            > MAX_DEPTH
+        {
+            index.truncated = true;
+            continue;
         }
-        at = name_at + name_len + extra_len + comment_len;
-        seen += 1;
+        let Some(path) = member_path(&text) else {
+            continue;
+        };
+        components += path.len();
+        name_bytes += text.len();
+        if components > MAX_COMPONENTS || name_bytes > MAX_NAME_BYTES {
+            index.truncated = true;
+            return Ok(index);
+        }
+        index.members.push(Member {
+            path,
+            compressed,
+            uncompressed,
+            method,
+            encrypted: flags & 1 != 0,
+            is_dir,
+            header: header.saturating_add(shift),
+        });
     }
-    // An optional central-directory digital signature may follow the declared entries.
-    // Anything else means the entry count or record lengths disagree with the directory.
-    if seen < entries {
+    // A central-directory digital signature, if present, consumes all remaining bytes.
+    if entries > limit as u64 {
         index.truncated = true;
-    } else if at != bytes.len() {
-        let signature = u32_at(bytes, at) == Some(0x0505_4b50)
-            && u16_at(bytes, at + 4).is_some_and(|len| at + 6 + usize::from(len) == bytes.len());
-        if !signature {
+    } else if reader.limit() != 0 {
+        let mut signature = [0; 6];
+        reader
+            .read_exact(&mut signature)
+            .map_err(|_| invalid("zip index entry count or size mismatch"))?;
+        let length = u64::from(u16_at(&signature, 4).unwrap_or(0));
+        if u32_at(&signature, 0) != Some(0x0505_4b50)
+            || length != reader.limit()
+            || io::copy(&mut reader, &mut io::sink())? != length
+        {
             return Err(invalid("zip index entry count or size mismatch"));
         }
     }
@@ -430,7 +480,8 @@ fn read_member_capped(
     limit: u64,
     max_uncompressed: Option<u64>,
 ) -> io::Result<(Vec<u8>, Member)> {
-    let index = read_index(archive)?;
+    let mut file = crate::os::open_regular(archive)?;
+    let index = index_from(&mut file)?;
     let wanted: Vec<String> = inner
         .iter()
         .map(|name| name.to_string_lossy().into_owned())
@@ -451,7 +502,6 @@ fn read_member_capped(
     if member.encrypted {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "encrypted"));
     }
-    let mut file = File::open(archive)?;
     let local = read_at(&mut file, member.header, 30)?;
     if u32_at(&local, 0) != Some(LOCAL) {
         return Err(invalid("no entry where the index says"));

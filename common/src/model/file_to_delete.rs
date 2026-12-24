@@ -14,6 +14,9 @@ pub struct FileToDelete {
     pub size: u128,
     /// Both of its sizes, for what deleting it frees.
     pub sizes: Sizes,
+    /// Identity captured before the viewer presents its confirmation. Direct callers can
+    /// leave this empty to request deletion of the entry currently at the supplied path.
+    pub identity: Option<Result<crate::delete::Identity, std::io::ErrorKind>>,
 }
 
 impl FileToDelete {
@@ -27,14 +30,17 @@ impl FileToDelete {
             .map_or_default(FileOrFolder::sizes);
         let mut path_to_file = tree.current_folder_names.clone();
         path_to_file.extend(relative.iter().cloned());
-        Self {
+        let mut target = Self {
             path_in_filesystem: tree.path_in_filesystem.clone(),
             path_to_file,
             file_type: entry.file_type,
             num_descendants: entry.descendants,
             size: entry.size,
             sizes,
-        }
+            identity: None,
+        };
+        target.identity = Some(crate::delete::identity(&target).map_err(|error| error.kind()));
+        target
     }
 
     pub fn full_path(&self) -> PathBuf {

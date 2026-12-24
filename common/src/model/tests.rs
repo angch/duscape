@@ -56,6 +56,7 @@ fn file_tree_delete_path() {
     assert_eq!(tree.get_total_descendants(), 1);
 
     let to_delete = crate::FileToDelete {
+        identity: None,
         path_in_filesystem: dir.clone(),
         path_to_file: vec!["gone.txt".into()],
         file_type: crate::tiles::FileType::File,
@@ -1089,6 +1090,7 @@ fn a_whole_rescan_does_not_count_earlier_frees_against_the_volume_again() {
     let mut tree = tree_of(&[("big", 1000), ("small", 10)]);
     tree.volume_used = Some(1010);
     tree.delete_file(&crate::FileToDelete {
+        identity: None,
         path_in_filesystem: tree.path_in_filesystem.clone(),
         path_to_file: vec![OsString::from("big")],
         file_type: crate::tiles::FileType::File,

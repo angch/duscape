@@ -6,7 +6,6 @@
 //! instead, and shows the [`Tally`] it keeps: a folder of thousands of files takes seconds.
 
 use ::std::ffi::OsStr;
-use ::std::fs;
 use ::std::io;
 use ::std::path::{Component, Path};
 use ::std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -90,7 +89,7 @@ fn in_snapshot(file: &FileToDelete) -> bool {
     file.path_to_file
         .first()
         .is_some_and(|name| name == crate::snapshots::FOLDER)
-        && fs::symlink_metadata(file.full_path()).is_err()
+        && ::std::fs::symlink_metadata(file.full_path()).is_err()
 }
 
 /// What a delete under way has done, for whoever shows it, and a way to stop it: shared between
@@ -140,274 +139,67 @@ pub fn remove_counting(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
     if let Some(why) = refused(::std::slice::from_ref(file)) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     }
-    let path = file.full_path();
-    let file_type = fs::symlink_metadata(&path)?.file_type();
-    if file_type.is_dir() {
-        remove_tree(&path, tally)
-    } else {
-        remove_entry(&path, file_type)?;
-        tally.add(1);
-        Ok(())
+    if tally.stopped() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
     }
+    platform::remove(file, tally)
 }
 
 #[cfg(unix)]
-mod unix;
-
-#[cfg(unix)]
-fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
-    unix::remove_tree(root, tally)
-}
-
-/// Everything in the folder at `root`, and then the folder. A walk of our own, not
-/// `fs::remove_dir_all`, which says nothing until it is done: deleting a package cache's
-/// thousands of files froze the window with no word of how far it had got. Depth first with a
-/// stack, not recursion, so a deep tree cannot overflow the thread's stack; Windows keeps
-/// the ancestors open without write/delete sharing to prevent replacement while traversing.
-/// Each folder is listed once, its subfolders pushed above it, and removed when it comes back round. The
-/// first failure ends it, as `remove_dir_all`'s did. Before the directory locks, measured on
-/// Windows (2026-10-05, NTFS, 20 folders of 1000 files): 2.9 s against 3.0 s for
-/// `remove_dir_all`. The locking path still needs a native Windows measurement.
-#[cfg(not(unix))]
-fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
-    let stopped = || io::Error::new(io::ErrorKind::Interrupted, "stopped");
-    #[cfg(windows)]
-    let _ancestors = lock_ancestors(root)?;
-    let mut stack = vec![(root.to_path_buf(), None)];
-    while let Some((folder, locked)) = stack.pop() {
-        if tally.stopped() {
-            return Err(stopped());
-        }
-        if let Some(locked) = locked {
-            drop(locked);
-            remove_folder(&folder)?;
-            tally.add(1);
-            continue;
-        }
-        let locked = lock_directory(&folder)?;
-        stack.push((folder.clone(), Some(locked)));
-        for entry in fs::read_dir(&folder)? {
-            if tally.stopped() {
-                return Err(stopped());
-            }
-            let entry = entry?;
-            // Not followed: a link or junction is an entry of its own, removed itself.
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                stack.push((entry.path(), None));
-            } else {
-                remove_entry(&entry.path(), file_type)?;
-                tally.add(1);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Hold every path ancestor against renames while the path-based Windows APIs use it. One this
-/// user may not list is held by its attributes alone, as every one was before 2026-12-23: a
-/// folder below one can still be theirs to delete, and an open directory inside an ancestor
-/// keeps NTFS from renaming it anyway.
-#[cfg(windows)]
-fn lock_ancestors(root: &Path) -> io::Result<Vec<fs::File>> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-    let absolute = ::std::path::absolute(root)?;
-    let mut paths: Vec<_> = absolute.ancestors().skip(1).collect();
-    paths.reverse();
-    paths
-        .into_iter()
-        .map(|path| match lock_directory(path) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                hold_directory(path, FILE_READ_ATTRIBUTES)
-            }
-            held => held,
-        })
-        .collect()
-}
-
-/// Hold the directory at `path` against being renamed, replaced or turned into a link.
-///
-/// Opened to be listed: Windows keeps to a handle's sharing only where it asked to read, write
-/// or delete, and one opened for the attributes alone holds nothing.
-#[cfg(windows)]
-fn lock_directory(path: &Path) -> io::Result<fs::File> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
-    hold_directory(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-}
+#[path = "delete/unix.rs"]
+mod platform;
 
 #[cfg(windows)]
-fn hold_directory(path: &Path, access: u32) -> io::Result<fs::File> {
-    use ::std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ,
-    };
-    // No FILE_SHARE_DELETE: a directory held by this handle cannot be renamed or replaced.
-    // No FILE_SHARE_WRITE either: the directory cannot be turned into a reparse point.
-    // Inspect the opened handle, not a separate path stat, before allowing traversal.
-    let handle = fs::OpenOptions::new()
-        .access_mode(access)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let meta = handle.metadata()?;
-    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other("directory changed or is a reparse point"));
-    }
-    Ok(handle)
-}
+#[path = "delete/windows.rs"]
+mod platform;
 
 #[cfg(not(any(unix, windows)))]
-fn lock_directory(_path: &Path) -> io::Result<fs::File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "safe recursive deletion is unavailable",
-    ))
-}
+mod platform {
+    use super::{FileToDelete, Tally, io};
 
-/// One entry that is no folder to walk: a file, or a link of any kind.
-fn remove_entry(path: &Path, file_type: fs::FileType) -> io::Result<()> {
-    if is_directory_link(file_type) {
-        // A junction or directory symlink is not a directory to `symlink_metadata`, but Windows
-        // will only remove it as one. `remove_dir` takes the link and never follows it.
-        writable_and_again(path, |path| fs::remove_dir(path))
-    } else {
-        writable_and_again(path, |path| fs::remove_file(path))
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Identity;
+
+    pub(super) fn identity(_: &FileToDelete) -> io::Result<Identity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn remove(_: &FileToDelete, _: &Tally) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
-/// An emptied folder. On Windows a folder whose last file was just deleted can still say it is
-/// not empty for a moment, while something that had the file open (an indexer, an antivirus
-/// scanner) lets go of it; `remove_dir_all` tries again for that, so this does too, briefly.
-#[cfg(not(unix))]
-fn remove_folder(path: &Path) -> io::Result<()> {
-    const TRIES: u32 = 5;
-    let mut tries = 0;
-    loop {
-        match writable_and_again(path, |path| fs::remove_dir(path)) {
-            Err(error)
-                if cfg!(windows)
-                    && error.kind() == io::ErrorKind::DirectoryNotEmpty
-                    && tries < TRIES =>
-            {
-                tries += 1;
-                ::std::thread::sleep(::std::time::Duration::from_millis(5 << tries));
-            }
-            done => return done,
-        }
+pub use platform::Identity;
+
+/// Identify a deletion target before asking for confirmation.
+pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
+    if let Some(why) = misnamed(file) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    platform::identity(file)
+}
+
+/// Revalidate a confirmation before handing its pathname to an operating system Trash API.
+pub fn verify_target(file: &FileToDelete) -> io::Result<()> {
+    if let Some(why) = refused(::std::slice::from_ref(file)) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
+    check_identity(file, &identity(file)?)
+}
+
+fn check_identity(file: &FileToDelete, current: &Identity) -> io::Result<()> {
+    match &file.identity {
+        Some(Ok(confirmed)) if confirmed != current => Err(changed()),
+        Some(Err(kind)) => Err(io::Error::new(
+            *kind,
+            "could not identify the selected entry",
+        )),
+        _ => Ok(()),
     }
 }
 
-/// `remove(path)`, and if Windows refuses it for being read-only, deleted ignoring the
-/// attribute. Git's objects and package caches hold read-only files, and `remove_dir_all`
-/// deletes them regardless, so a delete of ours must too. Elsewhere the attribute is no bar:
-/// removing an entry needs its folder writable, not it.
-fn writable_and_again(path: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
-    match remove(path) {
-        Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied => {
-            let Ok(metadata) = fs::symlink_metadata(path) else {
-                return Err(error);
-            };
-            if !metadata.permissions().readonly() {
-                return Err(error);
-            }
-            // The fallback's own error — "not empty yet", for a read-only folder, is what
-            // `remove_folder` retries — unless it is the same refusal again.
-            read_only_removed(path, metadata.permissions(), remove).map_err(|fallback| {
-                if fallback.kind() == io::ErrorKind::PermissionDenied {
-                    error
-                } else {
-                    fallback
-                }
-            })
-        }
-        done => done,
-    }
-}
-
-/// A read-only entry deleted as `remove_dir_all` deletes one: asking Windows to ignore the
-/// attribute (`FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`), which changes nothing on the
-/// file. Clearing the attribute first, as this did until 2026-10-05, cleared it on every hard
-/// link of the file — a `git clone --local`'s objects are links of the original's — and left it
-/// cleared where the delete then failed. Where the flag is refused (FAT, which has no hard
-/// links, or a Windows before 10 1809), the attribute is cleared, and put back on a failure.
-#[cfg(windows)]
-fn read_only_removed(
-    path: &Path,
-    permissions: fs::Permissions,
-    remove: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    if ignoring_read_only(path).is_ok() {
-        return Ok(());
-    }
-    let mut writable = permissions.clone();
-    // Windows alone, where it clears the read-only attribute and nothing else.
-    #[allow(clippy::permissions_set_readonly_false)]
-    writable.set_readonly(false);
-    fs::set_permissions(path, writable)?;
-    remove(path).inspect_err(|_| {
-        let _ = fs::set_permissions(path, permissions);
-    })
-}
-
-#[cfg(not(windows))]
-fn read_only_removed(
-    _path: &Path,
-    _permissions: fs::Permissions,
-    _remove: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::PermissionDenied))
-}
-
-/// Delete `path` — a file, a link, or an empty folder — with POSIX semantics, the read-only
-/// attribute ignored: through a handle opened for delete, never following a reparse point.
-#[cfg(windows)]
-fn ignoring_read_only(path: &Path) -> io::Result<()> {
-    use ::std::os::windows::fs::OpenOptionsExt;
-    use ::std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx, SetFileInformationByHandle,
-    };
-    let handle = fs::OpenOptions::new()
-        .access_mode(DELETE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let info = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE
-            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    };
-    // SAFETY: the handle is open for delete for the call; `info` is the struct the class names,
-    // alive for the call, and its size is passed.
-    let done = unsafe {
-        SetFileInformationByHandle(
-            handle.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const info).cast(),
-            ::std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    };
-    if done == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn is_directory_link(file_type: fs::FileType) -> bool {
-    use ::std::os::windows::fs::FileTypeExt;
-    file_type.is_symlink_dir()
-}
-
-/// Elsewhere a symbolic link is removed like a file, whatever it points to.
-#[cfg(not(windows))]
-fn is_directory_link(_file_type: fs::FileType) -> bool {
-    false
+fn changed() -> io::Error {
+    io::Error::other("the selected entry or its location changed; rescan and select it again")
 }
 
 #[cfg(test)]
@@ -424,6 +216,7 @@ mod tests {
 
     fn to_delete(root: PathBuf, path: &[&str], file_type: FileType) -> FileToDelete {
         FileToDelete {
+            identity: None,
             path_in_filesystem: root,
             path_to_file: path.iter().map(OsString::from).collect(),
             file_type,
@@ -431,6 +224,46 @@ mod tests {
             size: 0,
             sizes: Sizes::ZERO,
         }
+    }
+
+    #[test]
+    fn a_replacement_after_confirmation_is_left_in_place() {
+        let root =
+            ::std::env::temp_dir().join(format!("duscape-replaced-entry-{}", ::std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("selected"), b"selected").unwrap();
+        let mut target = to_delete(root.clone(), &["selected"], FileType::File);
+        target.identity = Some(super::identity(&target).map_err(|error| error.kind()));
+        assert!(target.identity.as_ref().unwrap().is_ok());
+        fs::rename(root.join("selected"), root.join("original")).unwrap();
+        fs::write(root.join("selected"), b"replacement").unwrap();
+
+        let tally = Tally::default();
+        assert!(remove_counting(&target, &tally).is_err());
+        assert_eq!(tally.removed(), 0);
+        assert_eq!(fs::read(root.join("selected")).unwrap(), b"replacement");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_replacing_an_intermediate_directory_is_refused() {
+        let root = ::std::env::temp_dir()
+            .join(format!("duscape-replaced-parent-{}", ::std::process::id()));
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(root.join("other/b")).unwrap();
+        fs::write(root.join("a/b/file"), b"selected").unwrap();
+        fs::write(root.join("other/b/file"), b"keep").unwrap();
+        let mut target = to_delete(root.clone(), &["a", "b", "file"], FileType::File);
+        target.identity = Some(super::identity(&target).map_err(|error| error.kind()));
+        assert!(target.identity.as_ref().unwrap().is_ok());
+        fs::rename(root.join("a"), root.join("original")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("a")).unwrap();
+
+        assert!(remove(&target).is_err());
+        assert_eq!(fs::read(root.join("other/b/file")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -685,12 +518,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("duscape-delete-lock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("child")).unwrap();
-        let held = super::lock_directory(&root.join("child")).unwrap();
+        let held = super::platform::lock_directory(&root.join("child")).unwrap();
         assert!(fs::rename(root.join("child"), root.join("moved")).is_err());
         drop(held);
         fs::rename(root.join("child"), root.join("moved")).unwrap();
         if std::os::windows::fs::symlink_dir(root.join("moved"), root.join("child")).is_ok() {
-            assert!(super::lock_directory(&root.join("child")).is_err());
+            assert!(super::platform::lock_directory(&root.join("child")).is_err());
         } // Symlink creation needs Developer Mode or elevation; the locking assertion ran above.
         fs::remove_dir_all(root).unwrap();
     }

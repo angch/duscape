@@ -404,3 +404,39 @@ fn an_entry_nested_past_the_depth_limit_is_left_out_and_said() {
     assert!(super::parse_index(&bytes[central..end + 4], 1, 0, 2).is_err());
     ::std::fs::remove_dir_all(dir).expect("clean up");
 }
+
+#[test]
+fn the_total_path_component_budget_truncates_the_index() {
+    let dir = temp("component_budget");
+    let archive = dir.join("many.zip");
+    let name = "d/".repeat(super::MAX_DEPTH - 1) + "file";
+    let count = super::MAX_COMPONENTS / super::MAX_DEPTH;
+    let entries: Vec<_> = (0..=count).map(|_| entry(&name, b"", false)).collect();
+    ::std::fs::write(&archive, zip(b"", &entries, b"", false)).unwrap();
+
+    let index = read_index(&archive).unwrap();
+    assert!(index.truncated);
+    assert_eq!(index.members.len(), count);
+    ::std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_archive_reader_refuses_a_named_pipe() {
+    let dir = temp("named_pipe");
+    let pipe = dir.join("pipe.zip");
+    assert!(
+        ::std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert_eq!(
+        read_index(&pipe).unwrap_err().kind(),
+        ::std::io::ErrorKind::InvalidInput
+    );
+    assert!(read_member(&pipe, &["file".into()], 64).is_err());
+    ::std::fs::remove_dir_all(dir).unwrap();
+}

@@ -37,6 +37,55 @@ fn folder_made<'a>(folder: &'a mut Folder, path: &[String]) -> &'a mut Folder {
     })
 }
 
+/// A ZIP subtree prepared off the drawing thread, ready to install in the model.
+#[derive(Debug)]
+pub struct ArchiveContents(Box<Folder>);
+
+impl ArchiveContents {
+    #[must_use]
+    pub fn new(members: &[crate::archive::Member]) -> Self {
+        // A zip can name `a` a file and also hold `a/b`, or name one entry twice: a file where a
+        // folder is would end the build (a file in the middle of a path), and a name twice would
+        // count twice. The first of a name is kept, and a file where a folder is is left out.
+        //
+        // So every folder is made first, and a file is placed only where nothing is yet. Folders
+        // on the way are not counted, only those the index lists, each once. All of it is linear
+        // in the paths' length: a set of every folder's path hashed each of a path's prefixes
+        // whole, and one entry 32,700 folders deep took 10.8 s on the drawing thread.
+        let mut inside = Folder::default();
+        for member in members.iter().filter(|member| !member.path.is_empty()) {
+            let depth = member.path.len() - usize::from(!member.is_dir);
+            folder_made(&mut inside, &member.path[..depth]);
+        }
+        let mut listed: HashSet<&[String]> = HashSet::new();
+        for member in members.iter().filter(|member| !member.path.is_empty()) {
+            let new = match member.path.split_last() {
+                Some((name, folders)) if !member.is_dir => !folder_made(&mut inside, folders)
+                    .contents
+                    .contains_key(name.as_ref()),
+                _ => listed.insert(&member.path),
+            };
+            if !new {
+                continue;
+            }
+            let meta = if member.is_dir {
+                EntryMeta {
+                    is_dir: true,
+                    ..EntryMeta::default()
+                }
+            } else {
+                EntryMeta {
+                    size: member.compressed,
+                    apparent: member.compressed,
+                    ..EntryMeta::default()
+                }
+            };
+            inside.add_entry(meta, member.path.iter());
+        }
+        Self(Box::new(inside))
+    }
+}
+
 /// Shared-block sightings a tree has put off charging: one entry per directory that held any,
 /// with the directory's ledger id, and each file's size on disk (which the ledger identifies
 /// files by) and both of its sizes (which are taken back).
@@ -477,62 +526,31 @@ impl FileTree {
     /// is no longer a file (gone, or expanded already) is left alone. Returns whether the tree
     /// changed.
     pub fn expand_archive(&mut self, relative: &Path, members: &[crate::archive::Member]) -> bool {
+        self.install_archive(relative, ArchiveContents::new(members))
+    }
+
+    /// Install a subtree prepared by the archive worker. Keep the live file's sizes.
+    pub fn install_archive(&mut self, relative: &Path, contents: ArchiveContents) -> bool {
         let names: Vec<OsString> = relative
             .components()
             .map(|c| c.as_os_str().to_os_string())
             .collect();
         let Some((name, parents)) = names.split_last() else {
+            crate::model::drop_later(contents);
             return false;
         };
         let Some(parent) = self.base_folder.folder_at_mut(parents) else {
+            crate::model::drop_later(contents);
             return false;
         };
         let Some(entry @ FileOrFolder::File(_)) = parent.contents.get_mut(name) else {
+            crate::model::drop_later(contents);
             return false;
         };
-        let sizes = entry.sizes();
-        // A zip can name `a` a file and also hold `a/b`, or name one entry twice: a file where a
-        // folder is would end the build (a file in the middle of a path), and a name twice would
-        // count twice. The first of a name is kept, and a file where a folder is is left out.
-        //
-        // So every folder is made first, and a file is placed only where nothing is yet. Folders
-        // on the way are not counted, only those the index lists, each once. All of it is linear
-        // in the paths' length: a set of every folder's path hashed each of a path's prefixes
-        // whole, and one entry 32,700 folders deep took 10.8 s on the drawing thread.
-        let mut inside = Folder::default();
-        for member in members {
-            let depth = member.path.len() - usize::from(!member.is_dir);
-            folder_made(&mut inside, &member.path[..depth]);
-        }
-        let mut listed: HashSet<&[String]> = HashSet::new();
-        for member in members {
-            let new = match member.path.split_last() {
-                Some((name, folders)) if !member.is_dir => !folder_made(&mut inside, folders)
-                    .contents
-                    .contains_key(name.as_ref()),
-                _ => listed.insert(&member.path),
-            };
-            if !new {
-                continue;
-            }
-            let meta = if member.is_dir {
-                EntryMeta {
-                    is_dir: true,
-                    ..EntryMeta::default()
-                }
-            } else {
-                EntryMeta {
-                    size: member.compressed,
-                    apparent: member.compressed,
-                    ..EntryMeta::default()
-                }
-            };
-            inside.add_entry(meta, member.path.iter());
-        }
-        inside.sizes = sizes;
+        let ArchiveContents(mut inside) = contents;
+        inside.sizes = entry.sizes();
         let added = inside.num_descendants;
-        *entry = FileOrFolder::Folder(Box::new(inside));
-        // The count runs up the path; the sizes are the file's, as they were.
+        *entry = FileOrFolder::Folder(inside);
         self.base_folder
             .change_along(parents, |folder| folder.num_descendants += added);
         true

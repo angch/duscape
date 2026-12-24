@@ -208,8 +208,7 @@ impl Rescanner {
             .spawn(move || {
                 let keep_going =
                     || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
-                // A few: an index is a read or two near a file's end, and what is wanted is a
-                // screen's worth.
+                // A few workers suffice for the screen's worth of visible archives.
                 crate::archives::run(&root, &wanted, 4, &keep_going, &mut |batch| {
                     done(id, Outcome::Archives(batch));
                     true
@@ -655,7 +654,7 @@ impl Rescans {
     }
 
     /// Persistent status while the tree contains archive listings cut at the limit on
-    /// entries (`archive::MAX_MEMBERS`) or on how deep they go (`archive::MAX_DEPTH`).
+    /// entries, path depth, or the total names retained.
     #[must_use]
     pub fn archive_notice(&self) -> Option<String> {
         let count = self.partial_archives.len();
@@ -665,7 +664,7 @@ impl Rescans {
             } else {
                 "archive listings are"
             };
-            format!("{count} {noun} partial: over the limit on entries or depth")
+            format!("{count} {noun} partial: over an archive listing limit")
         })
     }
 
@@ -854,18 +853,21 @@ impl Rescans {
         batch: Vec<crate::archives::Read>,
         tree: &mut FileTree,
     ) -> Option<Finished> {
-        let pass = self.archive_pass.as_ref().filter(|pass| pass.id == id)?;
+        let Some(pass) = self.archive_pass.as_ref().filter(|pass| pass.id == id) else {
+            libduscape::model::drop_later(batch);
+            return None;
+        };
         let mut finished = Finished::default();
         let mut folders: HashSet<PathBuf> = HashSet::new();
         for (relative, read) in batch {
             self.unread_archives.remove(&relative);
-            pass.wanted.done(&relative);
-            let Ok(index) = read else {
+            let Ok((contents, truncated)) = read else {
+                pass.wanted.done(&relative);
                 continue;
             };
-            if tree.expand_archive(&relative, &index.members) {
+            if tree.install_archive(&relative, contents) {
                 self.partial_archives.remove(&relative);
-                if index.truncated {
+                if truncated {
                     self.partial_archives.insert(relative.clone());
                 }
                 finished.changed = true;
@@ -875,6 +877,7 @@ impl Rescans {
                     above = folder.parent();
                 }
             }
+            pass.wanted.done(&relative);
         }
         finished.filled = Some((
             folders.into_iter().collect(),
@@ -939,6 +942,7 @@ impl Refiner {
 #[cfg(test)]
 mod archive_tests {
     use super::*;
+    use libduscape::model::ArchiveContents;
 
     #[test]
     fn partial_archive_notice_survives_the_pass_and_clears_with_the_tree() {
@@ -962,14 +966,12 @@ mod archive_tests {
         };
         rescans.unread_archives.insert(PathBuf::from("large.zip"));
         rescans.unread_archives.insert(PathBuf::from("other.zip"));
-        let index = libduscape::archive::Index {
-            members: vec![libduscape::archive::Member::for_test(&["kept"], 10, false)],
-            truncated: true,
-        };
+        let contents =
+            ArchiveContents::new(&[libduscape::archive::Member::for_test(&["kept"], 10, false)]);
         let result = rescans
             .finish(
                 1,
-                Outcome::Archives(vec![(PathBuf::from("large.zip"), Ok(index))]),
+                Outcome::Archives(vec![(PathBuf::from("large.zip"), Ok((contents, true)))]),
                 &mut tree,
             )
             .unwrap();
@@ -980,7 +982,7 @@ mod archive_tests {
                 1,
                 Outcome::Archives(vec![(
                     PathBuf::from("large.zip"),
-                    Ok(libduscape::archive::Index::default()),
+                    Ok((ArchiveContents::new(&[]), false)),
                 )]),
                 &mut tree,
             )

@@ -9,7 +9,7 @@
 
 use ::std::fmt::Write as _;
 use ::std::fs::File;
-use ::std::io::Read;
+use ::std::io::{self, Read, Seek, SeekFrom};
 use ::std::path::Path;
 use ::std::sync::mpsc::RecvTimeoutError;
 use ::std::time::Duration;
@@ -326,11 +326,13 @@ fn head_of(path: &Path) -> Result<(Vec<u8>, u64, Option<String>), String> {
             return Err("in iCloud, not downloaded".to_string());
         }
     }
+    let file = crate::os::open_regular(path).map_err(|error| error.to_string())?;
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
     let mut head = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(HEAD_BYTES).read_to_end(&mut head))
+    file.take(HEAD_BYTES)
+        .read_to_end(&mut head)
         .map_err(|error| error.to_string())?;
-    Ok((head, metadata.len(), None))
+    Ok((head, size, None))
 }
 
 /// The largest entry of an archive unpacked whole to show it as a picture: it is unpacked in
@@ -341,13 +343,56 @@ pub const MAX_MEMBER_PICTURE: u64 = 64 * 1024 * 1024;
 trait Source: ::std::io::BufRead + ::std::io::Seek {}
 impl<T: ::std::io::BufRead + ::std::io::Seek> Source for T {}
 
-/// A reader of the picture at `path`: the file, or an archive's entry unpacked in memory.
-fn picture_reader(path: &Path) -> Result<image::ImageReader<Box<dyn Source>>, String> {
-    let source: Box<dyn Source> = match picture_member(path) {
+/// The file as seen by a seekable decoder. Growth after opening never enlarges this view.
+struct PictureFile {
+    file: File,
+    length: u64,
+    position: u64,
+}
+
+impl Read for PictureFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.length.saturating_sub(self.position);
+        let count = remaining.min(buffer.len() as u64) as usize;
+        let read = self.file.read(&mut buffer[..count])?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for PictureFile {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.length.checked_add_signed(delta),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.position = self.file.seek(SeekFrom::Start(position))?;
+        Ok(self.position)
+    }
+}
+
+/// The file, or an archive entry unpacked in memory. A header-only read can inspect the
+/// beginning of a large file. Full decoding requires the file to fit the input limit.
+fn picture_reader(
+    path: &Path,
+    header_only: bool,
+) -> Result<image::ImageReader<Box<dyn Source>>, String> {
+    let source: Box<dyn Source> = match picture_member(path, MAX_MEMBER_PICTURE) {
         Some(bytes) => Box::new(::std::io::Cursor::new(bytes?)),
-        None => Box::new(::std::io::BufReader::new(
-            File::open(path).map_err(|error| error.to_string())?,
-        )),
+        None => {
+            let file = crate::os::open_regular(path).map_err(|error| error.to_string())?;
+            let size = file.metadata().map_err(|error| error.to_string())?.len();
+            if !header_only && size > MAX_IMAGE_BYTES {
+                return Err("too large to preview".to_string());
+            }
+            Box::new(io::BufReader::new(PictureFile {
+                file,
+                length: size.min(MAX_IMAGE_BYTES),
+                position: 0,
+            }))
+        }
     };
     image::ImageReader::new(source)
         .with_guessed_format()
@@ -356,10 +401,10 @@ fn picture_reader(path: &Path) -> Result<image::ImageReader<Box<dyn Source>>, St
 
 /// For a path inside an archive, the entry unpacked whole, up to [`MAX_MEMBER_PICTURE`];
 /// `None` for a path on disk.
-fn picture_member(path: &Path) -> Option<Result<Vec<u8>, String>> {
+fn picture_member(path: &Path, limit: u64) -> Option<Result<Vec<u8>, String>> {
     let (archive, inner) = crate::archive::member_of(path)?;
     Some(
-        crate::archive::read_member_whole(&archive, &inner, MAX_MEMBER_PICTURE)
+        crate::archive::read_member_whole(&archive, &inner, limit)
             .map(|(bytes, _)| bytes)
             .map_err(|error| error.to_string()),
     )
@@ -368,28 +413,31 @@ fn picture_member(path: &Path) -> Option<Result<Vec<u8>, String>> {
 /// The bytes of the picture at `path`, at most `limit` of them: the file, or an archive's entry
 /// unpacked. For a viewer that decodes the picture itself (macOS, Linux). The error says why.
 pub fn picture_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = picture_member(path) {
-        return bytes.and_then(|bytes| {
-            if bytes.len() as u64 > limit {
-                Err("too large to preview".to_string())
-            } else {
-                Ok(bytes)
-            }
-        });
+    if let Some(bytes) = picture_member(path, limit.min(MAX_MEMBER_PICTURE)) {
+        return bytes;
     }
-    let size = ::std::fs::metadata(path)
-        .map_err(|error| error.to_string())?
-        .len();
-    if size > limit {
+    let file = crate::os::open_regular(path).map_err(|error| error.to_string())?;
+    read_picture_bytes(file, limit)
+}
+
+fn read_picture_bytes(file: File, limit: u64) -> Result<Vec<u8>, String> {
+    if file.metadata().map_err(|error| error.to_string())?.len() > limit {
         return Err("too large to preview".to_string());
     }
-    ::std::fs::read(path).map_err(|error| format!("unreadable: {error}"))
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("unreadable: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("too large to preview".to_string());
+    }
+    Ok(bytes)
 }
 
 /// Describe a picture without decoding it, from its header: `PNG image · 1920×1080`.
 #[must_use]
 pub fn describe_picture(path: &Path, kind: Kind) -> String {
-    match picture_reader(path)
+    match picture_reader(path, true)
         .and_then(|reader| reader.into_dimensions().map_err(|error| error.to_string()))
     {
         Ok((width, height)) => format!("{} image · {width}×{height}", kind.format_name()),
@@ -410,7 +458,7 @@ pub fn decode_picture(path: &Path, kind: Kind) -> Result<Picture, String> {
     limits.max_image_width = Some(40_000);
     limits.max_image_height = Some(40_000);
     limits.max_alloc = Some(1024 * 1024 * 1024);
-    let image = picture_reader(path)
+    let image = picture_reader(path, false)
         .and_then(|mut reader| {
             reader.limits(limits);
             reader.decode().map_err(|error| error.to_string())
@@ -548,6 +596,46 @@ fn run<R: Wanted, P>(
 mod tests {
     use super::{Kind, hex_dump, sniff, text_lines};
     use image::ImageFormat;
+
+    #[test]
+    fn raw_picture_bytes_enforce_the_requested_limit() {
+        let path =
+            std::env::temp_dir().join(format!("duscape-picture-limit-{}", std::process::id()));
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        assert_eq!(super::picture_bytes(&path, 6).unwrap(), b"abcdef");
+        assert!(super::picture_bytes(&path, 5).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_seekable_picture_view_cannot_read_past_its_original_length() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let path =
+            std::env::temp_dir().join(format!("duscape-picture-growth-{}", std::process::id()));
+        std::fs::write(&path, b"before").unwrap();
+        let file = super::File::open(&path).unwrap();
+        let mut picture = super::PictureFile {
+            file,
+            length: 6,
+            position: 0,
+        };
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"after")
+            .unwrap();
+
+        assert_eq!(picture.seek(SeekFrom::End(-2)).unwrap(), 4);
+        let mut tail = Vec::new();
+        picture.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"re");
+        assert_eq!(picture.seek(SeekFrom::Start(7)).unwrap(), 7);
+        assert_eq!(picture.read(&mut [0; 4]).unwrap(), 0);
+        drop(picture);
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// Scaled down to fit, keeping its shape, and never up.
     #[test]
