@@ -39,6 +39,10 @@ jobs:
         uses: model-checking/kani-github-action@v1.1
         with:
           args: -p duscape-scan
+      - name: Prove duscape-viewer
+        uses: model-checking/kani-github-action@v1.1
+        with:
+          args: -p duscape-viewer
   shuttle:
     runs-on: ubuntu-latest
     steps:

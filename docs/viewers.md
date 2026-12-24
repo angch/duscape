@@ -58,7 +58,7 @@ cargo run -p duscape-linux --release -- ~   # or run with no argument for the cu
   ← closes it, or its expander) and the treemap is nested, as on Windows.
 - **Keys:** arrows, Enter/Esc, Tab, Page Up/Down, Home/End; `d` or Delete moves to the Trash
   (freedesktop, through `gio trash` when it is installed), `D` or Shift+Delete deletes at once,
-  each after asking; `a` apparent sizes, `+`/`-`/`0` zoom, `r`/`R` rescan, `s` hides the list,
+  each after asking; `a` apparent sizes, `+`/`-`/`0` zoom, `r`/`R` (or F5 / Shift+F5) rescan the folder or everything, `s` hides the list,
   Ctrl+C copies the path (Ctrl+Shift+C the full path), Ctrl+A marks everything, `q` quits.
 - **Mouse:** click, double-click to open, Ctrl+click and Shift+click to mark, right-click for the
   context menu (the same as the Mac's and Windows's: open, show in the file manager, copy, rescan,

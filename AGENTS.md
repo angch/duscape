@@ -96,6 +96,8 @@ What every change is held to, adapted to sane practical defaults rather than met
 
 ## Essential Commands
 
+Commit messages must omit `Co-authored-by` trailers, as requested by the project owner.
+
 ```bash
 cargo build --workspace          # Build everything
 cargo test --workspace           # Run all tests
@@ -185,10 +187,13 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
 - `model/files/file_tree.rs` — `FileTree`: hierarchical navigation, deletion tracking;
   `deferring_shared_blocks` / `merge_from` / `replay_deferred` for the parallel build;
   `add_summary` for the outline; `graft`, `apply_found`
-- `model/file_to_delete.rs` — `FileToDelete::in_current_folder`, what both viewers confirm
+- `model/file_to_delete.rs` — `FileToDelete::in_current_tree`, what both viewers confirm
 - `model/mod.rs` — `drop_later`: a replaced tree or folder freed on a thread of its own, for
   every viewer (dropping one walks every folder in it); should the thread not start, the
   value is leaked, never dropped on the drawing thread
+- `scan/args.rs` — `ScanArgs`: the scan's flags as every program takes them (clap, behind the
+  `cli` feature), their `ScanOptions`, and `flags`, the options as arguments again for the
+  elevated window: taken apart field by field, so an option without its flag does not compile
 - `scan/mod.rs` — the scan protocol: `ScanOptions`, `EntryMeta`, `DirEntries` (its `later` and
   `extent_space` are filled by the Linux walker for the second pass; a failure is counted with
   `DirEntries::fail(action, name, error)`, never `failed += 1`, so that `--issues` can say why:
@@ -229,7 +234,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   rows are made into (`Lay`): a `TreeMap`'s tiles and corner, or `scatter`'s motes.
   `viewers/shared/tests/layout_stability.rs` measures it (on `~`: 8% of tiles jumping per
   relayout → 2%, 14% of the area at the scan's end → 2%)
-- `tiles/board.rs` — `Board`: tile selection, zoom stack, navigation; `hidden`, the entries in
+- `tiles/board.rs` — `Board`: tile selection (kept by the entry's name through a relayout, lost
+  with its tile), zoom stack (never past the last entry), navigation; `hidden`, the entries in
   the "small files" corner (the treemap records them as it lays out, `TreeMap::hidden`);
   `set_free_space`, a volume's free space and the used space the scan has not found
   (`FreeSpace`, unzoomed only), cut first (`cut_strip`): the free space a band the board's
@@ -292,8 +298,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
 - `archive.rs` — zip archives and the formats that are zips by another name (`EXTENSIONS`:
   jar, apk, whl, nupkg, vsix…), as folders: `read_index` reads the central directory from the
   file's end (the end record searched in its last 64 KiB, Zip64, a self-extractor's stub before
-  it shifting every offset, CP437 names unless flagged UTF-8; at most `MAX_DIRECTORY` bytes and
-  `MAX_MEMBERS` entries, the rest `truncated`; a name going up (`..`) or with a part that is no plain name here — `C:` on Windows, which a join takes for the drive, so a delete of the entry reached it — is left out, `member_path`), never the entries; `member_of` splits a path
+  it shifting every offset, CP437 names unless flagged UTF-8; at most `MAX_DIRECTORY` bytes,
+  `MAX_MEMBERS` entries and `MAX_DEPTH` (256) folders deep, the rest `truncated`; a name going up (`..`) or with a part that is no plain name here — `C:` on Windows, which a join takes for the drive, so a delete of the entry reached it — is left out, `member_path`), never the entries; `member_of` splits a path
   inside an archive into the archive and the inner path (no file at the path, an archive above
   it), `on_disk` the file to open or reveal for it; `read_member` unpacks an entry's start or
   whole, stored or deflated (`flate2`, pure Rust), in memory. The walk notes an archive by its
@@ -303,7 +309,13 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   and no `unlisted` sum, which would make the macOS fill take it for a trimmed folder). An entry
   is refused by `delete::refused`, previewed by `preview::read`/`picture_bytes` from inside the
   archive, and a rescan of it rescans the folder holding the archive (`Rescans::start`)
-- `delete.rs` — `remove` (from disk, a link itself never its target) and `refused` (NTFS metadata);
+- `tiles/marks.rs` — `Marks`: the rows marked, each by its path, in the order picked with a set
+  beside it; the desktop viewers' and the TUI's
+- `delete.rs` — `remove` (from disk, a link itself never its target) and `refused` (NTFS metadata,
+  a snapshot's, an archive's, a path with a part that is no plain name). A folder with a mount
+  in it or at it is refused (`delete/unix.rs`: the mount table, then `openat2` with
+  `RESOLVE_NO_XDEV`, the descriptor's mount id or, on macOS, `st_dev` on the way down): a
+  recursive delete would go on into the volume mounted there. A Trash is not asked;
   `remove_counting`, a walk of its own counting into a `Tally` and stoppable (`remove_dir_all`
   says nothing until done), a read-only file deleted ignoring the attribute as `remove_dir_all`
   deletes it (`FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`): cleared, it was cleared on every
@@ -354,6 +366,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   the Windows window menu, the macOS app menu, the Linux right-click menu and F1; shipped in
   every package
 - `clipboard.rs` — native clipboard (`pbcopy`, Win32, `wl-copy`/`xclip`/`xsel`), `base64`
+- `os/mounts.rs` — Linux's mount table: `unescape`, its octal escapes; `os/fiemap.rs` — one
+  FIEMAP call's extents, for the preview's `placement.rs` and the reflink probe
 - `launch.rs` — `open` (the default app) and `reveal` (the file manager, selected): `open`/
   `open -R` on macOS; `ShellExecuteW` and `explorer.exe /select,"…"` (a raw argument: Explorer
   takes a comma in a plain one for a switch) on Windows; `xdg-open` and
@@ -419,9 +433,15 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   (and the kernel walk runs) for a filesystem it cannot follow (META_BG, a device that will not
   open); a mount point inside, or a directory of a shape it does not read, goes to the kernel
   walker whole; rescans and `--no-device-read` never use it. `--bench-stage ext4-raw` is the inode
-  survey alone. Last seconds of writes may be missing: it reads the device's page cache
-- `linux.rs` — Linux walker on `getdents64`/`statx`, own thread pool: the walk itself (`Job`,
-  `inspect`, `read_directory`, `walk_linux`); what it asks along the way is in `linux/`, one file
+  survey alone. Last seconds of writes may be missing: it reads the device's page cache.
+  A directory that is damaged, encrypted or on a bad sector goes to the kernel walker, which says
+  what is wrong; one bad inode does not end the scan
+- `ext4_layout.rs` — ext4's bytes to numbers, for `ext4.rs`: superblock, inodes, extent trees,
+  directory blocks, each checked as the kernel checks it, since the reader is root and the disk
+  may be a stranger's. Compiled for tests and proofs on every platform
+- `linux.rs` — Linux walker on `getdents64`/`statx`, on `queue::BatchWalk`: the walk itself (`Job` and its
+  `Mounted`, what the mount says of everything under it; `inspect`, `descend_into` to a `Descent`,
+  `read_directory` with the buffers a worker `Kept`, `walk_linux`); what it asks along the way is in `linux/`, one file
   each.
   - `linux/stat.rs` — every `statx` goes through its own `statx`, which on `ENOSYS` (a kernel
     before 4.11 — Synology DSM's 4.4) or a seccomp `EPERM` answers with `fstatat` in `statx`'s
@@ -433,7 +453,8 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
     would — the fixtures run their totals and mount layouts that way too — and
     `strace -e inject=statx:error=ENOSYS` reproduces such a kernel from outside
   - `linux/mounts.rs` — `/proc/self/mountinfo` (`read`, `parse`, `points`), bind mounts reached
-    elsewhere (`reached_elsewhere`), `mount_of`
+    elsewhere (`reached_elsewhere`), the folders of a mount an earlier one shows already
+    (`shown_already`: a folder of a volume bind-mounted, then all of the volume), `mount_of`
   - `linux/filesystem.rs` — `classify`: one `statfs` per mount crossed says pseudo, network
     (FUSE by its subtype), reflinks, ext, btrfs, and whether compressed sizes can be read
   - `linux/crossing.rs` — the rules at a mount point that a rescan must keep too:
@@ -570,18 +591,29 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   coordinator that sends what they read every `GATHER` (30 ms) as one `Outcome::Archives`
 - `refine.rs` — the second pass (`SmallFiles`, `refine`)
 - `rescan.rs` — `Rescanner` and `Refiner`: rescans and the second pass on threads of their own,
-  results through a callback, for any viewer
+  results through a callback, for any viewer; `Rescans`, which are under way and what lands:
+  what was deleted while a catch-up or a fill ran is taken out of what it hands over
+  (`forget_deleted`: it may have read the folder before the delete), a rescan asked for under a
+  catch-up follows it (`after_catch_up`), a whole tree landing ends the fill of the one before,
+  and a folder deleted in part is read again whatever is under way (`rescan_partly_deleted`).
+  `landing_tests` holds each
+- `queue.rs` — the queues the walkers' workers share and the batches they send, once for all of
+  them: `SharedQueue` (one lock: macOS, the portable walk, the snapshots'), `StealQueue` under
+  `BatchWalk` (a stack a worker, the rest shared: Linux, Windows), `Outbox` and `Batches` (the
+  ext4 reader's too). The end — an empty queue is not a finished walk while a worker is reading —
+  is checked over the interleavings (`make verify-threads`)
+- `mount.rs` — macOS: the mount a path or descriptor is on (`statfs`: from, on, kind), for the
+  walker, the disk images and the snapshots
 
 **`duscape-windows`** (`viewers/windows/`) — the Win32/GDI viewer, over `duscape-viewer`, at
 feature parity with the TUI bar configurable keys (`docs/features.md`). Behaviour goes in the
 shared `Viewer`, not in `win/`:
 - `preview.rs` — `prepare_picture`: a picture decoded and scaled to the pixels it will take, as
   BGRA rows blended over the panel, for `libduscape::preview::Reader`; no Win32, tested everywhere
-- `cli.rs` — the TUI's scan flags, and `--no-elevate`
 - `elevate.rs` — a whole volume unelevated asks to run as administrator: `wanted` decides,
   `relaunch_args` and `command_line` (Win32 quoting, tested) make the new process's arguments
-  — this process's plus `--no-elevate`, so it never asks in turn, plus the folder if it was
-  picked in the dialog — and `relaunch` starts it through the shell's `runas`; declined
+  — the scan's options as flags (`libduscape::scan::args::flags`), `--no-elevate`, so it never
+  asks in turn, and the folder — and `relaunch` starts it through the shell's `runas`; declined
   (`Refused::Declined`) the scan goes on unelevated; failed, so does it, and the status bar says
   why. Only a local disk (`is_local_disk`: fixed or removable, by `GetDriveTypeW`) asks — a
   share, a CD or a RAM disk gains nothing from it
@@ -718,6 +750,13 @@ shared `Viewer`, not in `win/`:
   tested the same way. `APP_ID` (`lib.rs`, `io.github.angch.duscape`) is that ID, the Wayland
   app ID and X11 class the Linux window sets, and the name of every file in `packaging/linux`
   (`tests/packaging.rs` holds them to it and the metadata's newest release to the version)
+- `cli.rs` — the command line of the three standalone windows: `ScanArgs`, a folder, and
+  `--no-elevate` where it means something
+- `input.rs` — keys and clicks, once for the three: a toolkit's key becomes a `Key`,
+  `Viewer::key` does it or says what is `Asked` of the window (copy, remove); `Clicks` tells a
+  double-click, `Viewer::press` and `wheel` answer a press. A key given to one window is given
+  to all
+- `labels.rs` — words fitted to their room, for every painter: the breadcrumbs, a tile's label
 - `passes.rs` — a layout's paints, first in a hurry and then in full, for every viewer:
   `LABEL_DEADLINE` and `LabelBudget` (which tiles a paint has time to label), `Paints` (which
   layout was painted in full, whether a second pass is owed, and `second_pass`, what a viewer
@@ -742,8 +781,9 @@ shared `Viewer`, not in `win/`:
 - `deleting.rs` — a delete on a thread of its own (`Deletion`, through `Viewer::start_delete`,
   `deleting`, `cancel_delete`, `delete_done`), its box's words and layout in points
   (`DeletionLayout`), and what failed as a `Failure`; every desktop viewer draws the box
-- `scan.rs` — the first scan with the live `Outline`, results through callbacks on the scan's
-  thread; `preview.rs` — the latest-wins preview reader (pictures are handed over as bytes for
+- `scan.rs` — the first scan with the live `Outline`, and `Viewer::scan`, a folder's scan from
+  the start: the old scan stopped, the new one numbered, everything it says a `Report` that
+  `Viewer::current` drops when another has replaced it; `preview.rs` — the latest-wins preview reader (pictures are handed over as bytes for
   the viewer to decode: `NSImage` on macOS, the `image` crate on Linux; a binary file as its
   description and hex dump, `Loaded::Binary`)
 
@@ -932,7 +972,7 @@ Exiting { app_loaded: bool }
 
 ## Key Patterns
 
-- **Multi-selection**: `App::marked` holds names in the order picked; `mark_range` is a Shift
+- **Multi-selection**: `App::marked` is a `Marks` of one-name paths in the order picked; `mark_range` is a Shift
   run's anchor and the marks it started from, so reversing shrinks the range. Every change calls
   `copy_marked`, which reuses right-click's `shell_path`. Plain moves, jumps, clicks and folder
   changes clear it. `cursor_chosen` says whether the entry in hand was picked (plain click, arrow,
@@ -1207,7 +1247,8 @@ Exiting { app_loaded: bool }
 
 ### Adding a new UI mode
 1. Add variant to `UiMode` in `app/mod.rs`
-2. Add `handle_keypress_<mode>()` in `input/controls.rs`
+2. Add `handle_keypress_<mode>()` in `input/controls.rs`; normal and loading modes share
+   `handle_keypress_board`, so changes to board input belong there
 3. Add render arm in `ui/display.rs`
 4. Wire `Instruction` variants in `messages/instruction.rs`
 
@@ -1217,7 +1258,8 @@ Exiting { app_loaded: bool }
    and `portable.rs` (everywhere else, on `std::fs`). The portable walk is selected only off
    Linux, macOS and Windows, so there it is only ever run by its tests and the benchmark's
    `portable-*` stages — do not assume compiling it means it works.
-3. Expose via CLI in `viewers/tui/src/cli/mod.rs` and config if persistent
+3. Add its flag to `ScanArgs` in `common/src/scan/args.rs` (every program's command line) and to
+   `flags` there, and to the config if persistent
 4. Add a `--benchmark` stage if it changes how the walk performs
 
 ### Filesystem fixtures — the standard for scan and accounting changes
@@ -1406,7 +1448,7 @@ prints the live figures; `make coverage` the test coverage.
 
 - `cargo test --workspace`
 - `cargo test -p libduscape -p duscape --target x86_64-unknown-linux-musl`
-- `make verify` and `make verify-threads` (`verify.yml`: the Kani proofs and the Shuttle thread checks, on a push touching `common`, `scanners`, `viewers/shared` or the manifests)
+- `make verify` and `make verify-threads` (`verify.yml`: the Kani proofs of `libduscape`, `duscape-scan` and `duscape-viewer`, and the Shuttle thread checks, on a push touching `common`, `scanners`, `viewers/shared` or the manifests)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --all -- --check`
 - `cargo deny check`
@@ -1421,47 +1463,54 @@ Regenerated by hand from `wc -l` when this file is touched; `make quality` print
 
 | File | Purpose |
 |------|---------|
-| `viewers/tui/src/lib.rs` | ~480 lines — which viewer (`front`), terminal setup, thread/channel setup |
-| `viewers/tui/src/app/mod.rs` | ~1170 lines — TUI state, navigation, input, and rendering |
-| `viewers/tui/src/app/scan.rs` | ~305 lines — the TUI's initial scan, rescans and refinement |
-| `viewers/tui/src/preview.rs` | ~1300 lines — preview thread, kitty/sixel/half-block output, detection |
-| `viewers/windows/src/win/mod.rs` | ~1440 lines — the Windows window: input → `Viewer`, threads, messages, the start-up timeline |
-| `viewers/windows/src/win/paint.rs` | ~1320 lines — drawing by `Viewer::layout`: pixels into a DIB section, GDI text |
-| `viewers/shared/src/state.rs` | ~425 lines — the desktop viewers' shared `Viewer`: the struct, its constants and setup; its behaviour in `state/`, ~2500 lines more, one file a concern (relayout ~705, list ~330, removal ~270, pointer ~250, marking ~230, scanning ~225, words ~195, navigation ~110) |
+| `viewers/tui/src/lib.rs` | ~530 lines — which viewer (`front`), terminal setup, thread/channel setup |
+| `viewers/tui/src/app/mod.rs` | ~1140 lines — TUI state, navigation, input, and rendering |
+| `viewers/tui/src/app/scan.rs` | ~330 lines — the TUI's initial scan, rescans and refinement |
+| `viewers/tui/src/preview.rs` | ~1290 lines — preview thread, kitty/sixel/half-block output, detection |
+| `viewers/windows/src/win/mod.rs` | ~1340 lines — the Windows window: input → `Viewer`, threads, messages, the start-up timeline |
+| `viewers/windows/src/win/paint.rs` | ~1250 lines — drawing by `Viewer::layout`: pixels into a DIB section, GDI text |
+| `viewers/shared/src/state.rs` | ~450 lines — the desktop viewers' shared `Viewer`: the struct, its constants and setup; its behaviour in `state/`, ~2300 lines more, one file a concern (relayout ~710, list ~330, removal ~270, pointer ~230, marking ~220, scanning ~220, words ~200, navigation ~130) |
 | `viewers/shared/src/state/layout.rs` | ~225 lines — desktop panel geometry and treemap coordinates |
-| `viewers/shared/src/deleting.rs` | ~300 lines — a delete on a thread of its own: its outcome, its box's words and layout |
-| `viewers/shared/src/state/tween.rs` | ~180 lines — tiles sliding from one steady layout to the next |
-| `viewers/macos/src/mac/view.rs` | ~1610 lines — the macOS viewer's view, events and commands |
-| `viewers/linux/src/wayland.rs` | ~1030 lines — the Wayland backend: shm, xdg-shell, seat, clipboard |
-| `viewers/linux/src/app.rs` | ~1300 lines — the Linux viewer's loop, keys, mouse, dialogs, context menu, title bar |
-| `viewers/linux/src/draw.rs` | ~1060 lines — the Linux viewer's painting: the tree, the nesting, the menu, the dialogs |
+| `viewers/shared/src/deleting.rs` | ~400 lines — a delete on a thread of its own: its outcome, its box's words and layout |
+| `viewers/shared/src/state/tween.rs` | ~200 lines — tiles sliding from one steady layout to the next |
+| `viewers/macos/src/mac/view.rs` | ~1450 lines — the macOS viewer's view, events and commands |
+| `viewers/linux/src/wayland.rs` | ~1120 lines — the Wayland backend: shm, xdg-shell, seat, clipboard |
+| `viewers/linux/src/app.rs` | ~1080 lines — the Linux viewer's loop, keys, mouse, dialogs, context menu, title bar |
+| `viewers/linux/src/draw.rs` | ~960 lines — the Linux viewer's painting: the tree, the nesting, the menu, the dialogs |
 | `viewers/linux/src/x11.rs` | ~830 lines — the X11 backend: window, events, `PutImage`, keymap, clipboard |
-| `viewers/linux/src/xkb.rs` | ~360 lines — the xkb keymap reader |
-| `common/src/tiles/board.rs` | ~530 lines — tile nav/zoom, steady relayouts, the free and unscanned space's strip |
-| `common/src/tiles/treemap.rs` | ~560 lines — squarify, in a `Grid`; the steady layout (`Plan`) |
-| `common/src/tiles/nested.rs` | ~910 lines — the nesting, steady or not |
-| `common/src/model/files/file_tree.rs` | ~630 lines — folder tree, hard-link accounting, the build profile |
-| `scanners/src/lib.rs` | ~770 lines — walker selection, parallel build, `environment` |
-| `scanners/src/portable.rs` | ~260 lines — the portable walk on `std::fs`: the BSDs, the benchmark's baseline |
-| `scanners/src/linux.rs` | ~820 lines — Linux `getdents64`/`statx` walker, inode order; `linux/` ~1190 more: mounts, filesystems, btrfs, reflinks, block prefetch, the `fstatat` fallback |
-| `scanners/src/macos.rs` | ~1140 lines — macOS `getattrlistbulk` walker, APFS clones |
-| `scanners/src/disk_image.rs` | ~330 lines — macOS: a mounted disk image's file, through IOKit |
-| `scanners/src/windows.rs` | ~960 lines — Windows bulk-listing walker |
-| `viewers/tui/src/bench/mod.rs` | ~480 lines — `--benchmark` harness |
-| `viewers/dos/DUSCAPE.ASM` | ~4700 lines — the MS-DOS viewer, one instruction a line |
+| `viewers/linux/src/xkb.rs` | ~390 lines — the xkb keymap reader |
+| `common/src/tiles/board.rs` | ~590 lines — tile nav/zoom, steady relayouts, the free and unscanned space's strip |
+| `common/src/tiles/treemap.rs` | ~660 lines — squarify, in a `Grid`; the steady layout (`Plan`) |
+| `common/src/tiles/nested.rs` | ~950 lines — the nesting, steady or not |
+| `common/src/model/files/file_tree.rs` | ~820 lines — folder tree, hard-link accounting, the build profile |
+| `scanners/src/lib.rs` | ~840 lines — walker selection, parallel build, `environment` |
+| `scanners/src/queue.rs` | ~640 lines — the walkers' work queues and batches, with their Shuttle checks |
+| `scanners/src/ext4.rs` | ~860 lines — ext4 read from its block device: the sweeps, the generations |
+| `scanners/src/ext4_layout.rs` | ~870 lines — ext4's structures parsed and checked, with their tests and proofs |
+| `scanners/src/ntfs.rs` | ~420 lines — NTFS records: attributes, run lists, fixups, for `mft.rs` and `windows.rs` |
+| `scanners/src/rescan.rs` | ~1180 lines — rescans and the passes behind the tree: which are under way, what lands |
+| `viewers/shared/src/input.rs` | ~410 lines — the desktop windows' keys and clicks |
+| `common/src/delete.rs` | ~730 lines — deleting: what is refused, the walk; `delete/unix.rs` ~430 more |
+| `scanners/src/portable.rs` | ~220 lines — the portable walk on `std::fs`: the BSDs, the benchmark's baseline |
+| `scanners/src/linux.rs` | ~700 lines — Linux `getdents64`/`statx` walker, inode order; `linux/` ~1190 more: mounts, filesystems, btrfs, reflinks, block prefetch, the `fstatat` fallback |
+| `scanners/src/macos.rs` | ~1120 lines — macOS `getattrlistbulk` walker, APFS clones |
+| `scanners/src/disk_image.rs` | ~320 lines — macOS: a mounted disk image's file, through IOKit |
+| `scanners/src/windows.rs` | ~820 lines — Windows bulk-listing walker |
+| `viewers/tui/src/bench/mod.rs` | ~510 lines — `--benchmark` harness |
+| `viewers/dos/DUSCAPE.ASM` | ~4660 lines — the MS-DOS viewer, one instruction a line |
 | `viewers/dos/SOFTFP.ASM` | ~810 lines — IEEE doubles on a 286 |
-| `viewers/dos/PREVIEW.ASM` | ~1300 lines — its previews: text, blocks, the palette |
-| `scanners/src/mft.rs` | ~1630 lines — NTFS read from its master file table: the parser, the running totals for the view, the tree, and the volume read (its probe, the live and seeding threads) |
+| `viewers/dos/PREVIEW.ASM` | ~1280 lines — its previews: text, blocks, the palette |
+| `scanners/src/mft.rs` | ~1620 lines — NTFS read from its master file table: the parser, the running totals for the view, the tree, and the volume read (its probe, the live and seeding threads) |
 | `scanners/src/cache/sweep.rs` | ~210 lines — the saved scans kept to what can be used, within a room |
-| `scanners/src/cache.rs` | ~1290 lines — the saved scan: the trimmed format, the recorder, the stream as saved, the replay with the log's changes applied |
-| `scanners/src/fsevents.rs` | ~410 lines — macOS's change log through CoreServices, `dlopen`ed |
+| `scanners/src/cache.rs` | ~1400 lines — the saved scan: the trimmed format, the recorder, the stream as saved, the replay with the log's changes applied |
+| `scanners/src/fsevents.rs` | ~520 lines — macOS's change log through CoreServices, `dlopen`ed |
 | `scanners/src/fill.rs` | ~170 lines — the fill pass over the folders a saved scan trimmed |
-| `scanners/src/snapshots.rs` | ~620 lines — a volume's local snapshots read against the live volume: the narrowed walk, the tree; `snapshots/` ~760 more: macOS, the change log, extents |
+| `scanners/src/snapshots.rs` | ~710 lines — a volume's local snapshots read against the live volume: the narrowed walk, the tree; `snapshots/` ~760 more: macOS, the change log, extents |
 | `common/src/snapshots.rs` | ~100 lines — the snapshots' virtual folder: its name, what is noted, descriptions |
 | `viewers/tui/src/ui/display.rs` | ~360 lines — the frame: what every mode shows, each mode's modal, the nesting's cache |
 | `viewers/tui/src/ui/grid/rectangle_grid.rs` | ~220 lines — the terminal's treemap: tiles, the nesting, corners, highlight frames |
-| `common/src/scan/mod.rs` | ~1270 lines — the scan protocol: options, entries, whom they are for, issues, the outline, the focus |
-| `common/src/scan/places.rs` | ~290 lines — `--issues`' failures by where, rolled up into a tree |
-| `common/src/archive.rs` | ~430 lines — zip archives as folders: the central directory, an entry unpacked in memory |
-| `scanners/src/archives.rs` | ~140 lines — the archives' pass: the ones on screen read, largest first |
-| `common/src/nas.rs` | ~190 lines — the folders a NAS (or macOS, Windows) keeps for itself, by name: left out, described |
+| `common/src/scan/mod.rs` | ~1390 lines — the scan protocol: options, entries, whom they are for, issues, the outline, the focus |
+| `common/src/scan/places.rs` | ~310 lines — `--issues`' failures by where, rolled up into a tree |
+| `common/src/archive.rs` | ~640 lines — zip archives as folders: the central directory, an entry unpacked in memory |
+| `scanners/src/archives.rs` | ~280 lines — the archives' pass: the ones on screen read, largest first |
+| `common/src/nas.rs` | ~270 lines — the folders a NAS (or macOS, Windows) keeps for itself, by name: left out, described |

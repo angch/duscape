@@ -24,41 +24,6 @@ use objc2_foundation::{
 use libduscape::ScanOptions;
 use view::DiskView;
 
-/// What the command line asked for.
-struct Options {
-    folder: Option<PathBuf>,
-    apparent: bool,
-}
-
-fn options() -> Options {
-    let mut options = Options {
-        folder: None,
-        apparent: false,
-    };
-    for arg in ::std::env::args_os().skip(1) {
-        match arg.to_str() {
-            Some("-a" | "--apparent-size") => options.apparent = true,
-            // Which viewer: `duscape` has already chosen this one.
-            Some("--gui") => {}
-            Some("-h" | "--help") => {
-                println!(
-                    "duscape-mac [-a|--apparent-size] [FOLDER]\n\n\
-                     A macOS window on where the disk space went. Without a folder, asks for one."
-                );
-                ::std::process::exit(0);
-            }
-            // Launch Services once passed a process serial number to apps opened from Finder.
-            Some(flag) if flag.starts_with("-psn_") => {}
-            Some(flag) if flag.starts_with('-') => {
-                eprintln!("duscape-mac: unknown option {flag} (see --help)");
-                ::std::process::exit(2);
-            }
-            _ => options.folder = Some(PathBuf::from(arg)),
-        }
-    }
-    options
-}
-
 pub struct DelegateIvars {
     window: OnceCell<Retained<NSWindow>>,
     view: OnceCell<Retained<DiskView>>,
@@ -100,7 +65,7 @@ define_class!(
                 return;
             };
             match self.ivars().folder.get() {
-                Some(folder) => view.start_scan(folder.clone()),
+                Some(folder) => view.start_scan(folder),
                 None => view.show_chooser(),
             }
         }
@@ -125,13 +90,10 @@ impl Delegate {
 }
 
 pub fn run() {
-    let options = options();
-    let scan_options = ScanOptions {
-        show_apparent_size: options.apparent,
-        cache: libduscape::Cache::Saved,
-        ..ScanOptions::default()
-    };
-    run_with(options.folder, scan_options);
+    match duscape_viewer::cli::Opt::parse_as("duscape-mac", "", ::std::env::args_os()) {
+        Ok(opt) => run_with(opt.folder, opt.scan.options()),
+        Err(error) => error.exit(),
+    }
 }
 
 /// The app on `folder` (else on the volumes to choose from), scanning with `scan_options`.

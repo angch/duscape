@@ -30,6 +30,11 @@ impl Viewer {
         )
     }
 
+    /// The title and the subtitle on one line, for a window with one line for both.
+    pub fn window_title(&self) -> String {
+        format!("{} — {} — duscape", self.title(), self.subtitle())
+    }
+
     /// Under the title: its size, and the whole scan's.
     pub fn subtitle(&self) -> String {
         let mut words = format!(
@@ -73,7 +78,7 @@ impl Viewer {
                     .or_else(|| self.hover.as_ref().and_then(|name| self.entry_named(name)))
                     .or_else(|| self.cursor_entry().map(|row| &row.entry));
                 match (nested, entry) {
-                    (Some(nested), _) => describe_tile(&nested.tile),
+                    (Some(nested), _) => describe(&nested.tile.entry()),
                     (None, Some(entry)) => describe(entry),
                     (None, None) if self.scanning => "Scanning…".to_string(),
                     (None, None) => String::new(),
@@ -145,21 +150,25 @@ impl Viewer {
 }
 
 /// An entry's own name, from its path in the tree.
-pub(super) fn last_name(file: &FileToDelete) -> String {
+pub(crate) fn last_name(file: &FileToDelete) -> String {
     file.path_to_file
         .last()
         .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
-/// [`describe`] for a tile: the same line, from what a tile carries.
-pub fn describe_tile(tile: &libduscape::tiles::Tile) -> String {
-    describe(&FileMetadata {
-        name: tile.name.clone(),
-        size: tile.size,
-        descendants: tile.descendants,
-        percentage: tile.percentage,
-        file_type: tile.file_type,
-    })
+/// The line under an entry's name in the details panel: what is in it, its size and share.
+pub fn summary(entry: &FileMetadata) -> String {
+    let contents = match (entry.file_type, entry.descendants) {
+        (FileType::Folder, Some(count)) => {
+            format!("Folder · {} · ", libduscape::format::items(count))
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{contents}{} · {:.1}%",
+        DisplaySize(entry.size as f64),
+        entry.percentage * 100.0
+    )
 }
 
 /// One line on an entry: name, size, share of its folder, and what it is.

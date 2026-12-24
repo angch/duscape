@@ -644,7 +644,7 @@ mod tests {
             tree.add_entry(meta(size, is_dir), &root.join(name));
         }
         let folder = tree.get_current_folder();
-        let whole = files_in_folder(folder, 0, SizeKind::Disk);
+        let whole = files_in_folder(folder, SizeKind::Disk);
         let names: Vec<_> = whole
             .iter()
             .map(|f| f.name.to_string_lossy().into_owned())
@@ -903,5 +903,52 @@ mod tests {
             .position(|t| t.name == "medium.txt")
             .unwrap();
         assert_eq!(nested.tops[medium], None);
+    }
+}
+
+/// Proofs run by the Kani model checker (`make verify`), over every tile and inside.
+#[cfg(kani)]
+mod proofs {
+    use super::{Area, Inside};
+
+    /// What a painter fills around a folder's entries is the tile less their inside, each cell
+    /// once: a cell is in exactly one of the four sides and the inside. (Two parts over one cell
+    /// paint it twice, which the split is there to save; none leaves what was under it.)
+    #[kani::proof]
+    fn the_parts_around_an_inside_are_the_tile_less_it() {
+        let any_area = || Area {
+            x: kani::any(),
+            y: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+        };
+        let (tile, inside) = (any_area(), any_area());
+        // The inside is in the tile, and the tile in what a `u16` can name.
+        kani::assume(tile.x.checked_add(tile.width).is_some());
+        kani::assume(tile.y.checked_add(tile.height).is_some());
+        kani::assume(inside.x >= tile.x && inside.y >= tile.y);
+        kani::assume(
+            u32::from(inside.x) + u32::from(inside.width) <= u32::from(tile.x + tile.width),
+        );
+        kani::assume(
+            u32::from(inside.y) + u32::from(inside.height) <= u32::from(tile.y + tile.height),
+        );
+        let corner = Area::default();
+        let parts = Inside {
+            area: inside,
+            corner,
+        }
+        .around(&tile);
+        let (x, y): (u16, u16) = (kani::any(), kani::any());
+        let holds = |area: &Area| {
+            x >= area.x && y >= area.y && x - area.x < area.width && y - area.y < area.height
+        };
+        let over = u8::from(holds(&inside))
+            + u8::from(holds(&parts[0]))
+            + u8::from(holds(&parts[1]))
+            + u8::from(holds(&parts[2]))
+            + u8::from(holds(&parts[3]));
+        assert!(over == u8::from(holds(&tile)));
+        assert!(parts[4] == corner);
     }
 }

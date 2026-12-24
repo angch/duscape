@@ -55,26 +55,27 @@ impl Viewer {
         }
         self.retain_shown_marks();
         // A row that has gone (a delete, a rescan, a folder closed over it) leaves the cursor on
-        // the entry in hand's own row.
+        // the entry in hand's own row: placed there, not picked, so a Ctrl+click after it does not
+        // sweep a whole folder into the marks for a file that was in it.
         if self
             .cursor
             .as_ref()
             .is_some_and(|cursor| !self.rows.iter().any(|row| &row.path == cursor))
         {
             self.cursor = self.selected.clone().map(|name| vec![name]);
+            self.chosen = false;
+        }
+        // What the pointer rests on may have gone too: the details panel is not to go on
+        // describing it.
+        if let Some((path, _)) = &self.peek
+            && self.tree.get_current_folder().path(path).is_none()
+        {
+            self.drop_peek();
         }
         if self.hover_row.is_some_and(|row| row >= self.rows.len()) {
             self.hover_row = None;
         }
-        match self.tile_index(self.selected.as_deref()) {
-            Some(index) => self.board.set_selected_index(&index),
-            None => self.board.reset_selected_index(),
-        }
-    }
-
-    pub(super) fn tile_index(&self, name: Option<&OsStr>) -> Option<usize> {
-        let name = name?;
-        self.board.tiles.iter().position(|tile| tile.name == name)
+        self.board.select_named(self.selected.as_deref());
     }
 
     pub(super) fn listing_index(&self, name: Option<&OsStr>) -> Option<usize> {
@@ -177,24 +178,37 @@ impl Viewer {
     /// Put `name` in hand: `chosen` says whether the user picked it or the viewer placed it. A
     /// plain selection ends any ⇧ run and starts the next range here.
     pub(super) fn select(&mut self, name: Option<OsString>, chosen: bool) {
-        self.selected = name;
+        self.take_in_hand(name.map(|name| vec![name]), chosen);
+    }
+
+    /// Put a row in hand by its path; its top-level entry is what the treemap selects.
+    pub(super) fn select_row(&mut self, path: Vec<OsString>, chosen: bool) {
+        self.take_in_hand(Some(path), chosen);
+    }
+
+    fn take_in_hand(&mut self, path: Option<Vec<OsString>>, chosen: bool) {
+        // Every way of putting an entry in hand ends the peek, or the details panel stays on the
+        // file the pointer rested on — in a folder since left.
+        self.drop_peek();
+        self.selected = path.as_ref().and_then(|path| path.first().cloned());
         self.chosen = chosen && self.selected.is_some();
-        self.cursor = self.selected.clone().map(|name| vec![name]);
-        self.anchor = self.cursor.clone();
+        self.anchor.clone_from(&path);
+        self.cursor = path;
         self.mark_run = None;
         self.sync_board();
         self.scroll_to_selected();
     }
 
-    /// Put a row in hand by its path; its top-level entry is what the treemap selects.
-    pub(super) fn select_row(&mut self, path: Vec<OsString>, chosen: bool) {
-        self.drop_peek();
+    /// Bring the ⇧ range's far end to the row `index`, its other end staying where it began: at
+    /// the row last picked, or the one in hand.
+    pub(super) fn extend_to(&mut self, index: usize) {
+        let anchor = self.anchor.clone().or_else(|| self.cursor.clone());
+        let path = self.rows[index].path.clone();
         self.selected = path.first().cloned();
-        self.chosen = chosen && self.selected.is_some();
-        self.anchor = Some(path.clone());
-        self.mark_run = None;
+        self.chosen = true;
         self.cursor = Some(path);
-        self.sync_board();
+        self.anchor.clone_from(&anchor);
+        self.mark_range(anchor.as_deref(), index);
         self.scroll_to_selected();
     }
 
@@ -246,12 +260,7 @@ impl Viewer {
             (Focus::Treemap, _) => {
                 self.clear_marks();
                 let before = self.board.get_selected_index();
-                match direction {
-                    Direction::Left => self.board.move_selected_left(),
-                    Direction::Right => self.board.move_selected_right(),
-                    Direction::Up => self.board.move_selected_up(),
-                    Direction::Down => self.board.move_selected_down(),
-                }
+                self.board.move_selected(direction);
                 match self.board.currently_selected() {
                     Some(tile) => {
                         let name = tile.name.clone();
@@ -294,21 +303,13 @@ impl Viewer {
             return;
         }
         let index = index.min(len - 1);
-        let path = self.rows[index].path.clone();
         if extend {
             // A ⇧ range runs over the rows as they are on show, a folder's opened in place
             // with the rest: the marks are the rows'.
-            let anchor = self.anchor.clone().or_else(|| self.cursor.clone());
-            self.selected = path.first().cloned();
-            self.chosen = true;
-            self.anchor = anchor.clone();
-            self.mark_range(anchor.as_deref(), index);
-            self.cursor = Some(path);
-            self.sync_board();
-            self.scroll_to_selected();
+            self.extend_to(index);
         } else {
             self.clear_marks();
-            self.select_row(path, true);
+            self.select_row(self.rows[index].path.clone(), true);
         }
     }
 

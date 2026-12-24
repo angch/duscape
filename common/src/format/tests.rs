@@ -1,4 +1,4 @@
-use super::{DisplayCount, DisplaySize, DisplaySizeRounded, truncate_middle};
+use super::{DisplayCount, DisplaySize, DisplaySizeRounded, printable, truncate_middle};
 
 #[test]
 fn one_item_is_counted_in_the_singular() {
@@ -276,4 +276,22 @@ mod relative_to {
         );
         assert_eq!(from(r"C:\Users", r"D:\data"), None);
     }
+}
+
+/// Eight hearts are sixteen cells, though their characters' widths add up to eight: by those the
+/// row was left whole, twice as wide as the room.
+#[test]
+fn a_row_is_measured_as_a_terminal_draws_it() {
+    let hearts = "\u{2764}\u{fe0f}".repeat(8);
+    let cut = truncate_middle(&hearts, 10);
+    assert_ne!(cut, hearts);
+    assert!(
+        unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 10,
+        "{cut}"
+    );
+}
+
+#[test]
+fn control_characters_are_not_printed() {
+    assert_eq!(printable("a\u{1b}[2Jb\nc\u{9b}é"), "a?[2Jb?c?é");
 }

@@ -5,19 +5,21 @@
 //! what actually left the disk. A window calls [`remove_counting`] on a thread of its own
 //! instead, and shows the [`Tally`] it keeps: a folder of thousands of files takes seconds.
 
+use ::std::ffi::OsStr;
 use ::std::fs;
 use ::std::io;
-use ::std::path::Path;
+use ::std::path::{Component, Path};
 use ::std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::FileToDelete;
 use crate::metafiles::is_metafile_path;
 
-/// Why `files` must not be deleted, if one of them must not, naming the first such: an NTFS
-/// metadata file the Windows walker added at a volume's root, or anything in a volume's local
-/// snapshots ([`crate::snapshots::FOLDER`]), which is no path on disk. The filesystem would
-/// refuse the one and find nothing at the other, but a viewer should refuse the whole request
-/// up front — deleting the rest of a selection and quietly skipping one would leave it unclear
+/// Why `files` must not be deleted, if one of them must not, naming the first such: one whose
+/// path is not one of plain names below the scan's folder, an NTFS metadata file the Windows
+/// walker added at a volume's root, or anything in a volume's local snapshots
+/// ([`crate::snapshots::FOLDER`]) or in an archive, which is no path on disk. The filesystem
+/// would refuse some and find nothing at others, but a viewer should refuse the whole request up
+/// front — deleting the rest of a selection and quietly skipping one would leave it unclear
 /// what happened.
 #[must_use]
 pub fn refused(files: &[FileToDelete]) -> Option<String> {
@@ -26,6 +28,9 @@ pub fn refused(files: &[FileToDelete]) -> Option<String> {
             .last()
             .map_or_default(|name| name.to_string_lossy().into_owned())
     };
+    if let Some(why) = files.iter().find_map(misnamed) {
+        return Some(why);
+    }
     if let Some(file) = files
         .iter()
         .find(|file| is_metafile_path(&file.path_in_filesystem, &file.path_to_file))
@@ -52,6 +57,31 @@ pub fn refused(files: &[FileToDelete]) -> Option<String> {
             crate::archive::display_name(&archive)
         ))
     })
+}
+
+/// Why `file`'s path cannot be trusted to stay below the scan's folder, if it cannot: no names at
+/// all, which is that folder itself, or a name that is not exactly one plain name. No listing of
+/// the kernel's holds one, but the ext4 and NTFS readers take names from the disk, where a
+/// crafted image can hold anything: joined on, `..` goes up, `/etc` starts again at the root and
+/// `C:` at the drive.
+fn misnamed(file: &FileToDelete) -> Option<String> {
+    if file.path_to_file.is_empty() {
+        return Some("The folder scanned is not deleted from inside it".to_string());
+    }
+    let name = file.path_to_file.iter().find(|name| !is_plain(name))?;
+    Some(format!(
+        "{name:?} is no name for a file, so what it would delete is not certain: check the disk"
+    ))
+}
+
+/// Whether `name` is one plain name: a single [`Component::Normal`] and all of it (`a/` and
+/// `a/.` have that component too), with no NUL and, on Windows, no `:`, which names a stream of
+/// another file.
+fn is_plain(name: &OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(Component::Normal(part)), None) if part == name)
+        && !name.as_encoded_bytes().contains(&0)
+        && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
 }
 
 /// Whether `file` is in the snapshots' folder: under its name at the root, and not on disk (a
@@ -96,7 +126,9 @@ impl Tally {
 }
 
 /// Remove `file` from disk: a file, or a folder and everything in it. A symbolic link or junction
-/// is removed itself, never what it points to. What [`refused`] refuses is refused here too.
+/// is removed itself, never what it points to, and a folder with a filesystem mounted in it is
+/// refused whole ([`io::ErrorKind::CrossesDevices`], naming the mount; Linux and macOS). What
+/// [`refused`] refuses is refused here too.
 pub fn remove(file: &FileToDelete) -> io::Result<()> {
     remove_counting(file, &Tally::default())
 }
@@ -172,27 +204,49 @@ fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
     Ok(())
 }
 
-/// Hold every path ancestor against renames while the path-based Windows APIs use it.
+/// Hold every path ancestor against renames while the path-based Windows APIs use it. One this
+/// user may not list is held by its attributes alone, as every one was before 2026-12-23: a
+/// folder below one can still be theirs to delete, and an open directory inside an ancestor
+/// keeps NTFS from renaming it anyway.
 #[cfg(windows)]
 fn lock_ancestors(root: &Path) -> io::Result<Vec<fs::File>> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
     let absolute = ::std::path::absolute(root)?;
     let mut paths: Vec<_> = absolute.ancestors().skip(1).collect();
     paths.reverse();
-    paths.into_iter().map(lock_directory).collect()
+    paths
+        .into_iter()
+        .map(|path| match lock_directory(path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                hold_directory(path, FILE_READ_ATTRIBUTES)
+            }
+            held => held,
+        })
+        .collect()
+}
+
+/// Hold the directory at `path` against being renamed, replaced or turned into a link.
+///
+/// Opened to be listed: Windows keeps to a handle's sharing only where it asked to read, write
+/// or delete, and one opened for the attributes alone holds nothing.
+#[cfg(windows)]
+fn lock_directory(path: &Path) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+    hold_directory(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
 }
 
 #[cfg(windows)]
-fn lock_directory(path: &Path) -> io::Result<fs::File> {
+fn hold_directory(path: &Path, access: u32) -> io::Result<fs::File> {
     use ::std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_READ,
     };
     // No FILE_SHARE_DELETE: a directory held by this handle cannot be renamed or replaced.
     // No FILE_SHARE_WRITE either: the directory cannot be turned into a reparse point.
     // Inspect the opened handle, not a separate path stat, before allowing traversal.
     let handle = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -392,6 +446,46 @@ mod tests {
         assert!(!dir.join("loose").exists());
         assert!(!dir.join("folder").exists());
         assert!(remove(&to_delete(dir.clone(), &["loose"], FileType::File)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A path that is not one of plain names is refused before anything looks at the disk: it
+    /// would leave the scan's folder, and here reach a file beside it.
+    #[test]
+    fn a_name_that_leaves_the_folder_is_refused() {
+        let dir = ::std::env::temp_dir().join("duscape_delete_misnamed_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scan").join("a")).expect("create folders");
+        fs::write(dir.join("keep"), b"x").expect("write");
+        let keep = dir.join("keep");
+        let keep = keep.to_str().expect("a plain path");
+        for path in [
+            &["..", "keep"][..],
+            &["../keep"],
+            &["a", "../../keep"],
+            &[keep],
+            &["a", "."],
+            &["a/"],
+            &["a/."],
+            &["a", ""],
+            &["a\0b"],
+            &[],
+        ] {
+            let file = to_delete(dir.join("scan"), path, FileType::File);
+            assert!(refused(::std::slice::from_ref(&file)).is_some(), "{path:?}");
+            let error = remove(&file).expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path:?}");
+        }
+        if cfg!(windows) {
+            for name in ["C:", "C:x", r"a\b", "file:stream"] {
+                assert!(refused(&[to_delete(dir.join("scan"), &[name], FileType::File)]).is_some());
+            }
+        }
+        assert!(dir.join("keep").exists() && dir.join("scan").join("a").exists());
+        for name in ["a", "..a", "a..", "-rf", " ", "a b"] {
+            let file = to_delete(dir.join("scan"), &[name], FileType::File);
+            assert_eq!(refused(&[file]), None, "{name:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

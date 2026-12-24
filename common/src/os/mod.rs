@@ -13,6 +13,8 @@ pub use self::windows::{
     FileIdentity, enable_backup_privilege, file_identity, is_network, is_user_admin, link_count,
     set_sparse, size_on_disk_fast, volume_free, volume_id, volume_used,
 };
+#[cfg(windows)]
+pub(crate) use self::windows::{free_and_total, until_nul, volume_root, wide};
 
 #[cfg(target_os = "macos")]
 mod purgeable;
@@ -28,6 +30,11 @@ pub fn volume_purgeable(_path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "linux")]
+pub mod fiemap;
+#[cfg(unix)]
+pub mod mounts;
 
 mod volumes;
 pub use volumes::{Volume, volumes};

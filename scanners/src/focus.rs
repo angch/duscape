@@ -128,3 +128,57 @@ mod tests {
         assert_eq!(names(&queue), ["a", "c", "d"]);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use ::std::path::{Path, PathBuf};
+    use proptest::prelude::*;
+
+    use super::{Focus, arrange, take_toward};
+
+    fn a_path(depth: ::std::ops::Range<usize>) -> impl Strategy<Value = PathBuf> {
+        prop::collection::vec("[ab]", depth).prop_map(|names| {
+            names
+                .iter()
+                .fold(PathBuf::from("/r"), |path, name| path.join(name))
+        })
+    }
+
+    /// The oracle: under `focus`, or on the way down to it.
+    fn toward(focus: &Path, job: &Path) -> bool {
+        job.starts_with(focus) || focus.starts_with(job)
+    }
+
+    proptest! {
+        /// No directory is lost or read twice for the focus's sake, whoever takes them, and those
+        /// toward it are popped before the rest.
+        #[test]
+        fn steering_reorders_the_jobs_and_loses_none(
+            paths in prop::collection::vec(a_path(0..4), 0..12),
+            // The root in focus is no focus: everything is under it.
+            to in a_path(1..4),
+            stolen in 0..4usize,
+        ) {
+            let focus = Focus::new();
+            let mut watch = focus.watch_under(Path::new("/r"));
+            focus.set(Some(to.clone()));
+            let mut stack: Vec<(usize, PathBuf)> = paths.iter().cloned().enumerate().collect();
+            let mut all = Vec::new();
+            for _ in 0..stolen {
+                match take_toward(&mut watch, &mut stack, |job| job.1.as_path()) {
+                    Some(job) => {
+                        prop_assert!(toward(&to, &job.1));
+                        all.push(job.0);
+                    }
+                    None => prop_assert!(!stack.iter().any(|job| toward(&to, &job.1))),
+                }
+            }
+            let pushed = stack.len();
+            arrange(&mut watch, &mut stack, pushed, |job| job.1.as_path());
+            prop_assert!(stack.is_sorted_by_key(|job| toward(&to, &job.1)));
+            all.extend(stack.iter().map(|job| job.0));
+            all.sort_unstable();
+            prop_assert_eq!(all, (0..paths.len()).collect::<Vec<_>>());
+        }
+    }
+}

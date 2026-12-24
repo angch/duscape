@@ -1,6 +1,8 @@
 //! What the desktop viewers (Windows, macOS, Linux) share, with no toolkit in it: [`state::Viewer`]
 //! is what a window shows and how it answers input, [`scan`] runs the first scan with its live
-//! outline, [`preview`] reads the file in hand, [`menu`] is what the right-click menu offers,
+//! outline, [`preview`] reads the file in hand, [`input`] answers a key, a click and
+//! the wheel, [`labels`] fits the breadcrumbs and the tiles' labels into their room, [`cli`] is a
+//! window's own command line, [`menu`] is what the right-click menu offers,
 //! [`passes`] which paint of a layout is in a hurry and which in full, and [`icon`] is the app's
 //! icon, drawn by the treemap.
 //! Each viewer turns its toolkit's events into calls here and draws what is here, so the
@@ -13,8 +15,11 @@
 pub const APP_ID: &str = "io.github.angch.duscape";
 
 pub mod chooser;
+pub mod cli;
 pub mod deleting;
 pub mod icon;
+pub mod input;
+pub mod labels;
 pub mod menu;
 pub mod passes;
 pub mod preview;

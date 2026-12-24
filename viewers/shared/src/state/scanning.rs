@@ -39,15 +39,13 @@ impl Viewer {
     pub fn finish_scan(&mut self, mut tree: FileTree) {
         tree.adopt_navigation_from(&self.tree);
         self.entries_scanned = tree.get_total_descendants();
+        let was = self.tree.current_folder_names.clone();
         let outline = ::std::mem::replace(&mut self.tree, ManuallyDrop::new(tree));
         drop_later(ManuallyDrop::into_inner(outline));
         self.scanning = false;
         self.scan_took = Some(self.scan_started.elapsed());
         self.last_read = None;
-        if self.tree.current_folder_names.len() < self.zooms.len() {
-            self.zooms.truncate(self.tree.current_folder_names.len());
-            self.board.reset_zoom_index();
-        }
+        self.follow_tree(&was);
         self.refresh_steady();
         if self.selected.is_none() {
             self.select_first();
@@ -163,11 +161,7 @@ impl Viewer {
             return;
         }
         if finished.changed {
-            if self.tree.current_folder_names != navigated_to {
-                self.zooms.clear();
-                self.board.reset_zoom_index();
-                self.clear_marks();
-            }
+            self.follow_tree(&navigated_to);
             self.leave_vanished_folders();
             // The file in hand may have changed on disk too.
             self.preview_for = None;

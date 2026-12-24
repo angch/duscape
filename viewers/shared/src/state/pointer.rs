@@ -3,8 +3,7 @@
 
 use ::std::ffi::OsString;
 use ::std::time::{Duration, Instant};
-use libduscape::FileOrFolder;
-use libduscape::tiles::{FileMetadata, FileType};
+use libduscape::tiles::{FileMetadata, FileType, entry_in_folder};
 
 use super::*;
 
@@ -70,16 +69,9 @@ impl Viewer {
         self.focus = focus;
         if mods.range {
             // Over the rows on show: a nested tile's folders open first, so its row is one.
-            let anchor = self.anchor.clone().or_else(|| self.cursor.clone());
             self.open_above(&path);
             let to = self.rows.iter().position(|row| row.path == path)?;
-            self.mark_range(anchor.as_deref(), to);
-            self.selected = Some(name.clone());
-            self.chosen = true;
-            self.anchor = anchor;
-            self.cursor = Some(path);
-            self.sync_board();
-            self.scroll_to_selected();
+            self.extend_to(to);
         } else if mods.toggle {
             // Starting a selection takes in the row already in hand, as a file manager does —
             // but only one the user picked, never one the viewer placed there.
@@ -233,15 +225,7 @@ impl Viewer {
     /// The entry at `path` from the listed folder, as the list would give it.
     pub(super) fn entry_at(&self, path: &[OsString]) -> Option<FileMetadata> {
         let (last, parents) = path.split_last()?;
-        let mut folder = self.tree.get_current_folder();
-        for name in parents {
-            match folder.contents.get(name)? {
-                FileOrFolder::Folder(inside) => folder = inside,
-                FileOrFolder::File(_) => return None,
-            }
-        }
-        libduscape::tiles::files_in_folder(folder, 0, self.tree.shown)
-            .into_iter()
-            .find(|entry| &entry.name == last)
+        let folder = self.tree.get_current_folder().folder_at(parents)?;
+        entry_in_folder(folder, last, self.tree.shown)
     }
 }

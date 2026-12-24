@@ -1,6 +1,6 @@
 //! Moving through the tree: into a folder and up, to a depth, the zoom, and which size is shown.
 
-use ::std::ffi::OsStr;
+use ::std::ffi::{OsStr, OsString};
 use ::std::time::Instant;
 use libduscape::FileOrFolder;
 use libduscape::model::SizeKind;
@@ -29,11 +29,7 @@ impl Viewer {
         self.zooms.push(self.board.zoom_level);
         self.tree.enter_folder(name);
         self.board.reset_zoom_index();
-        self.clear_marks();
-        self.expansion.clear();
-        self.hover = None;
-        self.hover_row = None;
-        self.list_top = 0;
+        self.forget_view();
         self.refresh();
         self.select_first();
         true
@@ -46,13 +42,37 @@ impl Viewer {
         };
         self.tree.leave_folder();
         self.board.set_zoom_index(self.zooms.pop().unwrap_or(0));
-        self.clear_marks();
-        self.expansion.clear();
-        self.hover = None;
-        self.hover_row = None;
+        self.forget_view();
         self.refresh();
         self.select(Some(left), false);
         true
+    }
+
+    /// The folder shown is another one now: what was in hand, marked, opened in place, pointed
+    /// at or scrolled to was the last one's. All of it is kept by name, so left behind it lands
+    /// on whatever has the same names here — and a delete with it.
+    pub(super) fn forget_view(&mut self) {
+        self.clear_marks();
+        self.expansion.clear();
+        self.selected = None;
+        self.cursor = None;
+        self.anchor = None;
+        self.chosen = false;
+        self.hover = None;
+        self.hover_row = None;
+        self.hover_nested = None;
+        self.drop_peek();
+        self.list_top = 0;
+    }
+
+    /// Another tree is in the place of the one shown at the folder `was`, which it may not hold:
+    /// the root is shown then, with nothing of the old place carried to it.
+    pub(super) fn follow_tree(&mut self, was: &[OsString]) {
+        if self.tree.current_folder_names != was {
+            self.zooms.clear();
+            self.board.reset_zoom_index();
+            self.forget_view();
+        }
     }
 
     /// Up to the folder `depth` levels below the root: a breadcrumb.

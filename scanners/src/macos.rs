@@ -16,13 +16,14 @@ use ::std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use ::std::os::unix::ffi::OsStringExt;
 use ::std::os::unix::fs::OpenOptionsExt;
 use ::std::path::{Path, PathBuf};
-use ::std::sync::atomic::{AtomicBool, Ordering};
+use ::std::sync::Arc;
 use ::std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use ::std::sync::{Arc, Condvar, Mutex, PoisonError};
 use ::std::thread;
 
 use crate::focus::{Focus, FocusWatch};
-use crate::{DirEntries, EntryMeta};
+use crate::mount::Mount;
+use crate::queue::{Jobs, SharedQueue};
+use crate::{DirEntries, EntryMeta, ScanOptions};
 use libduscape::nas;
 
 /// An entry inside a directory, named relative to it.
@@ -183,42 +184,8 @@ impl SizeAttribute {
         *self
             .per_device
             .entry(device)
-            .or_insert_with(|| is_msdos(fd))
+            .or_insert_with(|| Mount::of(fd).is_some_and(|mount| mount.kind == "msdos"))
     }
-}
-
-/// Whether the filesystem mounted at `path` is on another machine: SMB, NFS, AFP, WebDAV and the
-/// like, which the kernel marks by leaving out `MNT_LOCAL`. Unknown counts as local.
-pub(crate) fn is_remote(path: &Path) -> bool {
-    use ::std::os::unix::ffi::OsStrExt;
-    let Ok(path) = ::std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `status` is a writable `statfs` allocation.
-    if unsafe { libc::statfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: `statfs` returning zero means it initialized the structure.
-    let status = unsafe { status.assume_init() };
-    status.f_flags & libc::MNT_LOCAL as u32 == 0
-}
-
-/// Whether the filesystem behind `fd` is the macOS FAT driver, whose `ATTR_FILE_ALLOCSIZE` is zero.
-fn is_msdos(fd: RawFd) -> bool {
-    let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the descriptor is owned and open, and `status` is a writable `statfs` allocation.
-    if unsafe { libc::fstatfs(fd, status.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: `fstatfs` returning zero means it initialized the structure.
-    let status = unsafe { status.assume_init() };
-    status
-        .f_fstypename
-        .iter()
-        .take_while(|character| **character != 0)
-        .map(|character| *character as u8)
-        .eq(b"msdos".iter().copied())
 }
 
 /// Attributes every record must carry for the fixed-layout parse above to be valid.
@@ -515,45 +482,26 @@ struct Job {
     firmlink: bool,
 }
 
-/// Directories still to be read, shared by the worker pool.
-struct Queue {
-    state: Mutex<QueueState>,
-    wakeup: Condvar,
-    /// Set when the consumer has gone away and the remaining work no longer matters.
-    stop: AtomicBool,
-}
-
-struct QueueState {
+/// The directories waiting, those toward the folder the user is in (`crate::focus`) first.
+struct Waiting {
     /// Used as a stack: depth-first keeps the queue short and the parent directory cache-warm.
     pending: Vec<Job>,
-    /// The jobs toward the folder the user is in (`crate::focus`), served before `pending`.
+    /// The jobs toward the focus, served before `pending`.
     toward: Vec<Job>,
-    /// Workers currently reading a directory; the walk is over when this and `pending` are empty.
-    working: usize,
     focus: FocusWatch,
 }
 
-impl QueueState {
-    /// Take `jobs` in, those toward the focus onto their own stack. The focus having moved,
-    /// both stacks are sorted again first.
-    fn absorb(&mut self, jobs: Vec<Job>) {
+impl Waiting {
+    /// The focus having moved, both stacks are placed again by the new one.
+    fn follow_focus(&mut self) {
         if self.focus.refresh() {
-            self.sort_again();
+            let toward = ::std::mem::take(&mut self.toward);
+            let pending = ::std::mem::take(&mut self.pending);
+            self.place(toward.into_iter().chain(pending));
         }
-        self.place(jobs);
     }
 
-    /// The focus moved: both stacks placed again by the new one.
-    fn sort_again(&mut self) {
-        let all: Vec<Job> = self
-            .toward
-            .drain(..)
-            .chain(self.pending.drain(..))
-            .collect();
-        self.place(all);
-    }
-
-    fn place(&mut self, jobs: Vec<Job>) {
+    fn place(&mut self, jobs: impl IntoIterator<Item = Job>) {
         if self.focus.current().is_none() {
             self.pending.extend(jobs);
             return;
@@ -566,69 +514,19 @@ impl QueueState {
             }
         }
     }
-
-    fn next(&mut self) -> Option<Job> {
-        if self.focus.refresh() {
-            self.sort_again();
-        }
-        self.toward.pop().or_else(|| self.pending.pop())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.toward.is_empty() && self.pending.is_empty()
-    }
 }
 
-impl Queue {
-    fn push_all(&self, jobs: Vec<Job>) {
-        if jobs.is_empty() {
-            return;
-        }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.absorb(jobs);
-        self.wakeup.notify_all();
+impl Jobs for Waiting {
+    type Job = Job;
+
+    fn put(&mut self, jobs: Vec<Job>) {
+        self.follow_focus();
+        self.place(jobs);
     }
 
-    /// Abandon the rest of the walk and wake every worker waiting for more of it.
-    ///
-    /// Without this, dropping a walk early would leave the workers to finish the whole tree while
-    /// the consumer waited to join them — on a whole disk, half a minute of scanning nobody wants.
-    fn request_stop(&self) {
-        // Taken so that a worker cannot be between checking the flag and waiting on the condvar.
-        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.stop.store(true, Ordering::Release);
-        self.wakeup.notify_all();
-    }
-
-    /// Claim the next directory, or `None` once the walk is over or abandoned.
-    fn pop(&self) -> Option<Job> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return None;
-            }
-            if let Some(job) = state.next() {
-                state.working += 1;
-                return Some(job);
-            }
-            if state.working == 0 {
-                // Nothing pending, and nobody left who could produce more.
-                self.wakeup.notify_all();
-                return None;
-            }
-            state = self
-                .wakeup
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn finish(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.working -= 1;
-        if state.working == 0 && state.is_empty() {
-            self.wakeup.notify_all();
-        }
+    fn take(&mut self) -> Option<Job> {
+        self.follow_focus();
+        self.toward.pop().or_else(|| self.pending.pop())
     }
 }
 
@@ -736,123 +634,127 @@ fn mount_left_out(path: &Path, real_root: &Path, snapshots: bool) -> Option<DirE
 /// The iterator ends when the whole tree has been read. Dropping it early stops the workers.
 // The disk image's volume is `image_left_out` and the snapshot `snapshot_left_out`, private
 // (kept out of the public docs, which cannot link them).
-pub fn walk_macos(
-    root: &Path,
-    threads: usize,
-    max_depth: Option<usize>,
-    one_file_system: bool,
-    snapshots: bool,
-    focus: &Focus,
-) -> MacosWalk {
-    // Which filesystem the scan starts on. A mount point leading back to it is a second route to
-    // files the scan already reaches, rather than somewhere new.
-    let root_device = ::std::fs::metadata(root)
-        .map_or_default(|metadata| ::std::os::unix::fs::MetadataExt::dev(&metadata));
-    // The root as it is on its volume, to tell whether a disk image is inside the scan.
-    let real_root: Arc<Path> =
-        Arc::from(crate::disk_image::real_path(root).unwrap_or_else(|| root.to_path_buf()));
-    let queue = Arc::new(Queue {
-        state: Mutex::new(QueueState {
-            pending: vec![Job {
-                path: root.to_path_buf(),
-                depth: 0,
-                listed_inode: 0,
-                // The root is always read, mount point or not.
-                firmlink: true,
-            }],
-            toward: Vec::new(),
-            working: 0,
-            focus: focus.watch_under(root),
-        }),
-        wakeup: Condvar::new(),
-        stop: AtomicBool::new(false),
+pub fn walk_macos(root: &Path, threads: usize, options: ScanOptions, focus: &Focus) -> MacosWalk {
+    let queue = Arc::new(SharedQueue::new(Waiting {
+        pending: vec![Job {
+            path: root.to_path_buf(),
+            depth: 0,
+            listed_inode: 0,
+            // The root is always read, mount point or not.
+            firmlink: true,
+        }],
+        toward: Vec::new(),
+        focus: focus.watch_under(root),
+    }));
+    let walker = Arc::new(Walker {
+        options,
+        root_device: ::std::fs::metadata(root)
+            .map_or_default(|metadata| ::std::os::unix::fs::MetadataExt::dev(&metadata)),
+        real_root: crate::disk_image::real_path(root).unwrap_or_else(|| root.to_path_buf()),
     });
     let (sender, receiver): (SyncSender<DirEntries>, Receiver<DirEntries>) =
-        sync_channel(threads * 4);
+        sync_channel(threads.max(1) * 4);
 
-    let workers: Vec<_> = (0..threads.max(1))
+    let workers = (0..threads.max(1))
         .map(|_| {
             let queue = Arc::clone(&queue);
+            let walker = Arc::clone(&walker);
             let sender = sender.clone();
-            let real_root = Arc::clone(&real_root);
             thread::Builder::new()
                 .name("macos_scanner".to_string())
                 .spawn(move || {
                     let mut buffer = AlignedBuffer([0; BUFFER_BYTES]);
                     let mut size = SizeAttribute::new();
-                    while let Some(job) = queue.pop() {
-                        // `dua-core` descends into a directory entry whose own depth is below the
-                        // limit; a job's depth is that same depth, so the test matches it. Only
-                        // the root can reach here, since children are filtered before queueing.
-                        if max_depth.is_some_and(|max| job.depth >= max) {
-                            queue.finish();
-                            continue;
+                    while let Some(job) = queue.next() {
+                        let (directory, children) = walker.visit(&job, &mut size, &mut buffer);
+                        // Sent before its children are queued, so that a consumer sees each
+                        // directory before those inside it: a tree's builder, and the saved
+                        // scan, whose records name their parent's.
+                        if directory.is_some_and(|directory| sender.send(directory).is_err()) {
+                            queue.stop();
+                            return;
                         }
-                        let stop;
-                        match read_dir_bulk(&job.path, &mut size, &mut buffer) {
-                            Ok(mut read) => {
-                                // A directory whose opened inode differs from the one its parent
-                                // listed has something mounted over it.
-                                let mounted = read.inode != job.listed_inode && !job.firmlink;
-                                // Reaching the starting filesystem again through a mount point
-                                // means those files are already being counted by another path --
-                                // macOS mounts the data volume at `/System/Volumes/Data` and also
-                                // grafts it into `/` with firmlinks -- so descending would count
-                                // everything twice.
-                                let already_counted = read.device == root_device;
-                                // A network share holds another machine's files, not this disk's
-                                // (see `linux::filesystem::NETWORK`). Asked only at a mount point.
-                                if mounted
-                                    && (one_file_system || already_counted || is_remote(&job.path))
-                                {
-                                    queue.finish();
-                                    continue;
-                                }
-                                // A counted disk image's volume, or a snapshot: walked, twice.
-                                if mounted
-                                    && let Some(left) =
-                                        mount_left_out(&job.path, &real_root, snapshots)
-                                {
-                                    let stop = sender.send(left).is_err();
-                                    queue.finish();
-                                    if stop {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                let descend = max_depth.is_none_or(|max| job.depth + 1 < max);
-                                let left_out = leave_out(&mut read.entries, descend, snapshots);
-                                let children = if descend {
-                                    children(&read, job.depth + 1, &left_out)
-                                } else {
-                                    Vec::new()
-                                };
-                                // Sent before its children are queued so that a consumer building
-                                // a tree sees each directory before the directories inside it.
-                                stop = sender.send(read.entries).is_err();
-                                queue.push_all(children);
-                            }
-                            Err(error) => {
-                                let mut unreadable = DirEntries::new(Arc::from(job.path.as_path()));
-                                unreadable.fail("open", None, error);
-                                stop = sender.send(unreadable).is_err();
-                            }
-                        }
-                        queue.finish();
-                        if stop {
-                            break;
-                        }
+                        queue.done(children);
                     }
                 })
                 .expect("could not spawn scan worker")
         })
         .collect();
-    drop(sender);
 
     MacosWalk {
         receiver,
-        workers: Some(workers),
+        workers,
         queue,
+    }
+}
+
+/// What every worker of a walk goes by.
+struct Walker {
+    options: ScanOptions,
+    /// Which filesystem the scan starts on. A mount point leading back to it is a second route
+    /// to files the scan already reaches, rather than somewhere new.
+    root_device: u64,
+    /// The root as it is on its volume, to tell whether a disk image is inside the scan.
+    real_root: PathBuf,
+}
+
+impl Walker {
+    /// Read the directory of `job`: what to hand on, if the walk goes into it at all, and the
+    /// directories in it to read next.
+    fn visit(
+        &self,
+        job: &Job,
+        size: &mut SizeAttribute,
+        buffer: &mut AlignedBuffer,
+    ) -> (Option<DirEntries>, Vec<Job>) {
+        let max_depth = self.options.max_depth;
+        // Only the root can be past the depth here, since children are not queued there.
+        if max_depth.is_some_and(|max| job.depth >= max) {
+            return (None, Vec::new());
+        }
+        let mut read = match read_dir_bulk(&job.path, size, buffer) {
+            Ok(read) => read,
+            Err(error) => {
+                let mut unreadable = DirEntries::new(Arc::from(job.path.as_path()));
+                unreadable.fail("open", None, error);
+                return (Some(unreadable), Vec::new());
+            }
+        };
+        if self.is_mount(job, &read) {
+            // The starting filesystem again: its files are already being counted by another
+            // path — macOS mounts the data volume at `/System/Volumes/Data` and also grafts it
+            // into `/` with firmlinks. A network share holds another machine's files, not this
+            // disk's (see `linux::filesystem::NETWORK`).
+            if self.options.one_file_system
+                || read.device == self.root_device
+                || libduscape::os::is_network(&job.path)
+            {
+                return (None, Vec::new());
+            }
+            // A counted disk image's volume, or a snapshot: walked, twice.
+            if let Some(left) = mount_left_out(&job.path, &self.real_root, self.options.snapshots) {
+                return (Some(left), Vec::new());
+            }
+        }
+        let descend = max_depth.is_none_or(|max| job.depth + 1 < max);
+        let left_out = leave_out(&mut read.entries, descend, self.options.snapshots);
+        let children = if descend {
+            children(&read, job.depth + 1, &left_out)
+        } else {
+            Vec::new()
+        };
+        (Some(read.entries), children)
+    }
+
+    /// Whether something is mounted over the directory `job`, as `read`: its inode is not the
+    /// one its parent listed. So it is, too, for a folder removed and made again between the
+    /// two — a build's output folder — which on the scan's own device was taken for the data
+    /// volume met again and left out with all it holds; there the mount table is asked.
+    fn is_mount(&self, job: &Job, read: &DirRead) -> bool {
+        read.inode != job.listed_inode
+            && !job.firmlink
+            && (read.device != self.root_device
+                || Mount::at(&job.path).is_some_and(|mount| mount.on == job.path))
     }
 }
 
@@ -860,38 +762,26 @@ pub fn walk_macos(
 /// so it outlives the arguments it was made from.
 pub struct MacosWalk {
     receiver: Receiver<DirEntries>,
-    workers: Option<Vec<thread::JoinHandle<()>>>,
-    queue: Arc<Queue>,
+    workers: Vec<thread::JoinHandle<()>>,
+    queue: Arc<SharedQueue<Waiting>>,
 }
 
 impl Iterator for MacosWalk {
     type Item = DirEntries;
     fn next(&mut self) -> Option<DirEntries> {
-        match self.receiver.recv() {
-            Ok(entries) => Some(entries),
-            Err(_) => {
-                self.join();
-                None
-            }
-        }
-    }
-}
-
-impl MacosWalk {
-    fn join(&mut self) {
-        for worker in self.workers.take().into_iter().flatten() {
-            let _ = worker.join();
-        }
+        self.receiver.recv().ok()
     }
 }
 
 impl Drop for MacosWalk {
     fn drop(&mut self) {
-        self.queue.request_stop();
+        self.queue.stop();
         // Draining releases any worker blocked sending into a full channel, so it can reach the
         // top of its loop and see that the walk has been abandoned.
         while self.receiver.recv().is_ok() {}
-        self.join();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -1029,9 +919,7 @@ mod tests {
         let total: u64 = walk_macos(
             &mount,
             2,
-            None,
-            false,
-            false,
+            crate::ScanOptions::default(),
             &crate::focus::Focus::default(),
         )
         .flat_map(|directory| {
@@ -1049,6 +937,40 @@ mod tests {
              `msdosfs` reports ATTR_FILE_ALLOCSIZE as zero while claiming to return it, \
              so the walk must fall back to ATTR_FILE_DATALENGTH there."
         );
+    }
+
+    /// A folder removed and made again between its listing and its reading has another inode,
+    /// as a mount point does: it is walked, where the data volume met again is not.
+    #[test]
+    fn a_folder_made_again_under_the_walk_is_no_mount() {
+        use super::{AlignedBuffer, BUFFER_BYTES, Job, Walker};
+        let dir = ::std::env::temp_dir().join("duscape_made_again_test");
+        let _ = ::std::fs::remove_dir_all(&dir);
+        ::std::fs::create_dir_all(dir.join("inside")).expect("create");
+        let visit = |path: PathBuf| {
+            let walker = Walker {
+                options: crate::ScanOptions::default(),
+                root_device: open_dir(&path).1,
+                real_root: PathBuf::from("/"),
+            };
+            let job = Job {
+                path,
+                depth: 1,
+                listed_inode: 1, // another than it has now
+                firmlink: false,
+            };
+            let mut buffer = AlignedBuffer([0; BUFFER_BYTES]);
+            walker.visit(&job, &mut SizeAttribute::new(), &mut buffer)
+        };
+        let (read, children) = visit(dir.canonicalize().expect("canonical"));
+        let _ = ::std::fs::remove_dir_all(&dir);
+        assert_eq!(read.map(|read| read.len()), Some(1));
+        assert_eq!(children.len(), 1);
+
+        let data = PathBuf::from("/System/Volumes/Data");
+        if data.is_dir() {
+            assert!(visit(data).0.is_none(), "the data volume, met again");
+        }
     }
 
     /// A clone is keyed by its data stream where the flags say so or its id is not its inode;
@@ -1175,7 +1097,12 @@ mod tests {
 
         let mut noted = Vec::new();
         let mut inside = 0;
-        for directory in walk_macos(&dir, 2, None, false, false, &crate::focus::Focus::default()) {
+        for directory in walk_macos(
+            &dir,
+            2,
+            crate::ScanOptions::default(),
+            &crate::focus::Focus::default(),
+        ) {
             if directory.path.ends_with("mounted") {
                 inside += directory.iter().count();
                 noted.extend(directory.issues.examples.iter().map(|issue| issue.action));

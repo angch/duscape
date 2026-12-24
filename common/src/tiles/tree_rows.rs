@@ -84,7 +84,7 @@ impl Expansion {
         kind: SizeKind,
         out: &mut Vec<Row>,
     ) {
-        for entry in files_in_folder(folder, 0, kind) {
+        for entry in files_in_folder(folder, kind) {
             prefix.push(entry.name.clone());
             let open = entry.file_type == FileType::Folder && self.is_open(prefix);
             let child = if open {

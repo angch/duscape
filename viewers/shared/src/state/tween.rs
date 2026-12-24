@@ -28,15 +28,6 @@ pub(super) struct Tween {
     insides: Vec<Option<Inside>>,
 }
 
-fn area(tile: &Tile) -> Area {
-    Area {
-        x: tile.x,
-        y: tile.y,
-        width: tile.width,
-        height: tile.height,
-    }
-}
-
 fn place(tile: &mut Tile, area: Area) {
     tile.x = area.x;
     tile.y = area.y;
@@ -115,8 +106,8 @@ impl Viewer {
             .board
             .tiles
             .iter()
-            .map(area)
-            .chain(self.nested.iter().map(|tile| area(&tile.tile)));
+            .map(Tile::area)
+            .chain(self.nested.iter().map(|tile| tile.tile.area()));
         Some(keys.into_iter().zip(areas).collect())
     }
 
@@ -134,8 +125,8 @@ impl Viewer {
         self.tween = Some(Tween {
             start: Instant::now(),
             from,
-            board: self.board.tiles.iter().map(area).collect(),
-            nested: self.nested.iter().map(|tile| area(&tile.tile)).collect(),
+            board: self.board.tiles.iter().map(Tile::area).collect(),
+            nested: self.nested.iter().map(|tile| tile.tile.area()).collect(),
             board_insides: ::std::mem::take(&mut self.board_insides),
             insides,
         });
@@ -177,5 +168,29 @@ impl Viewer {
             keys.push(path_key(&hasher, parent, &tile.tile.name));
         }
         keys
+    }
+}
+
+/// Proofs run by the Kani model checker (`make verify`).
+#[cfg(kani)]
+mod proofs {
+    use super::{Area, between};
+
+    /// Part way in a slide a tile's edge is between where it was and where it goes, and at the
+    /// slide's ends it is there: no tile overshoots, wraps past zero or stops short.
+    #[kani::proof]
+    fn a_slide_stays_between_its_ends() {
+        let (from, to): (u16, u16) = (kani::any(), kani::any());
+        let t: f64 = kani::any();
+        kani::assume((0.0..=1.0).contains(&t));
+        // The four sides are the same arithmetic each on its own: one is enough.
+        let side = |x| Area {
+            x,
+            ..Area::default()
+        };
+        let at = between(side(from), side(to), t).x;
+        assert!(from.min(to) <= at && at <= from.max(to));
+        assert!(t > 0.0 || at == from);
+        assert!(t < 1.0 || at == to);
     }
 }

@@ -1,22 +1,30 @@
-use ::std::iter::FromIterator;
-use ::unicode_width::UnicodeWidthChar;
+use ::unicode_width::UnicodeWidthStr;
 
-fn truncate_iter_to_unicode_width<Input, Collect>(iter: Input, width: usize) -> Collect
-where
-    Input: Iterator<Item = char>,
-    Collect: FromIterator<char>,
-{
-    let mut chunk_width = 0;
-    iter.take_while(|ch| {
-        chunk_width += ch.width().unwrap_or(0);
-        chunk_width <= width
-    })
-    .collect()
+/// The longest start of `text` at most `width` terminal cells wide.
+///
+/// Measured as a string, as a terminal draws it, not a character at a time: `❤️` is two cells
+/// and its characters' widths add up to one, so a row of them cut by character came out twice
+/// as wide as asked.
+#[must_use]
+pub fn start_within(text: &str, width: usize) -> &str {
+    let end = text
+        .char_indices()
+        .map(|(at, ch)| at + ch.len_utf8())
+        .take_while(|&end| text[..end].width() <= width)
+        .last();
+    &text[..end.unwrap_or(0)]
 }
 
-/// The width of `text` in terminal cells.
-fn unicode_width(text: &str) -> usize {
-    text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
+/// The longest end of `text` at most `width` terminal cells wide, as [`start_within`] measures.
+#[must_use]
+pub fn end_within(text: &str, width: usize) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .map(|(at, _)| at)
+        .take_while(|&start| text[start..].width() <= width)
+        .last();
+    &text[start.unwrap_or(text.len())..]
 }
 
 /// `row` cut in its middle to at most `max_length` cells: its start, `[...]` (`[..]` for an odd
@@ -29,19 +37,15 @@ fn unicode_width(text: &str) -> usize {
 pub fn truncate_middle(row: &str, max_length: u16) -> String {
     let max_length = usize::from(max_length);
     if max_length < 6 {
-        truncate_iter_to_unicode_width(row.chars(), max_length)
-    } else if unicode_width(row) > max_length {
+        start_within(row, max_length).to_string()
+    } else if row.width() > max_length {
         let (mark, split_point) = if max_length.is_multiple_of(2) {
             ("[...]", max_length / 2 - 2)
         } else {
             ("[..]", max_length / 2 - 1)
         };
-        let first_slice = truncate_iter_to_unicode_width::<_, String>(row.chars(), split_point);
-        let room = max_length - mark.len() - unicode_width(&first_slice);
-        let second_slice = truncate_iter_to_unicode_width::<_, Vec<_>>(row.chars().rev(), room)
-            .into_iter()
-            .rev()
-            .collect::<String>();
+        let first_slice = start_within(row, split_point);
+        let second_slice = end_within(row, max_length - mark.len() - first_slice.width());
         format!("{first_slice}{mark}{second_slice}")
     } else {
         row.to_string()

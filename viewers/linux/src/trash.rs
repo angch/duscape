@@ -4,7 +4,6 @@
 //! file came from so it can be put back.
 
 use ::std::ffi::OsString;
-use ::std::fmt::Write as _;
 use ::std::io::Write;
 use ::std::os::unix::fs::MetadataExt;
 use ::std::path::{Path, PathBuf};
@@ -71,7 +70,13 @@ fn move_to_trash(path: &Path, trash_dir: &Path, recorded: &Path) -> std::io::Res
         .parent()
         .ok_or_else(|| std::io::Error::other("trash has no parent"))?;
     std::fs::create_dir_all(parent)?;
-    let parent = at::open(parent, DIRECTORY, Mode::empty())?;
+    // Up to here a link is the user's own arrangement (`~/.local/share` kept on another disk),
+    // and followed; the Trash itself and what is in it must be real folders, `private_dir`.
+    let parent = at::open(
+        parent,
+        DIRECTORY.difference(OFlags::NOFOLLOW),
+        Mode::empty(),
+    )?;
     let trash = private_dir(
         &parent,
         trash_dir
@@ -90,7 +95,7 @@ fn move_to_trash(path: &Path, trash_dir: &Path, recorded: &Path) -> std::io::Res
     )?;
     let contents = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        percent_encode(recorded.as_os_str().as_encoded_bytes()),
+        libduscape::launch::percent_encode(recorded.as_os_str().as_encoded_bytes()),
         iso8601(SystemTime::now())
     );
     for attempt in 0..10_000u32 {
@@ -189,21 +194,6 @@ fn trash_dir_for(path: &Path, dev: u64) -> Result<(PathBuf, PathBuf), String> {
     Ok((dir, relative))
 }
 
-fn percent_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
-
 /// `YYYY-MM-DDThh:mm:ss`, in UTC: the specification wants local time, but a reader takes either
 /// and nothing here knows the zone.
 fn iso8601(time: SystemTime) -> String {
@@ -241,14 +231,6 @@ mod tests {
         // 2026-09-24 12:34:56 UTC.
         let time = UNIX_EPOCH + ::std::time::Duration::from_secs(1_790_253_296);
         assert_eq!(iso8601(time), "2026-09-24T12:34:56");
-    }
-
-    #[test]
-    fn paths_are_percent_encoded_but_slashes_kept() {
-        assert_eq!(
-            percent_encode(b"/home/me/a b%c.txt"),
-            "/home/me/a%20b%25c.txt"
-        );
     }
 
     #[test]
@@ -389,6 +371,26 @@ mod collision_tests {
         }
         contents.sort();
         assert_eq!(contents, ["a", "b"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `~/.local/share` kept elsewhere and linked to is common; the file still reaches the
+    /// Trash there, and a Trash that is a link itself is still refused.
+    #[test]
+    fn a_linked_folder_above_the_trash_is_followed() {
+        let root = setup("linked-parent");
+        symlink(&root, root.join("share")).unwrap();
+        let source = root.join("item");
+        std::fs::write(&source, "kept").unwrap();
+        move_to_trash(&source, &root.join("share/Trash"), &source).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("Trash/files/item")).unwrap(),
+            "kept"
+        );
+        std::fs::write(&source, "again").unwrap();
+        symlink(root.join("Trash"), root.join("Linked")).unwrap();
+        assert!(move_to_trash(&source, &root.join("Linked"), &source).is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "again");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -30,6 +30,13 @@ fn shared_components(last: &OsStr, now: &OsStr) -> usize {
     now[..common].iter().filter(|&&b| is_sep(b)).count() + 1
 }
 
+/// The folder at `path` below `folder`, made, with those on the way, where there is none.
+fn folder_made<'a>(folder: &'a mut Folder, path: &[String]) -> &'a mut Folder {
+    path.iter().fold(folder, |folder, name| {
+        folder.contents.folder_or_insert(name.as_ref())
+    })
+}
+
 /// Shared-block sightings a tree has put off charging: one entry per directory that held any,
 /// with the directory's ledger id, and each file's size on disk (which the ledger identifies
 /// files by) and both of its sizes (which are taken back).
@@ -233,15 +240,7 @@ impl FileTree {
                 .components()
                 .map(|component| component.as_os_str().to_os_string())
                 .collect();
-            let folder = if names.is_empty() {
-                Some(&self.base_folder)
-            } else {
-                match self.base_folder.path(names.clone()) {
-                    Some(FileOrFolder::Folder(folder)) => Some(&**folder),
-                    _ => None,
-                }
-            };
-            let Some(folder) = folder else {
+            let Some(folder) = self.base_folder.folder_at(&names) else {
                 continue;
             };
             let present: Vec<&crate::scan::FoundFile> = directory
@@ -271,11 +270,10 @@ impl FileTree {
                         .charge_in(SharedBlocks::Extent(found.identity), disk, dir_ref)
                 {
                     charged_files += 1;
-                    self.base_folder.subtract_along(
-                        names.iter().map(OsString::as_os_str),
-                        charged.min(depth),
-                        found.sizes,
-                    );
+                    self.base_folder
+                        .change_along(&names[..charged.min(depth)], |folder| {
+                            folder.sizes = folder.sizes.saturating_sub(found.sizes);
+                        });
                 }
             }
         }
@@ -293,17 +291,10 @@ impl FileTree {
         self.base_folder.num_descendants
     }
     pub fn get_current_folder(&self) -> &Folder {
-        if self.current_folder_names.is_empty() {
-            &self.base_folder
-        } else if let Some(FileOrFolder::Folder(current_folder)) =
-            self.base_folder.path(self.current_folder_names.clone())
-        {
-            current_folder
-        } else {
-            // here we have something in current_folder_names but the last
-            // one is somehow not a folder... this is a corrupted state
-            unreachable!("couldn't find current folder size")
-        }
+        self.base_folder
+            .folder_at(&self.current_folder_names)
+            // Something in current_folder_names is no folder of the tree: a corrupted state.
+            .expect("the current folder is in the tree")
     }
     pub fn get_current_folder_size(&self) -> u128 {
         self.get_current_folder().sizes.get(self.shown)
@@ -316,8 +307,7 @@ impl FileTree {
         full_path
     }
     pub fn item_in_current_folder(&self, item_name: &OsStr) -> Option<&FileOrFolder> {
-        let current_folder = &self.get_current_folder();
-        current_folder.path(vec![item_name.to_os_string()])
+        self.get_current_folder().contents.get(item_name)
     }
     pub fn enter_folder(&mut self, folder_name: &OsStr) {
         self.current_folder_names.push(folder_name.to_os_string());
@@ -332,8 +322,7 @@ impl FileTree {
         self.freed_since_scan += sizes;
     }
     pub fn delete_file(&mut self, file_to_delete: &FileToDelete) {
-        let path_to_delete = &file_to_delete.path_to_file;
-        self.base_folder.delete_path(path_to_delete);
+        self.remove_path(&file_to_delete.path_to_file);
     }
     /// Space in use on the volume that the scan did not find: folders it could not read, and what
     /// no directory lists — filesystem metadata, shadow copies, snapshots.
@@ -409,13 +398,11 @@ impl FileTree {
     /// Carry over where `other` had navigated to, if that folder exists here; back to the root
     /// if it does not.
     pub fn adopt_navigation_from(&mut self, other: &Self) {
-        let names = other.current_folder_names.clone();
-        let exists = names.is_empty()
-            || matches!(
-                self.base_folder.path(names.clone()),
-                Some(FileOrFolder::Folder(_))
-            );
-        self.current_folder_names = if exists { names } else { Vec::new() };
+        self.current_folder_names
+            .clone_from(&other.current_folder_names);
+        if !self.current_folder_exists() {
+            self.current_folder_names.clear();
+        }
         self.space_freed = other.space_freed;
         self.shown = other.shown;
     }
@@ -450,32 +437,21 @@ impl FileTree {
         self.archives.retain(|archive| !archive.starts_with(&under));
         self.archives
             .extend(new_archives.into_iter().map(|archive| under.join(archive)));
-        let (old_size, old_descendants) = match self.base_folder.path(relative.to_vec())? {
-            FileOrFolder::Folder(folder) => (folder.sizes, folder.num_descendants),
-            FileOrFolder::File(_) => return None,
-        };
+        let old = self.base_folder.folder_at(relative)?;
+        let (old_size, old_descendants) = (old.sizes, old.num_descendants);
         let (new_size, new_descendants) = (new_folder.sizes, new_folder.num_descendants);
-        let resize = |folder: &mut Folder| {
+        let ledger = &mut self.hard_links;
+        let mut parent = DirRef::ROOT;
+        let (last, parents) = relative.split_last()?;
+        let folder = self.base_folder.change_along(parents, |folder| {
             folder.sizes = folder.sizes.saturating_sub(old_size) + new_size;
             folder.num_descendants =
                 folder.num_descendants.saturating_sub(old_descendants) + new_descendants;
-        };
-        let ledger = &mut self.hard_links;
-        let mut folder = &mut self.base_folder;
-        resize(folder);
-        let mut parent = folder.dir;
-        let (last, parents) = relative.split_last().expect("not empty");
-        for name in parents {
-            folder = match folder.contents.get_mut(name) {
-                Some(FileOrFolder::Folder(next)) => next,
-                _ => unreachable!("the path was just found"),
-            };
-            resize(folder);
             if folder.dir == DirRef::NONE {
                 folder.dir = ledger.child(parent);
             }
             parent = folder.dir;
-        }
+        })?;
         // The grafted folders' ids were the rescan's own; they get this tree's, under the parent.
         let mut remap = vec![DirRef::NONE; new_ledger.directories()];
         new_folder.renumber(parent, ledger, &mut remap);
@@ -490,11 +466,7 @@ impl FileTree {
     /// Take the entry at `relative` out of the tree, as a delete would, when it has gone from
     /// disk. Returns whether there was one to take out.
     pub fn remove_path(&mut self, relative: &[OsString]) -> bool {
-        if relative.is_empty() || self.base_folder.path(relative.to_vec()).is_none() {
-            return false;
-        }
-        self.base_folder.delete_path(relative);
-        true
+        self.base_folder.delete_path(relative).is_some()
     }
 
     /// The archive file at `relative` (from the root) as a folder of its entries, `members`
@@ -512,7 +484,7 @@ impl FileTree {
         let Some((name, parents)) = names.split_last() else {
             return false;
         };
-        let Some(parent) = self.base_folder.folder_at_mut_path(parents) else {
+        let Some(parent) = self.base_folder.folder_at_mut(parents) else {
             return false;
         };
         let Some(entry @ FileOrFolder::File(_)) = parent.contents.get_mut(name) else {
@@ -522,18 +494,25 @@ impl FileTree {
         // A zip can name `a` a file and also hold `a/b`, or name one entry twice: a file where a
         // folder is would end the build (a file in the middle of a path), and a name twice would
         // count twice. The first of a name is kept, and a file where a folder is is left out.
-        let folders: HashSet<&[String]> = members
-            .iter()
-            .flat_map(|member| {
-                let depth = member.path.len() - usize::from(!member.is_dir);
-                (1..=depth).map(|len| &member.path[..len])
-            })
-            .collect();
-        let mut seen: HashSet<&[String]> = HashSet::new();
+        //
+        // So every folder is made first, and a file is placed only where nothing is yet. Folders
+        // on the way are not counted, only those the index lists, each once. All of it is linear
+        // in the paths' length: a set of every folder's path hashed each of a path's prefixes
+        // whole, and one entry 32,700 folders deep took 10.8 s on the drawing thread.
         let mut inside = Folder::default();
         for member in members {
-            let path = member.path.as_slice();
-            if !seen.insert(path) || (!member.is_dir && folders.contains(path)) {
+            let depth = member.path.len() - usize::from(!member.is_dir);
+            folder_made(&mut inside, &member.path[..depth]);
+        }
+        let mut listed: HashSet<&[String]> = HashSet::new();
+        for member in members {
+            let new = match member.path.split_last() {
+                Some((name, folders)) if !member.is_dir => !folder_made(&mut inside, folders)
+                    .contents
+                    .contains_key(name.as_ref()),
+                _ => listed.insert(&member.path),
+            };
+            if !new {
                 continue;
             }
             let meta = if member.is_dir {
@@ -554,15 +533,8 @@ impl FileTree {
         let added = inside.num_descendants;
         *entry = FileOrFolder::Folder(Box::new(inside));
         // The count runs up the path; the sizes are the file's, as they were.
-        let mut folder = &mut self.base_folder;
-        folder.num_descendants += added;
-        for name in parents {
-            folder = match folder.contents.get_mut(name) {
-                Some(FileOrFolder::Folder(next)) => next,
-                _ => unreachable!("the path was just found"),
-            };
-            folder.num_descendants += added;
-        }
+        self.base_folder
+            .change_along(parents, |folder| folder.num_descendants += added);
         true
     }
 
@@ -613,11 +585,9 @@ impl FileTree {
     /// Whether the folder the user is in is still in the tree, which a graft or a removal can
     /// take away from under them.
     pub fn current_folder_exists(&self) -> bool {
-        self.current_folder_names.is_empty()
-            || matches!(
-                self.base_folder.path(self.current_folder_names.clone()),
-                Some(FileOrFolder::Folder(_))
-            )
+        self.base_folder
+            .folder_at(&self.current_folder_names)
+            .is_some()
     }
 
     /// `path` from the scan root: what `strip_prefix` leaves, less a leading separator
@@ -669,7 +639,7 @@ impl FileTree {
             .components()
             .map(|c| c.as_os_str().to_os_string())
             .collect();
-        let Some(folder) = self.base_folder.folder_at_mut_path(&names) else {
+        let Some(folder) = self.base_folder.folder_at_mut(&names) else {
             return false;
         };
         let unlisted = ::std::mem::take(&mut folder.unlisted);
@@ -684,14 +654,10 @@ impl FileTree {
         }
         // The sum out, along the path, then the files in.
         let taken = Sizes::of(unlisted.size, unlisted.apparent);
-        let mut folder = &mut self.base_folder;
-        folder.sizes = folder.sizes.saturating_sub(taken);
-        folder.num_descendants = folder.num_descendants.saturating_sub(unlisted.count);
-        for name in &names {
-            folder = folder.contents.folder_or_insert(name);
+        self.base_folder.change_along(&names, |folder| {
             folder.sizes = folder.sizes.saturating_sub(taken);
             folder.num_descendants = folder.num_descendants.saturating_sub(unlisted.count);
-        }
+        });
         let (_, names_buffer, entries) = missing.into_parts();
         self.add_relative_dir_entries(relative, names_buffer, entries, crate::scan::Unlisted::ZERO);
         true

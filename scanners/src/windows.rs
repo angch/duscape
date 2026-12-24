@@ -18,13 +18,12 @@
 use ::std::ffi::{OsString, c_void};
 use ::std::os::windows::ffi::{OsStrExt, OsStringExt};
 use ::std::path::{Path, PathBuf};
-use ::std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use ::std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use ::std::sync::{Arc, Condvar, Mutex};
-use ::std::thread::JoinHandle;
+use ::std::sync::atomic::{AtomicUsize, Ordering};
+use ::std::sync::{Arc, Mutex};
 
 use super::{DirEntries, EntryMeta, LINKS_UNKNOWN, ScanOptions};
-use crate::focus::{self, Focus, FocusWatch};
+use crate::focus::Focus;
+use crate::queue::{BatchWalk, Outbox, Place};
 
 #[allow(non_snake_case, clippy::upper_case_acronyms)]
 mod ffi {
@@ -363,9 +362,11 @@ mod metafiles {
                 .extensions
                 .iter()
                 .filter_map(|&extension| self.record(extension))
-                .map(|record| record.clusters)
-                .sum();
-            let bytes = (base.clusters + extensions).saturating_mul(self.cluster_bytes);
+                .fold(0, |sum: u64, record| sum.saturating_add(record.clusters));
+            let bytes = base
+                .clusters
+                .saturating_add(extensions)
+                .saturating_mul(self.cluster_bytes);
             (bytes <= self.volume_bytes).then_some(bytes)
         }
     }
@@ -490,12 +491,18 @@ mod metafiles {
 }
 
 /// One directory waiting to be read.
-struct Job {
+pub(crate) struct Job {
     path: Arc<Path>,
     /// Depth below the scan root, which is depth 0.
     depth: usize,
     /// Whether this directory's files are tracked by id in case they are hard links.
     track: bool,
+}
+
+impl Place for Job {
+    fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Which directory-information class a filesystem answers. Decided on the first directory and
@@ -505,11 +512,6 @@ const CLASS_ID_EXTD: usize = 1;
 const CLASS_FULL: usize = 2;
 
 struct Shared {
-    jobs: Mutex<Vec<Job>>,
-    ready: Condvar,
-    queued: AtomicUsize,
-    pending: AtomicUsize,
-    stop: AtomicBool,
     class: AtomicUsize,
     /// Whether the volume's file ids can be trusted to tell files apart (NTFS, ReFS).
     stable_ids: bool,
@@ -521,53 +523,6 @@ struct Shared {
     volume: u64,
     /// NTFS's metadata files, for whichever worker reads the root to add to it.
     metafiles: Mutex<Option<metafiles::Metafiles>>,
-    /// The scan root, and the folder the user is in, which the walk reads toward first
-    /// (`crate::focus`).
-    root: Arc<Path>,
-    focus: Focus,
-}
-
-impl Shared {
-    /// Wait for a directory published by another worker, or for the walk to end: one toward
-    /// the focus if there is one, else the last published.
-    fn steal(&self, focus: &mut FocusWatch) -> Option<Job> {
-        let mut jobs = self.jobs.lock().expect("scan queue poisoned");
-        loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            if let Some(job) =
-                focus::take_toward(focus, &mut jobs, |job| &job.path).or_else(|| jobs.pop())
-            {
-                self.queued.store(jobs.len(), Ordering::Relaxed);
-                return Some(job);
-            }
-            if self.pending.load(Ordering::Acquire) == 0 {
-                return None;
-            }
-            jobs = self.ready.wait(jobs).expect("scan queue poisoned");
-        }
-    }
-
-    /// Publish half of a worker's local stack so idle workers have something to take.
-    fn donate(&self, local: &mut Vec<Job>) {
-        let donated = local.len() / 2;
-        let mut jobs = self.jobs.lock().expect("scan queue poisoned");
-        jobs.extend(local.drain(..donated));
-        self.queued.store(jobs.len(), Ordering::Relaxed);
-        self.ready.notify_all();
-    }
-
-    /// Retire `count` directories, waking everyone if that was the last outstanding work.
-    fn retire(&self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        if self.pending.fetch_sub(count, Ordering::AcqRel) == count {
-            let _jobs = self.jobs.lock().expect("scan queue poisoned");
-            self.ready.notify_all();
-        }
-    }
 }
 
 /// Byte offsets into `FILE_ID_EXTD_DIR_INFO` and `FILE_FULL_DIR_INFO`, which agree up to the name
@@ -777,48 +732,13 @@ fn decode_entry(
     ))
 }
 
-/// A walk in progress. Dropping it stops the workers rather than waiting for the tree.
-pub struct WindowsWalk {
-    batches: Receiver<Vec<DirEntries>>,
-    current: ::std::vec::IntoIter<DirEntries>,
-    shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
-}
-
-impl Iterator for WindowsWalk {
-    type Item = DirEntries;
-
-    fn next(&mut self) -> Option<DirEntries> {
-        loop {
-            if let Some(directory) = self.current.next() {
-                return Some(directory);
-            }
-            self.current = self.batches.recv().ok()?.into_iter();
-        }
-    }
-}
-
-impl Drop for WindowsWalk {
-    fn drop(&mut self) {
-        {
-            let _jobs = self.shared.jobs.lock().expect("scan queue poisoned");
-            self.shared.stop.store(true, Ordering::Relaxed);
-            self.shared.ready.notify_all();
-        }
-        while self.batches.recv().is_ok() {}
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-
 /// Walk `root` with `threads` workers, yielding one [`DirEntries`] per directory.
-pub fn walk_windows(
+pub(crate) fn walk_windows(
     root: &Path,
     threads: usize,
     options: ScanOptions,
     focus: &Focus,
-) -> WindowsWalk {
+) -> BatchWalk<Job> {
     // Elevated, this lets the walk into every folder, as WizTree's does; unelevated it is a no-op.
     // Once per process: the privilege stays on once enabled.
     static BACKUP_PRIVILEGE: ::std::sync::OnceLock<bool> = ::std::sync::OnceLock::new();
@@ -853,15 +773,6 @@ pub fn walk_windows(
     let track = stable_ids && (hard_link_threshold.is_some() || inside_hot_spot);
 
     let shared = Arc::new(Shared {
-        jobs: Mutex::new(vec![Job {
-            path: Arc::clone(&root),
-            depth: 0,
-            track,
-        }]),
-        ready: Condvar::new(),
-        queued: AtomicUsize::new(1),
-        pending: AtomicUsize::new(1),
-        stop: AtomicBool::new(false),
         class: AtomicUsize::new(CLASS_UNKNOWN),
         stable_ids,
         // Zero bytes allocated — empty, or small enough to live in the MFT record — costs nothing
@@ -870,93 +781,35 @@ pub fn walk_windows(
         hot_paths,
         volume,
         metafiles: Mutex::new(metafiles),
-        root: Arc::clone(&root),
-        focus: focus.clone(),
     });
-
-    let (sender, batches): (SyncSender<Vec<DirEntries>>, Receiver<Vec<DirEntries>>) =
-        sync_channel(64);
-
-    let threads = threads.max(1);
-    let donate_below = threads;
-
-    let workers = (0..threads)
-        .map(|_| {
+    let first = Job {
+        path: Arc::clone(&root),
+        depth: 0,
+        track,
+    };
+    BatchWalk::start(
+        first,
+        threads,
+        || focus.watch_under(&root),
+        move || {
             let shared = Arc::clone(&shared);
-            let sender = sender.clone();
-            ::std::thread::spawn(move || worker(&shared, &sender, options, donate_below))
-        })
-        .collect();
-
-    WindowsWalk {
-        batches,
-        current: Vec::new().into_iter(),
-        shared,
-        workers,
-    }
-}
-
-/// How many entries a worker accumulates before handing a batch to the consumer.
-const SEND_BATCH: usize = 4096;
-
-fn worker(
-    shared: &Shared,
-    sender: &SyncSender<Vec<DirEntries>>,
-    options: ScanOptions,
-    donate_below: usize,
-) {
-    let mut local: Vec<Job> = Vec::new();
-    let mut outbox: Vec<DirEntries> = Vec::new();
-    let mut outbox_entries = 0usize;
-    let mut buffer = vec![0u64; BUFFER_BYTES / 8];
-    let mut focus = shared.focus.watch_under(&shared.root);
-
-    macro_rules! abandon {
-        () => {{
-            shared.retire(1 + local.len());
-            return;
-        }};
-    }
-
-    while let Some(job) = local.pop().or_else(|| shared.steal(&mut focus)) {
-        let (mut directory, children) = read_directory(&job, &options, shared, &mut buffer);
-        if job.depth == 0 {
-            let metafiles = shared.metafiles.lock().expect("metafiles poisoned").take();
-            if let Some(metafiles) = metafiles {
-                for (name, meta) in &metafiles.root {
-                    directory.push(name, *meta);
+            let mut buffer = vec![0u64; BUFFER_BYTES / 8];
+            move |job: &Job, outbox: &mut Outbox<'_>| {
+                let (mut directory, children) = read_directory(job, &options, &shared, &mut buffer);
+                if job.depth == 0
+                    && let Some(metafiles) =
+                        shared.metafiles.lock().expect("metafiles poisoned").take()
+                {
+                    for (name, meta) in &metafiles.root {
+                        directory.push(name, *meta);
+                    }
+                    for extra in metafiles.directories {
+                        outbox.push(extra);
+                    }
                 }
-                for extra in metafiles.directories {
-                    outbox_entries += extra.len().max(1);
-                    outbox.push(extra);
-                }
+                outbox.push(directory);
+                children
             }
-        }
-
-        outbox_entries += directory.len().max(1);
-        outbox.push(directory);
-        if outbox_entries >= SEND_BATCH {
-            outbox_entries = 0;
-            if sender.send(::std::mem::take(&mut outbox)).is_err() {
-                abandon!();
-            }
-        }
-        if shared.stop.load(Ordering::Relaxed) {
-            abandon!();
-        }
-
-        shared.pending.fetch_add(children.len(), Ordering::Relaxed);
-        let pushed = children.len();
-        local.extend(children);
-        // The folder the user is in, and the way down to it, before anything else.
-        focus::arrange(&mut focus, &mut local, pushed, |job| &job.path);
-        if local.len() > 1 && shared.queued.load(Ordering::Relaxed) < donate_below {
-            shared.donate(&mut local);
-        }
-        shared.retire(1);
-    }
-
-    if !outbox.is_empty() {
-        let _ = sender.send(outbox);
-    }
+        },
+    )
 }

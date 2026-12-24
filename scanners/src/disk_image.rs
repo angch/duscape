@@ -229,21 +229,8 @@ impl Api {
 /// The disk image the volume mounted at `mount` is read from, when it is one.
 #[must_use]
 pub fn backing_file(mount: &Path) -> Option<PathBuf> {
-    let path = CString::new(mount.as_os_str().as_bytes()).ok()?;
-    let mut status = ::std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `status` is a writable `statfs` allocation.
-    if unsafe { libc::statfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `statfs` returning zero means it initialized the structure.
-    let status = unsafe { status.assume_init() };
-    let from: Vec<u8> = status
-        .f_mntfromname
-        .iter()
-        .take_while(|character| **character != 0)
-        .map(|character| *character as u8)
-        .collect();
-    let device = from.strip_prefix(b"/dev/")?;
+    let from = crate::mount::Mount::at(mount)?.from;
+    let device = from.as_bytes().strip_prefix(b"/dev/")?;
     Api::load()?.image_of(&CString::new(device).ok()?)
 }
 
@@ -305,7 +292,7 @@ pub fn real_path(path: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn counted_by_the_scan(mount: &Path, root: &Path) -> Option<PathBuf> {
     let image = backing_file(mount)?;
-    if crate::macos::is_remote(&image) {
+    if libduscape::os::is_network(&image) {
         return None;
     }
     real_path(&image)?.starts_with(root).then_some(image)

@@ -15,12 +15,13 @@ test:
 	cargo test --workspace
 
 # The proofs (docs/verification.md): every `#[kani::proof]` in the two crates that parse what
-# the disk hands them, run by the Kani model checker over every input of the size each names.
+# the disk hands them, and in the desktop viewers' shared one, run by the Kani model checker over every input of the size each names.
 # `cargo install --locked kani-verifier && cargo kani setup` once. `HARNESS=name make verify`
 # runs one (an environment variable read by the shell: make.ps1 knows no `$(if ...)`).
 verify:
 	cargo kani -p libduscape $${HARNESS:+--harness $$HARNESS}
 	cargo kani -p duscape-scan $${HARNESS:+--harness $$HARNESS}
+	cargo kani -p duscape-viewer $${HARNESS:+--harness $$HARNESS}
 
 # The Shuttle model checker over the thread protocols (docs/verification.md): the crates
 # built with their locks and channels swapped for Shuttle's, and only the `shuttle_` tests run.

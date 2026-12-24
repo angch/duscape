@@ -37,3 +37,30 @@ impl RectFloat {
         rect
     }
 }
+
+/// Proofs run by the Kani model checker (`make verify`).
+#[cfg(kani)]
+mod proofs {
+    use super::RectFloat;
+
+    /// A rectangle inside what a `u16` can name rounds to cells inside it too: no edge past the
+    /// last, no sum that wraps, and each far edge the float's own to the nearest cell — which is
+    /// what keeps neighbours that share an edge from overlapping or parting. Over every edge to
+    /// a 256th of a cell; at any `f64` the solver did not finish, and `properties` samples them.
+    #[kani::proof]
+    fn rounding_keeps_the_far_edges() {
+        let (x, width): (u32, u32) = (kani::any(), kani::any());
+        kani::assume(x < 1 << 24 && width < 1 << 24 && x + width <= 65_535 << 8);
+        let (x, width) = (f64::from(x) / 256.0, f64::from(width) / 256.0);
+        // The two axes are the same arithmetic on their own fields: one is enough.
+        let rect = RectFloat {
+            x,
+            y: 0.0,
+            width,
+            height: 0.0,
+        }
+        .round();
+        assert!(rect.x == x.round() as u16);
+        assert!(rect.x + rect.width == (x + width).round() as u16);
+    }
+}

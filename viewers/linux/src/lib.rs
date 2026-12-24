@@ -28,7 +28,7 @@ mod x11;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod xkb;
 
-/// The window, from the command line: `[-a] [FOLDER]`. Returns when the window is closed; exits
+/// The window, from the command line (`duscape_viewer::cli`). Returns when the window is closed; exits
 /// the process on a mistake in the arguments or when no window can be opened.
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn run() {
@@ -36,43 +36,19 @@ pub fn run() {
     std::process::exit(1);
 }
 
-/// The window, from the command line: `[-a] [FOLDER]`. Returns when the window is closed; exits
+/// The window, from the command line (`duscape_viewer::cli`). Returns when the window is closed; exits
 /// the process on a mistake in the arguments or when no window can be opened.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn run() {
-    use ::std::path::PathBuf;
-
-    let mut folder: Option<PathBuf> = None;
-    let mut apparent = false;
-    for arg in ::std::env::args_os().skip(1) {
-        match arg.to_str() {
-            Some("-a" | "--apparent-size") => apparent = true,
-            // Which viewer: `duscape` has already chosen this one.
-            Some("--gui") => {}
-            Some("-h" | "--help") => {
-                println!(
-                    "duscape-linux [-a|--apparent-size] [FOLDER]\n\n\
-                     A window on where the disk space went. Without a folder, it offers the volumes.\n\n\
-                     DUSCAPE_BACKEND=…    wayland or x11 (else Wayland if WAYLAND_DISPLAY is set)\n\
-                     DUSCAPE_SCALE=2      twice the size on X11 (else Xft.dpi, followed as it changes, or GDK_SCALE; Wayland scales itself)\n\
-                     DUSCAPE_FONT=FILE    the font to use (else fontconfig's sans-serif)\n\
-                     DUSCAPE_SNAPSHOT=PNG write the window to a PNG after the scan, and quit"
-                );
-                return;
-            }
-            Some(flag) if flag.starts_with('-') => {
-                eprintln!("duscape-linux: unknown option {flag} (see --help)");
-                ::std::process::exit(2);
-            }
-            _ => folder = Some(PathBuf::from(arg)),
-        }
+    const NOTES: &str = "\
+        DUSCAPE_BACKEND=…    wayland or x11 (else Wayland if WAYLAND_DISPLAY is set)\n\
+        DUSCAPE_SCALE=2      twice the size on X11 (else Xft.dpi, followed as it changes, or GDK_SCALE; Wayland scales itself)\n\
+        DUSCAPE_FONT=FILE    the font to use (else fontconfig's sans-serif)\n\
+        DUSCAPE_SNAPSHOT=PNG write the window to a PNG after the scan, and quit";
+    match duscape_viewer::cli::Opt::parse_as("duscape-linux", NOTES, ::std::env::args_os()) {
+        Ok(opt) => run_with(opt.folder, opt.scan.options()),
+        Err(error) => error.exit(),
     }
-    let options = libduscape::ScanOptions {
-        show_apparent_size: apparent,
-        cache: libduscape::Cache::Saved,
-        ..libduscape::ScanOptions::default()
-    };
-    run_with(folder, options);
 }
 
 /// The window on `folder`, scanning with `options` — or with none, offering the volumes: the entry point for

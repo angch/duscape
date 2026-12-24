@@ -38,12 +38,11 @@ use ::std::sync::Arc;
 use libduscape::model::files::hash::FastMap;
 
 use super::{Audience, DirEntries, EntryMeta, Unlisted};
-use crate::ntfs::{self, Run, u16_at, u32_at, u64_at};
+use crate::ntfs::{self, Run, Runs, u16_at, u32_at, u64_at};
 
 const FILE_NAME: u32 = 0x30;
 const DATA: u32 = 0x80;
 const REPARSE_POINT: u32 = 0xC0;
-const END: u32 = 0xFFFF_FFFF;
 
 const RECORD_IN_USE: u16 = 0x0001;
 const RECORD_IS_DIRECTORY: u16 = 0x0002;
@@ -112,7 +111,6 @@ pub fn parse_file_record_in_place(record: &mut [u8]) -> Option<Parsed> {
     if flags & RECORD_IN_USE == 0 {
         return None;
     }
-    let used = (u32_at(record, 0x18)? as usize).min(record.len());
     let mut parsed = Parsed {
         number: u32_at(record, 0x2C)?,
         sequence: u16_at(record, 0x10)?,
@@ -123,62 +121,38 @@ pub fn parse_file_record_in_place(record: &mut [u8]) -> Option<Parsed> {
         is_dir: flags & RECORD_IS_DIRECTORY != 0,
         ..Parsed::default()
     };
-    let mut at = usize::from(u16_at(record, 0x14)?);
-    while at + 8 <= used {
-        let kind = u32_at(record, at)?;
-        if kind == END {
-            break;
-        }
-        let length = u32_at(record, at + 4)? as usize;
-        if length < 0x18 || at + length > used {
-            break;
-        }
-        let attribute = &record[at..at + length];
-        let resident = attribute[8] == 0;
-        let name_length = attribute[9];
-        let attribute_flags = u16_at(attribute, 0x0C)?;
-        if resident {
-            let value_length = u32_at(attribute, 0x10)? as usize;
-            let value_offset = usize::from(u16_at(attribute, 0x14)?);
-            let value = attribute.get(value_offset..value_offset + value_length);
-            match (kind, value) {
-                (FILE_NAME, Some(value)) => {
+    for attribute in ntfs::attributes(record)? {
+        let is_data = attribute.kind == DATA && !attribute.is_named();
+        if attribute.is_resident() {
+            let Some(value) = attribute.value() else {
+                continue;
+            };
+            match attribute.kind {
+                FILE_NAME => {
                     if let Some((name, reparse_tag)) = parse_file_name(value) {
                         parsed.names.push(name);
                         parsed.link |= is_link(reparse_tag);
                     }
                 }
-                (DATA, Some(value)) if name_length == 0 && parsed.data.is_none() => {
-                    // Resident: the bytes live in the record, and the listing says 0 allocated.
+                // Resident: the bytes live in the record, and the listing says 0 allocated.
+                DATA if is_data && parsed.data.is_none() => {
                     parsed.data = Some((0, value.len() as u64));
                 }
-                (REPARSE_POINT, Some(value)) => {
-                    parsed.link |= is_link(u32_at(value, 0));
-                }
+                REPARSE_POINT => parsed.link |= is_link(u32_at(value, 0)),
                 _ => {}
             }
-        } else if length >= 0x40 {
-            let runs_at = usize::from(u16_at(attribute, 0x20)?);
+        } else if let Some(mapping) = attribute.mapping() {
             parsed.clusters = parsed
                 .clusters
-                .saturating_add(ntfs::occupied_clusters(attribute.get(runs_at..)?));
-            let lowest_vcn = u64_at(attribute, 0x10)?;
-            if kind == DATA && name_length == 0 && lowest_vcn == 0 && parsed.data.is_none() {
-                let allocated = u64_at(attribute, 0x28)?;
-                let real = u64_at(attribute, 0x30)?;
+                .saturating_add(ntfs::occupied_clusters(mapping.runs?));
+            if is_data && mapping.lowest_vcn == 0 && parsed.data.is_none() {
                 // Compressed and sparse files carry what they actually occupy in a field of
                 // their own; the allocated size counts the holes.
-                let on_disk = if attribute_flags & (ATTRIBUTE_COMPRESSED | ATTRIBUTE_SPARSE) != 0
-                    && length >= 0x48
-                {
-                    u64_at(attribute, 0x40)?
-                } else {
-                    allocated
-                };
-                parsed.data = Some((on_disk, real));
+                let holed = attribute.flags() & (ATTRIBUTE_COMPRESSED | ATTRIBUTE_SPARSE) != 0;
+                let on_disk = mapping.compressed.filter(|_| holed);
+                parsed.data = Some((on_disk.unwrap_or(mapping.allocated), mapping.length));
             }
         }
-        at += length;
     }
     Some(parsed)
 }
@@ -226,28 +200,12 @@ fn parse_file_name(value: &[u8]) -> Option<(Name, Option<u32>)> {
 pub fn data_runs(record: &[u8]) -> Option<(u64, Vec<Run>)> {
     let mut record = record.to_vec();
     ntfs::apply_fixups(&mut record)?;
-    let used = (u32_at(&record, 0x18)? as usize).min(record.len());
-    let mut at = usize::from(u16_at(&record, 0x14)?);
-    while at + 8 <= used {
-        let kind = u32_at(&record, at)?;
-        if kind == END {
-            break;
-        }
-        let length = u32_at(&record, at + 4)? as usize;
-        if length < 0x18 || at + length > used {
-            break;
-        }
-        let attribute = &record[at..at + length];
-        if kind == DATA && attribute[8] != 0 && attribute[9] == 0 && length >= 0x40 {
-            let runs_at = usize::from(u16_at(attribute, 0x20)?);
-            return Some((
-                u64_at(attribute, 0x10)?,
-                ntfs::decode_runs(attribute.get(runs_at..)?),
-            ));
-        }
-        at += length;
-    }
-    None
+    let mapping = ntfs::attributes(&record)?
+        .find(|attribute| {
+            attribute.kind == DATA && !attribute.is_named() && !attribute.is_resident()
+        })?
+        .mapping()?;
+    Some((mapping.lowest_vcn, Runs::new(mapping.runs?).collect()))
 }
 
 /// One directory entry as the walk hands it on, with the record it came from.
@@ -1639,3 +1597,20 @@ mod volume {
 
 #[cfg(test)]
 mod tests;
+
+/// Proofs run by the Kani model checker (`make verify`): over every input, not a sample.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// No `$FILE_NAME` makes its reader panic, whatever length it gives its name: every value
+    /// with room for two characters.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn no_file_name_makes_the_parser_panic() {
+        let value: [u8; 0x46] = kani::any();
+        if let Some((name, _)) = parse_file_name(&value) {
+            assert_eq!(name.name.len(), usize::from(value[0x40]));
+        }
+    }
+}

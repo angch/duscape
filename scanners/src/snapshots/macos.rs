@@ -2,10 +2,9 @@
 //! and the live volume asked by id.
 
 use ::std::collections::HashMap;
-use ::std::ffi::{CString, OsStr, OsString};
+use ::std::ffi::{OsStr, OsString};
 use ::std::io;
 use ::std::os::fd::AsRawFd;
-use ::std::os::unix::ffi::{OsStrExt, OsStringExt};
 use ::std::os::unix::fs::MetadataExt;
 use ::std::path::{Path, PathBuf};
 use ::std::process::Command;
@@ -18,6 +17,8 @@ use libduscape::scan::ScanOptions;
 
 use super::extents::{Ranges, held_alone, physical};
 use super::log::{Named, log_files, on_volume, parse_firmlinks, scopes, since_for};
+use crate::mount::Mount;
+
 use super::{Listed, Lookups, Mounted, Pass, Reading, Scope, build};
 
 /// Where a scan of `/` finds the snapshots worth showing: the data volume's. `/` is the
@@ -29,30 +30,6 @@ const DATA_VOLUME: &str = "/System/Volumes/Data";
 /// The log replays at about 5,000 events a second (ten million ids, 54k events, in 10–12 s).
 const REPLAY_PER_SNAPSHOT: Duration = Duration::from_secs(45);
 
-/// `statfs` at `path`: the mount's source, where it is mounted, and its filesystem.
-fn mount_of(path: &Path) -> Option<(String, PathBuf, String)> {
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut status = ::std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `status` is a writable `statfs` allocation.
-    if unsafe { libc::statfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `statfs` returning zero means it initialized the structure.
-    let status = unsafe { status.assume_init() };
-    let text = |chars: &[libc::c_char]| -> Vec<u8> {
-        chars
-            .iter()
-            .take_while(|character| **character != 0)
-            .map(|character| *character as u8)
-            .collect()
-    };
-    Some((
-        String::from_utf8_lossy(&text(&status.f_mntfromname)).into_owned(),
-        PathBuf::from(OsString::from_vec(text(&status.f_mntonname))),
-        String::from_utf8_lossy(&text(&status.f_fstypename)).into_owned(),
-    ))
-}
-
 /// Whether the mount at `path` is a volume's snapshot: Time Machine's, when its local
 /// snapshots are browsed, or this pass's own while it runs. The walk leaves it out unless
 /// `--snapshots`, as it does a btrfs snapshot: walked, it counts the volume's files again.
@@ -60,7 +37,9 @@ fn mount_of(path: &Path) -> Option<(String, PathBuf, String)> {
 /// and not yet run against a snapshot mount, which needs root.
 #[must_use]
 pub fn is_snapshot_mount(path: &Path) -> bool {
-    mount_of(path).is_some_and(|(from, _, _)| libduscape::snapshots::is_snapshot_source(&from))
+    Mount::at(path).is_some_and(|mount| {
+        libduscape::snapshots::is_snapshot_source(&mount.from.to_string_lossy())
+    })
 }
 
 /// The volume whose snapshots a scan of `root` shows: `root` when it is an APFS volume's
@@ -73,8 +52,8 @@ pub fn volume_for(root: &Path) -> Option<PathBuf> {
     } else {
         root
     };
-    let (_, on, kind) = mount_of(volume)?;
-    (kind == "apfs" && on == volume).then(|| volume.to_path_buf())
+    let mount = Mount::at(volume)?;
+    (mount.kind == "apfs" && mount.on == volume).then(|| volume.to_path_buf())
 }
 
 // Not in `libc`: <sys/snapshot.h>.
@@ -168,10 +147,9 @@ pub fn full_disk_access() -> bool {
 /// where it was written, so both are tried and both errors kept.
 fn mount(volume: &Path, name: &OsStr) -> Result<Mounted, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let device = mount_of(volume)
-        .map(|(from, _, _)| from)
-        .filter(|from| from.starts_with("/dev/"))
-        .map(PathBuf::from);
+    let device = Mount::at(volume)
+        .map(|mount| PathBuf::from(mount.from))
+        .filter(|from| from.starts_with("/dev/"));
     let place = ::std::env::temp_dir().join(format!(
         "duscape-snapshot-{}-{}",
         ::std::process::id(),

@@ -9,22 +9,14 @@
 //! the snapshots, and on a Synology's kernel 4.4 the `ioctl` took 0.5–1.7 ms a file.
 
 use ::std::ffi::CStr;
-use ::std::os::fd::{AsRawFd, BorrowedFd};
+use ::std::os::fd::{AsFd, BorrowedFd};
 
+use ::libduscape::os::fiemap::{self, Page};
 use ::rustix::fs::{Mode, OFlags, openat};
 
-/// This extent is shared with another file.
-const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
-/// The last extent of the file; there is nothing beyond it.
-const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
-/// Extents asked for in one go; a longer map is read a page at a time.
-const MAX_EXTENTS: usize = 64;
-/// Extents read before giving up on a file, a page of [`MAX_EXTENTS`] at a time: a 32 GiB
+/// Extents read before giving up on a file, a page of [`fiemap::PER_CALL`] at a time: a 32 GiB
 /// file compressed in 128 KiB extents.
 const MAX_EXTENTS_IN_ALL: usize = 1 << 18;
-/// `_IOWR('f', 11, struct fiemap)`, where `struct fiemap` is 32 bytes. `ioctl`'s request type is
-/// `c_ulong` on glibc but `c_int` on musl, so the bits are cast into whichever it is.
-const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B_u32 as libc::Ioctl;
 
 /// Below this, a file is not worth an `openat` and an `ioctl` to ask about.
 ///
@@ -34,45 +26,12 @@ const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B_u32 as libc::Ioctl;
 /// is judged on what it actually occupies.
 pub const PROBE_ABOVE_BYTES: u64 = 64 * 1024;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Extent {
-    logical: u64,
-    physical: u64,
-    length: u64,
-    reserved64: [u64; 2],
-    flags: u32,
-    reserved: [u32; 3],
-}
-
-#[repr(C)]
-struct Request {
-    start: u64,
-    length: u64,
-    flags: u32,
-    mapped_extents: u32,
-    extent_count: u32,
-    reserved: u32,
-    extents: [Extent; MAX_EXTENTS],
-}
-
 /// Where the first extent of the open file or directory `fd` is, as a byte offset into the
 /// device, if it has one. Inline data (ext4 keeps a very small directory in its inode) has no
 /// extent. Asks for one extent, so the cost is the `ioctl` alone.
 pub fn first_extent(fd: BorrowedFd<'_>) -> Option<u64> {
-    let mut request = Request {
-        start: 0,
-        length: u64::MAX,
-        flags: 0,
-        mapped_extents: 0,
-        extent_count: 1,
-        reserved: 0,
-        extents: [Extent::default(); MAX_EXTENTS],
-    };
-    // SAFETY: `request` is a live, correctly shaped `struct fiemap` with room for the extent
-    // it promises, and `fd` is open for the duration of the call.
-    let result = unsafe { libc::ioctl(fd.as_raw_fd(), FS_IOC_FIEMAP, &raw mut request) };
-    (result == 0 && request.mapped_extents >= 1).then_some(request.extents[0].physical)
+    let page = Page::read(fd, 0, 1)?;
+    page.extents().first().map(|extent| extent.physical)
 }
 
 /// An identity for `name`'s blocks, if every one of them is shared with another file.
@@ -116,43 +75,25 @@ pub fn shared_identity(dir: BorrowedFd<'_>, name: &CStr, extent_space: u64) -> O
     let mut start = 0u64;
     let mut seen = 0usize;
     loop {
-        let mut request = Request {
-            start,
-            length: u64::MAX - start,
-            flags: 0,
-            mapped_extents: 0,
-            extent_count: MAX_EXTENTS as u32,
-            reserved: 0,
-            extents: [Extent::default(); MAX_EXTENTS],
-        };
-        // SAFETY: `request` is a live, correctly shaped `struct fiemap` with room for the
-        // `extent_count` extents it promises, and `file` is open for the duration of the call.
-        let result = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP, &raw mut request) };
-        let mapped = request.mapped_extents as usize;
-        if result != 0 || mapped == 0 || mapped > MAX_EXTENTS {
-            return None;
-        }
-        let mut saw_last = false;
-        for extent in &request.extents[..mapped] {
-            if extent.flags & FIEMAP_EXTENT_SHARED == 0 {
+        let page = Page::read(file.as_fd(), start, fiemap::PER_CALL)?;
+        let last = page.extents().last()?;
+        for extent in page.extents() {
+            if extent.flags & fiemap::SHARED == 0 {
                 return None;
             }
             fold(extent.physical);
             fold(extent.length);
-            saw_last |= extent.flags & FIEMAP_EXTENT_LAST != 0;
         }
-        if saw_last {
+        if last.flags & fiemap::LAST != 0 {
             break;
         }
-        seen += mapped;
-        let last = &request.extents[mapped - 1];
-        let next = last.logical.saturating_add(last.length);
+        seen += page.extents().len();
         // What was not seen cannot be vouched for: a file past the cap, or a map that does not
         // move forward, is counted in full.
-        if seen >= MAX_EXTENTS_IN_ALL || next <= start {
+        if seen >= MAX_EXTENTS_IN_ALL {
             return None;
         }
-        start = next;
+        start = page.next()?;
     }
 
     // Zero is how `EntryMeta` spells "not shared", so it cannot also mean an identity.

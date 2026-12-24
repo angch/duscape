@@ -51,6 +51,8 @@ fn net_wm_icon(sizes: &[u32]) -> Vec<u32> {
 const SHIFT: u16 = 1;
 const LOCK: u16 = 2;
 const CONTROL: u16 = 4;
+/// Mod2, which every keymap in use gives Num Lock.
+const NUM_LOCK: u16 = 16;
 
 /// The core keyboard mapping: keysyms per keycode, columns 0 and 1 being without and with Shift.
 struct Keymap {
@@ -89,6 +91,7 @@ impl Keymap {
             shifted,
             state & SHIFT != 0,
             state & LOCK != 0,
+            state & NUM_LOCK != 0,
         ))
     }
 }
@@ -821,6 +824,7 @@ mod tests {
         assert_eq!(map.keysym(8, SHIFT), Some(u32::from('A')));
         assert_eq!(map.keysym(9, SHIFT), Some(u32::from('!')));
         assert_eq!(map.keysym(10, SHIFT | LOCK), Some(keys::LEFT));
+        assert_eq!(map.keysym(9, NUM_LOCK), Some(u32::from('1')));
         assert_eq!(map.keysym(7, 0), None);
         assert_eq!(map.keysym(11, 0), None);
     }

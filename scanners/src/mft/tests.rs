@@ -3,7 +3,7 @@ use ::std::path::PathBuf;
 use ::std::sync::Arc;
 
 use super::{Catalog, Charges, Parsed, ROOT_RECORD, Running, data_runs, parse_file_record};
-use crate::ntfs::decode_runs;
+use crate::ntfs::Runs;
 use crate::{Audience, DirEntries, EntryMeta, Unlisted};
 
 const CHECK: u16 = 0x0007;
@@ -438,7 +438,7 @@ fn runs_are_decoded_with_signed_relative_offsets() {
         0x11, 0x03, 0x10, 0x11, 0x02, 0xFC, 0x01, 0x05, 0x21, 0x01, 0x00, 0x01, 0x00,
     ];
     assert_eq!(
-        decode_runs(&runs),
+        Runs::new(&runs).collect::<Vec<_>>(),
         [
             (Some(16), 3),
             (Some(12), 2),

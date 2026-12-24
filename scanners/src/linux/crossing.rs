@@ -31,15 +31,19 @@ pub fn walk_would_enter(scan_root: &Path, folder: &Path, options: ScanOptions) -
         return true;
     };
     let device = device_of(&stat);
-    // Read only if it is needed: at a mount point, or on a kernel that cannot say whether this is
-    // one (before 5.8), which a rescan of a folder asks every time.
-    let table = ::std::cell::OnceCell::new();
-    let table = || table.get_or_init(|| mounts::read().unwrap_or_default());
-    let (mount_root, mount_id) = mount_of(&stat, || mounts::points(table()).get(folder).copied());
+    let table = &mounts::read().unwrap_or_default();
+    let (mount_root, mount_id) = mount_of(&stat, || mounts::points(table).get(folder).copied());
+    // A folder of a mount that an earlier one shows already.
+    if let Some(mount) = mounts::holding(table, folder)
+        && mounts::shown_already(table, mount.id, &mount.point, scan_root)
+            .get(folder)
+            .is_some_and(|there| is_directory(there, device, stat.stx_ino))
+    {
+        return false;
+    }
     if device == device_of(&parent) && !mount_root {
         return true;
     }
-    let table = table();
     let kind = filesystem::classify_with(folder, table);
     // A read-only snapshot is left empty by the walk, so a rescan leaves it too. A subvolume is
     // always a crossing, so this is reached for one.
@@ -67,10 +71,20 @@ pub fn walk_would_enter(scan_root: &Path, folder: &Path, options: ScanOptions) -
         && !kind.network;
     let duplicate = mount_root
         && mounts::reached_elsewhere(table, mount_id, folder, scan_root, |path| {
-            stat_of(path)
-                .is_ok_and(|other| device_of(&other) == device && other.stx_ino == stat.stx_ino)
+            is_directory(path, device, stat.stx_ino)
         });
     crossing_allowed && !duplicate
+}
+
+/// Whether `path` is the very directory `(device, inode)` names.
+pub(super) fn is_directory(path: &Path, device: u64, inode: u64) -> bool {
+    statx(
+        rustix::fs::CWD,
+        path.as_os_str(),
+        AtFlags::NO_AUTOMOUNT,
+        StatxFlags::INO,
+    )
+    .is_ok_and(|stat| device_of(&stat) == device && stat.stx_ino == inode)
 }
 
 /// Whether a crossing onto `device`, of `kind`, stays on the scan root's filesystem, as `-x` asks:
@@ -95,14 +109,8 @@ pub(super) fn same_filesystem(
 /// A folder mounted onto itself, as Synology mounts `/volume1/@docker`, is not one: it is the
 /// same place, not an ancestor.
 pub(super) fn loops_back(path: &Path, device: u64, inode: u64) -> Option<PathBuf> {
-    path.ancestors().skip(1).find_map(|ancestor| {
-        let stat = statx(
-            rustix::fs::CWD,
-            ancestor.as_os_str(),
-            AtFlags::NO_AUTOMOUNT,
-            StatxFlags::INO,
-        )
-        .ok()?;
-        (device_of(&stat) == device && stat.stx_ino == inode).then(|| ancestor.to_path_buf())
-    })
+    path.ancestors()
+        .skip(1)
+        .find(|ancestor| is_directory(ancestor, device, inode))
+        .map(Path::to_path_buf)
 }

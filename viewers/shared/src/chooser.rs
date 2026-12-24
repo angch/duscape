@@ -8,6 +8,7 @@ use libduscape::DisplaySize;
 use libduscape::format::without_verbatim_prefix;
 use libduscape::os::{Volume, volumes};
 
+use crate::input::Key;
 use crate::state::Rect;
 
 /// One thing to scan.
@@ -29,6 +30,19 @@ pub enum Target {
     Dialog,
     /// Back to the scan the chooser was opened over.
     Cancel,
+}
+
+/// What a key pressed over the chooser asks of the window ([`Chooser::key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// The cursor moved: draw again.
+    Moved,
+    /// This row is chosen.
+    Row(usize),
+    Cancel,
+    Close,
+    /// No key of the chooser's.
+    NotAKey,
 }
 
 /// The height of a row, the gap between rows, and the band above them, in points.
@@ -121,6 +135,21 @@ impl Chooser {
             target: Target::Cancel,
         });
         self
+    }
+
+    /// A key pressed over the chooser: up and down move, Enter chooses the row in hand, Escape
+    /// goes back to the scan it was opened over, or, with none, closes the window.
+    pub fn key(&mut self, key: Key, bounds: Rect) -> Answer {
+        match key {
+            Key::Up | Key::Down => {
+                self.arrow(key == Key::Down, bounds);
+                Answer::Moved
+            }
+            Key::Enter => Answer::Row(self.cursor),
+            Key::Escape if self.cancellable() => Answer::Cancel,
+            Key::Escape => Answer::Close,
+            _ => Answer::NotAKey,
+        }
     }
 
     /// Whether the chooser can be left for a scan already on screen.

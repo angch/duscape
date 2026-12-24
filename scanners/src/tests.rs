@@ -738,7 +738,7 @@ mod linux_walker {
     fn the_mount_table_names_types_subtypes_and_options() {
         use crate::linux::mounts::parse;
         let table = parse(
-            "\
+            b"\
 22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
 97 22 0:52 / /home/u/remote rw,nosuid,nodev,relatime shared:50 - fuse.sshfs u@host:/srv rw,user_id=1000
 98 22 0:53 / /media/u/usb rw,relatime - fuseblk /dev/sdb1 rw,user_id=0
@@ -785,7 +785,7 @@ mod linux_walker {
     fn a_bind_mount_of_a_folder_inside_the_scan_is_reached_elsewhere() {
         use crate::linux::mounts::{parse, reached_elsewhere};
         let table = parse(
-            "\
+            b"\
 22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
 30 22 259:2 /home/u/data /srv/data rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
 31 22 8:17 / /mnt/usb rw,relatime - vfat /dev/sdb1 rw
@@ -848,6 +848,31 @@ mod linux_walker {
         ));
     }
 
+    /// A subvolume mounted first and the whole filesystem after it: the subvolume's folder in
+    /// the second is the first again; seen from outside the scan it is not.
+    #[test]
+    fn a_folder_of_a_wider_mount_is_shown_already_by_an_earlier_one() {
+        use crate::linux::mounts::{holding, parse, shown_already};
+        use ::std::os::unix::ffi::OsStrExt;
+        let table = parse(
+            b"\
+22 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw
+30 22 0:40 /@home /home rw - btrfs /dev/sda rw
+31 22 0:40 / /mnt/pool\xff rw - btrfs /dev/sda rw
+",
+        );
+        let pool = Path::new(::std::ffi::OsStr::from_bytes(b"/mnt/pool\xff"));
+        let shown = |root: &str| shown_already(&table, 31, pool, Path::new(root));
+        assert_eq!(
+            shown("/"),
+            [(pool.join("@home"), PathBuf::from("/home"))].into()
+        );
+        assert!(shown("/mnt").is_empty(), "/home is not in the scan");
+        assert!(shown_already(&table, 30, Path::new("/home"), Path::new("/")).is_empty());
+        assert_eq!(holding(&table, &pool.join("a")).map(|m| m.id), Some(31));
+        assert_eq!(holding(&table, Path::new("/homer")).map(|m| m.id), Some(22));
+    }
+
     /// Before Linux 5.8 `statx` says neither whether a directory is a mount root nor which mount
     /// it is; the mount table says both, the last mount at a point being the one that shows.
     #[test]
@@ -856,7 +881,7 @@ mod linux_walker {
         use crate::linux::mounts::{parse, points};
         use ::rustix::fs::{AtFlags, CWD, StatxFlags, statat, statx};
         let table = parse(
-            "\
+            b"\
 22 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw
 30 22 259:2 /home/u/data /srv/data rw - ext4 /dev/nvme0n1p2 rw
 34 30 0:40 / /srv/data rw - tmpfs tmpfs rw

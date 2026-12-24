@@ -267,9 +267,9 @@ delete it. The keys differ where the platform has its own:
 | Copy the path / full path | `Ctrl+C` / `Ctrl+Shift+C` | `Ctrl+C` / `Ctrl+Shift+C` | `⌘C`; `⌥⌘C` plain, as Finder does |
 | Delete | `Del` or `d` | to the Trash `d` / at once `D` | to the Trash `⌘⌫` / at once `⌥⌘⌫` |
 | Zoom | `+` `-` `0`, the wheel over the treemap | `+` `-` `0`, the wheel over the treemap | `⌘+` `⌘-` `⌘0`, a pinch or a mouse's wheel |
-| Rescan the folder / everything | `r` or `F5` / `R` or `Shift+F5` | `r` / `R` or `F5` | `⌘R` / `⇧⌘R`, or `r` / `R` |
+| Rescan the folder / everything | `r` or `F5` / `R` or `Shift+F5` | `r` or `F5` / `R` or `Shift+F5` | `⌘R` / `⇧⌘R`, `r` / `R`, or `F5` / `⇧F5` |
 | Disk usage / apparent size | `a` | `a` | `a` |
-| Hide the list | `s` | `s` | `⌃⌘S` |
+| Hide the list | `s` | `s` | `⌃⌘S` or `s` |
 
 A delete always asks first. [`docs/features.md`](docs/features.md) has every feature, viewer by
 viewer.

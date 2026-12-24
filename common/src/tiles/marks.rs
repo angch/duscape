@@ -81,7 +81,7 @@ impl Marks {
     }
 
     /// Mark `path`, after the others; nothing if it is marked already.
-    pub(crate) fn push(&mut self, path: Vec<OsString>) {
+    pub fn push(&mut self, path: Vec<OsString>) {
         if self.set.insert(path.clone()) {
             self.deep += usize::from(path.len() > 1);
             if let [name] = path.as_slice() {
@@ -93,7 +93,7 @@ impl Marks {
     }
 
     /// Take the mark off `path`. Whether it was marked.
-    pub(crate) fn remove(&mut self, path: &[OsString]) -> bool {
+    pub fn remove(&mut self, path: &[OsString]) -> bool {
         if !self.set.remove(path) {
             return false;
         }
@@ -106,7 +106,7 @@ impl Marks {
         true
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         if !self.order.is_empty() {
             self.order.clear();
             self.set.clear();
@@ -117,7 +117,7 @@ impl Marks {
     }
 
     /// Keep the marks `keep` says to.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&[OsString]) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&[OsString]) -> bool) {
         let before = self.order.len();
         let (set, top) = (&mut self.set, &mut self.top);
         self.order.retain(|path| {
@@ -137,13 +137,23 @@ impl Marks {
     }
 
     /// The marks `paths` says, in its order, each once.
-    pub(crate) fn replace(&mut self, paths: impl IntoIterator<Item = Vec<OsString>>) {
+    pub fn replace(&mut self, paths: impl IntoIterator<Item = Vec<OsString>>) {
         self.clear();
         for path in paths {
             self.push(path);
         }
         self.generation += 1;
     }
+}
+
+/// The rows a range takes in, from the one it began at to the one it was brought to, in the
+/// order swept: a copy of their paths lists them so.
+pub fn swept(from: usize, to: usize) -> impl Iterator<Item = usize> {
+    (0..=from.abs_diff(to)).map(
+        move |step| {
+            if from <= to { from + step } else { from - step }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -153,6 +163,13 @@ mod tests {
 
     fn path(names: &[&str]) -> Vec<OsString> {
         names.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_range_is_swept_from_where_it_began() {
+        assert_eq!(super::swept(2, 4).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(super::swept(2, 0).collect::<Vec<_>>(), [2, 1, 0]);
+        assert_eq!(super::swept(3, 3).collect::<Vec<_>>(), [3]);
     }
 
     #[test]

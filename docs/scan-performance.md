@@ -3721,6 +3721,35 @@ device read. Reproduce with the static musl `duscape` copied over and
 `--benchmark --bench-stage walk --no-cache /var`, watching `/proc/diskstats` (`sda`) and
 `Buffers` in `/proc/meminfo` beside it.
 
+## The listing's buffers (2026-12-23)
+
+Sharing one work-stealing queue between the Linux and Windows walkers (`scanners/src/queue.rs`)
+changed nothing in the queue's logic, and made the warm walk five times slower on glibc: 486k
+files in 6060 directories on ext4, 32 workers, 0.06 s → 0.3–1.2 s, worse with more workers and
+not at all with one. `perf` had the workers in `futex`, and the callers were not the queue but
+glibc's `realloc`: each directory's name buffers grew from nothing, a name at a time, and the
+small chunk each started from had last been freed by another thread. Such a chunk belongs to that
+thread's arena, so growing it takes that arena's lock, and every worker was at the same few.
+Which chunk a worker gets depends on what else was allocated, so the fault was there before and
+anything could have set it off. Putting the queue's lock and counters on cache lines of their own
+was tried first and did nothing.
+
+A worker now keeps the listing's buffers from one directory to the next (`linux::Kept`), and the
+`DirEntries` is given its room at once (`DirEntries::reserve`), the names' length being known by
+then: no buffer is grown in the walk's inner loop. Median of eight, `--bench-stage sharded`:
+
+| workers | before the queue | with it | buffers kept |
+|---|---|---|---|
+| 4 | 0.10 s | 0.128 s | 0.087 s |
+| 16 | 0.058 s | 0.137 s | 0.054 s |
+| 32 | 0.062 s | 0.55 s | 0.057 s |
+| 48 | 0.084 s | 0.68 s | 0.072 s |
+
+Measured in a container on a 16-core arm64 virtual machine, where a run moves by a tenth either
+way: the last column is the first one's speed, or a little better. The device reader and macOS, which
+give their `DirEntries` its size already, did not move (`/usr` 0.31 s, `/Applications` 2.3 s,
+both before and after).
+
 ## 2026-10-04: `dua-core` replaced by a portable walk on `std::fs`
 
 Debian does not package `dua-core`, and a dependency missing from Debian has to be patched out of

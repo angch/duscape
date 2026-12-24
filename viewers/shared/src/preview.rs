@@ -21,6 +21,8 @@ use shuttle::{
 
 use libduscape::preview::{Contents, describe_picture, read};
 
+use crate::state::Preview;
+
 /// A request waits this long before it is read, so that holding an arrow key down through a
 /// folder reads only the file it stops on.
 const DEBOUNCE: Duration = Duration::from_millis(60);
@@ -46,6 +48,25 @@ pub enum Loaded {
         bytes: Vec<u8>,
         caption: String,
     },
+}
+
+impl Loaded {
+    /// What the window shows of it, and the picture if it is one: `decode` makes that from its
+    /// bytes, or says why not in words to follow the caption (`which cannot be decoded here`).
+    pub fn shown<P>(
+        self,
+        decode: impl FnOnce(Vec<u8>) -> Result<P, String>,
+    ) -> (Preview, Option<P>) {
+        match self {
+            Self::Info(info) => (Preview::Info(info), None),
+            Self::Text(lines) => (Preview::Text(lines), None),
+            Self::Binary { info, dump } => (Preview::Hex { info, dump }, None),
+            Self::Picture { bytes, caption } => match decode(bytes) {
+                Ok(picture) => (Preview::Picture(caption), Some(picture)),
+                Err(why) => (Preview::Info(format!("{caption}, {why}")), None),
+            },
+        }
+    }
 }
 
 /// The thread that reads files for the preview. A newer request supersedes any still waiting.
@@ -115,18 +136,36 @@ fn picture(path: &Path, caption: String) -> Loaded {
     }
 }
 
-/// A binary file's description as one paragraph, its lines joined with ` · `, for a panel that
-/// wraps it to its width ([`wrap`]): one line a fact took seven lines of a panel a few hundred
-/// points wide, the hex dump under them ten rows.
-#[must_use]
-pub fn paragraph(info: &[String]) -> String {
-    info.join(" · ")
+/// A binary file's description as one paragraph, its facts joined with ` · `, wrapped to
+/// `width`: one line a fact took seven lines of a panel a few hundred points wide, the hex
+/// dump under them ten rows.
+pub fn description(info: &[String], width: f64, measure: impl Fn(&str) -> f64) -> Vec<String> {
+    wrap(&info.join(" · "), width, measure)
+}
+
+/// The font size at which a hex dump's line of `full` points at `size` fits `width`, no less than
+/// `least`: in proportion first, then, since advances round per glyph, down until `measure`
+/// (the line's width at a size) says it really fits — so the characters' column is never cut.
+pub fn fitting_size(
+    full: f64,
+    width: f64,
+    (size, least): (f64, f64),
+    measure: impl Fn(f64) -> f64,
+) -> f64 {
+    if full <= width || full <= 0.0 {
+        return size;
+    }
+    let mut fitted = (size * width / full).max(least);
+    while fitted > least && measure(fitted) > width {
+        fitted = (fitted - 0.25).max(least);
+    }
+    fitted
 }
 
 /// `text` word-wrapped into lines no wider than `width` by `measure` (a pen's width in the
 /// panel's units): greedy, at spaces; a word wider than the line stands alone, for the pen to
 /// cut with its ellipsis.
-pub fn wrap(text: &str, width: f64, measure: impl Fn(&str) -> f64) -> Vec<String> {
+fn wrap(text: &str, width: f64, measure: impl Fn(&str) -> f64) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split(' ').filter(|word| !word.is_empty()) {
@@ -169,9 +208,40 @@ mod tests {
             "a word too wide stands alone, for the pen to cut"
         );
         assert_eq!(
-            paragraph(&["binary file · 1M".to_string(), "1 extent".to_string()]),
-            "binary file · 1M · 1 extent"
+            description(
+                &["binary file · 1M".to_string(), "1 extent".to_string()],
+                99.0,
+                by_chars
+            ),
+            ["binary file · 1M · 1 extent"]
         );
+    }
+
+    #[test]
+    fn a_dump_is_shrunk_until_its_line_fits_and_no_further_than_the_least() {
+        // A font whose advances round up: in proportion alone, 70 points would not hold it.
+        let measure = |size: f64| 76.0 * (size * 0.6).ceil();
+        let size = fitting_size(measure(10.5), 300.0, (10.5, 5.0), measure);
+        assert!(measure(size) <= 300.0 && size >= 5.0, "{size}");
+        assert_eq!(fitting_size(100.0, 300.0, (10.5, 5.0), measure), 10.5);
+        assert_eq!(fitting_size(measure(10.5), 10.0, (10.5, 5.0), measure), 5.0);
+    }
+
+    #[test]
+    fn a_picture_that_will_not_decode_is_described() {
+        let picture = || Loaded::Picture {
+            bytes: vec![1],
+            caption: "PNG image".to_string(),
+        };
+        let (shown, bytes) = picture().shown(Ok);
+        assert_eq!(shown, Preview::Picture("PNG image".to_string()));
+        assert_eq!(bytes, Some(vec![1]));
+        let (shown, bytes) = picture().shown::<()>(|_| Err("too large to preview".to_string()));
+        assert_eq!(
+            shown,
+            Preview::Info("PNG image, too large to preview".to_string())
+        );
+        assert_eq!(bytes, None);
     }
 
     #[test]

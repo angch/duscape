@@ -45,7 +45,7 @@ proptest! {
     /// A row cut in the middle is never wider than asked, keeps its ends, and is left whole
     /// when it fits.
     #[test]
-    fn truncate_middle_never_exceeds_the_width(row in "[a-z가-힣 .]{0,40}", width in 0u16..60) {
+    fn truncate_middle_never_exceeds_the_width(row in "([a-z가-힣 .]|❤\u{fe0f}|\u{1b}){0,40}", width in 0u16..60) {
         let shown = truncate_middle(&row, width);
         prop_assert!(shown.width() <= usize::from(width), "{row:?} at {width}: {shown:?}");
         if row.width() <= usize::from(width) {

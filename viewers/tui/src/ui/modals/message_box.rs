@@ -1,21 +1,13 @@
 use ::ratatui::buffer::Buffer;
 use ::ratatui::layout::Rect;
-use ::ratatui::style::{Color, Modifier, Style};
+use ::ratatui::style::Color;
 use ::ratatui::widgets::Widget;
 use ::unicode_width::UnicodeWidthStr;
-
-use crate::ui::grid::draw_filled_rect;
 use libduscape::FileToDelete;
-use libduscape::format::{DisplayCount, DisplaySize, truncate_middle};
+use libduscape::format::{DisplayCount, DisplaySize, printable, shown_path, truncate_middle};
 use libduscape::tiles::FileType;
 
-/// Text as it may be drawn: lossy, since a name need not be UTF-8, and with control characters
-/// replaced, since one would reach the terminal as a command.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
-}
+use super::{ModalBox, first_that_fits};
 
 fn file_name(file_to_delete: &FileToDelete) -> String {
     printable(
@@ -28,7 +20,7 @@ fn file_name(file_to_delete: &FileToDelete) -> String {
 
 /// The full path if it fits, else the name, cut in the middle.
 fn truncated_file_name_line(file_to_delete: &FileToDelete, max_len: u16) -> String {
-    let full_path = printable(&libduscape::format::shown_path(&file_to_delete.full_path()));
+    let full_path = printable(&shown_path(&file_to_delete.full_path()));
     if usize::from(max_len) > UnicodeWidthStr::width(full_path.as_str()) {
         full_path
     } else {
@@ -69,32 +61,23 @@ fn names_line(files: &[FileToDelete], max_len: u16) -> String {
         })
 }
 
-/// The first of `options` that fits in `max_len` columns.
-fn first_that_fits(options: Vec<String>, max_len: u16) -> String {
-    let last = options.last().cloned().unwrap_or_default();
-    options
-        .into_iter()
-        .find(|option| UnicodeWidthStr::width(option.as_str()) <= usize::from(max_len))
-        .unwrap_or(last)
-}
-
 fn question_line(files: &[FileToDelete], max_len: u16) -> String {
     match files {
         [file] => match file.file_type {
-            FileType::File => first_that_fits(
-                vec!["Delete this file?".to_string(), "Delete?".to_string()],
-                max_len,
-            ),
+            FileType::File => {
+                first_that_fits(&["Delete this file?", "Delete?"], max_len).to_string()
+            }
             FileType::Folder => {
                 let children = DisplayCount(file.num_descendants.unwrap_or_default());
                 first_that_fits(
-                    vec![
+                    &[
                         format!("Delete folder with {children} children?"),
                         "Delete folder?".to_string(),
                         "Delete?".to_string(),
                     ],
                     max_len,
                 )
+                .to_string()
             }
         },
         files => {
@@ -102,62 +85,16 @@ fn question_line(files: &[FileToDelete], max_len: u16) -> String {
             // Sizes are not additive where hard links are involved; this is what each held.
             let size = DisplaySize(files.iter().map(|file| file.size).sum::<u128>() as f64);
             first_that_fits(
-                vec![
+                &[
                     format!("Delete these {count} items ({size})?"),
                     format!("Delete {count} items?"),
                     "Delete?".to_string(),
                 ],
                 max_len,
             )
+            .to_string()
         }
     }
-}
-
-/// Draw `text` centred across `rect` on row `y`.
-fn centred(buf: &mut Buffer, rect: &Rect, y: u16, text: &str, style: Style) {
-    let width = UnicodeWidthStr::width(text) as u16;
-    let x = rect.x + (f64::from(rect.width.saturating_sub(width)) / 2.0).ceil() as u16;
-    buf.set_string(x, y, text, style);
-}
-
-fn text_style() -> Style {
-    Style::default()
-        .bg(Color::Black)
-        .fg(Color::Red)
-        .add_modifier(Modifier::BOLD)
-}
-
-fn render_deletion_prompt(buf: &mut Buffer, message_rect: &Rect, files: &[FileToDelete]) {
-    let max_text_len = message_rect.width - 4;
-    let middle = message_rect.y + message_rect.height / 2;
-    centred(
-        buf,
-        message_rect,
-        middle - 3,
-        &question_line(files, max_text_len),
-        text_style(),
-    );
-    centred(
-        buf,
-        message_rect,
-        middle,
-        &names_line(files, max_text_len),
-        text_style(),
-    );
-    centred(buf, message_rect, middle + 3, "(y/n)", text_style());
-}
-
-fn render_deletion_in_progress(buf: &mut Buffer, message_rect: &Rect, files: &[FileToDelete]) {
-    let max_text_len = message_rect.width - 4;
-    let middle = message_rect.y + message_rect.height / 2;
-    centred(buf, message_rect, middle - 1, "Deleting", text_style());
-    centred(
-        buf,
-        message_rect,
-        middle + 1,
-        &names_line(files, max_text_len),
-        text_style(),
-    );
 }
 
 pub struct MessageBox<'a> {
@@ -174,36 +111,17 @@ impl<'a> MessageBox<'a> {
     }
 }
 
-impl<'a> Widget for MessageBox<'a> {
+impl Widget for MessageBox<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let (width, height) = if area.width > 150 {
-            (150, 10)
-        } else if area.width >= 50 {
-            (area.width / 2, 10)
-        } else {
-            unreachable!("app should not be rendered if window is so small")
-        };
-
-        // position self in the middle of the rect
-        let x = u16::midpoint(area.x, area.width) - width / 2;
-        let y = u16::midpoint(area.y, area.height) - height / 2;
-
-        let message_rect = Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let fill_style = Style::default()
-            .bg(Color::Black)
-            .fg(Color::Red)
-            .add_modifier(Modifier::BOLD);
-
-        draw_filled_rect(buf, fill_style, &message_rect);
+        let modal = ModalBox::draw(area, buf, Color::Red);
+        let names = names_line(self.files, modal.room());
         if self.deletion_in_progress {
-            render_deletion_in_progress(buf, &message_rect, self.files);
+            modal.line(buf, -1, "Deleting");
+            modal.line(buf, 1, &names);
         } else {
-            render_deletion_prompt(buf, &message_rect, self.files);
+            modal.line(buf, -3, &question_line(self.files, modal.room()));
+            modal.line(buf, 0, &names);
+            modal.line(buf, 3, "(y/n)");
         }
     }
 }

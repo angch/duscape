@@ -4,9 +4,6 @@
 //! Chrome uses the system's semantic colours, so it follows light and dark mode and the accent
 //! colour. Tiles use `state::tile_color`, the same in either mode.
 
-use ::std::ffi::OsStr;
-use ::std::path::{MAIN_SEPARATOR, Path};
-
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -17,9 +14,11 @@ use objc2_app_kit::{
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use duscape_viewer::chooser::Chooser;
+use duscape_viewer::labels::{self, Crumb};
+use duscape_viewer::preview;
 use duscape_viewer::state::{
     EXPANDER, Focus, LIST_PAD, Preview, ROW, ROW_INDENT, Rect, TILE_LABEL, Viewer, lighter,
-    tile_color,
+    summary, tile_color,
 };
 use libduscape::DisplaySize;
 use libduscape::tiles::{FileType, Row, Tile};
@@ -424,19 +423,8 @@ fn nested(viewer: &Viewer, pens: &Pens) {
 }
 
 /// A tile's label, `pad` in from the sides, on the line `nest` leaves at the top of a folder's
-/// tile. A folder's is one line, its name (with its `/`) at the left and its size at the right,
-/// since its entries take the rest of the tile; a file's name has the whole top line, and its
-/// size goes at the bottom right when the tile has room for a second line, since the name is
-/// the longer and the one to read. Beside a name, a size is left out where the name would keep
-/// too little room.
+/// tile, laid out by [`labels::tile_label`].
 fn tile_label(pens: &Pens, rect: Rect, pad: f64, tile: &Tile, name: &Pen) {
-    /// The least the name may keep beside the size, in points.
-    const NAME_ROOM: f64 = 24.0;
-    let is_dir = tile.file_type == FileType::Folder;
-    let mut label = tile.name.to_string_lossy().into_owned();
-    if is_dir {
-        label.push(MAIN_SEPARATOR);
-    }
     // AppKit draws from the top of the rectangle: a line of 15 points, centred in the band.
     let line_h = 15.0_f64.min(rect.h);
     let line = Rect::new(
@@ -445,21 +433,18 @@ fn tile_label(pens: &Pens, rect: Rect, pad: f64, tile: &Tile, name: &Pen) {
         rect.w - 2.0 * pad,
         line_h,
     );
-    let size = DisplaySize(tile.size as f64).to_string();
-    let size_w = pens.tile_size_right.width(&size) + 1.0;
-    if !is_dir && rect.h >= 2.0 * TILE_LABEL + pad {
-        name.draw(&label, line);
-        let below = Rect::new(line.x, rect.bottom() - pad - 14.0, line.w, 14.0);
-        pens.tile_size_right.draw(&size, below);
-    } else if line.w - size_w - LIST_PAD >= NAME_ROOM {
-        name.draw(
-            &label,
-            Rect::new(line.x, line.y, line.w - size_w - LIST_PAD, line.h),
-        );
-        let right = Rect::new(line.right() - size_w, line.y + 1.0, size_w, line.h);
-        pens.tile_size_right.draw(&size, right);
-    } else {
-        name.draw(&label, line);
+    let below = (rect.h >= 2.0 * TILE_LABEL + pad)
+        .then(|| Rect::new(line.x, rect.bottom() - pad - 14.0, line.w, 14.0));
+    let label = labels::tile_label(tile, line, below, |size| {
+        pens.tile_size_right.width(size) + 1.0
+    });
+    name.draw(&label.name.0, label.name.1);
+    if let Some((size, mut at)) = label.size {
+        // Beside the name, down to its baseline: the size's font is the smaller.
+        if at.y == line.y {
+            at.y += 1.0;
+        }
+        pens.tile_size_right.draw(&size, at);
     }
 }
 
@@ -570,21 +555,10 @@ fn details(viewer: &Viewer, info: Rect, image: Option<&NSImage>, pens: &Pens) {
         &entry.name.to_string_lossy(),
         Rect::new(inner.x, inner.y, inner.w, 18.0),
     );
-    let summary = match (entry.file_type, entry.descendants) {
-        (FileType::Folder, Some(count)) => format!(
-            "Folder · {} · {} · {:.1}%",
-            libduscape::format::items(count),
-            DisplaySize(entry.size as f64),
-            entry.percentage * 100.0
-        ),
-        _ => format!(
-            "{} · {:.1}%",
-            DisplaySize(entry.size as f64),
-            entry.percentage * 100.0
-        ),
-    };
-    pens.secondary
-        .draw(&summary, Rect::new(inner.x, inner.y + 18.0, inner.w, 15.0));
+    pens.secondary.draw(
+        &summary(entry),
+        Rect::new(inner.x, inner.y + 18.0, inner.w, 15.0),
+    );
     let body = Rect::new(inner.x, inner.y + 36.0, inner.w, (inner.h - 36.0).max(0.0));
     if body.h < 20.0 {
         return;
@@ -649,11 +623,7 @@ fn details(viewer: &Viewer, info: Rect, image: Option<&NSImage>, pens: &Pens) {
 /// A binary file: what can be said about it, then its hex dump with the monospace font shrunk
 /// until a whole line fits the width, so the characters' column is never cut off.
 fn hex(body: Rect, info: &[String], dump: &[String], pens: &Pens) {
-    // One paragraph wrapped to the panel, not a line a fact: the dump gets the room.
-    let info =
-        duscape_viewer::preview::wrap(&duscape_viewer::preview::paragraph(info), body.w, |line| {
-            pens.secondary.width(line)
-        });
+    let info = preview::description(info, body.w, |line| pens.secondary.width(line));
     let mut y = body.y;
     for line in &info {
         if y + 15.0 > body.bottom() {
@@ -680,20 +650,13 @@ fn hex(body: Rect, info: &[String], dump: &[String], pens: &Pens) {
             NSLineBreakMode::ByClipping,
         )
     };
-    let full = pens.mono.width(widest);
-    let mut size = MONO_SIZE;
-    let mut pen = None;
-    if full > text.w && full > 0.0 {
-        // In proportion first, then down until it really fits.
-        size = (MONO_SIZE * text.w / full).max(MONO_MIN);
-        let mut fitted = mono(size);
-        while size > MONO_MIN && fitted.width(widest) > text.w {
-            size = (size - 0.25).max(MONO_MIN);
-            fitted = mono(size);
-        }
-        pen = Some(fitted);
-    }
-    let pen = pen.as_ref().unwrap_or(&pens.mono);
+    let size = preview::fitting_size(
+        pens.mono.width(widest),
+        text.w,
+        (MONO_SIZE, MONO_MIN),
+        |size| mono(size).width(widest),
+    );
+    let pen = mono(size);
     let line_h = 13.0 * size / MONO_SIZE;
     for (row, line) in dump.iter().enumerate() {
         let y = text.y + row as f64 * line_h;
@@ -728,9 +691,6 @@ fn status(viewer: &Viewer, pens: &Pens) {
     );
 }
 
-/// The breadcrumbs: the scan's root, then each folder down to the one shown. Every one but the
-/// last is a way back up. When they do not fit, the ones nearest the root after it give way
-/// to "…".
 /// The toggle at the path bar's right while the root of a volume is shown: a box, ticked when
 /// the free space is on the board, and its words.
 fn free_toggle(viewer: &Viewer, pens: &Pens) {
@@ -764,12 +724,9 @@ fn free_toggle(viewer: &Viewer, pens: &Pens) {
     );
 }
 
+/// The breadcrumbs, fitted by `Viewer::breadcrumbs`, and the size of the folder shown.
 fn path_bar(viewer: &Viewer, pens: &Pens) -> Vec<(Rect, usize)> {
-    // Less the free-space toggle at its right, when that is up.
-    let mut bar = viewer.layout.path_bar;
-    if viewer.free_toggle().is_some() {
-        bar.w = (viewer.layout.free_toggle.x - bar.x).max(0.0);
-    }
+    let bar = viewer.crumb_bar();
     fill(
         Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0),
         &NSColor::separatorColor(),
@@ -781,91 +738,18 @@ fn path_bar(viewer: &Viewer, pens: &Pens) -> Vec<(Rect, usize)> {
         &size,
         Rect::new(bar.right() - 12.0 - size_w, text_y + 1.0, size_w, 15.0),
     );
-
-    let mut names: Vec<String> = vec![abbreviate_home(viewer.root())];
-    names.extend(
-        viewer
-            .tree
-            .current_folder_names
-            .iter()
-            .map(|name: &::std::ffi::OsString| OsStr::to_string_lossy(name).into_owned()),
-    );
-    let separator = "  ›  ";
-    let separator_w = pens.secondary.width(separator);
-    let last = names.len() - 1;
-    // The folder shown is drawn bold, and measured so.
-    let widths: Vec<f64> = names
-        .iter()
-        .enumerate()
-        .map(|(depth, name)| {
-            let pen = if depth == last {
-                &pens.strong
-            } else {
-                &pens.label
-            };
-            pen.width(name) + 1.0
-        })
-        .collect();
-    let room = (bar.w - size_w - 36.0).max(0.0);
-    let total = |skip: usize| {
-        let shown = widths[0] + widths[1 + skip..].iter().sum::<f64>();
-        let crumbs = names.len() - skip;
-        shown
-            + separator_w * (crumbs - 1 + usize::from(skip > 0)) as f64
-            + if skip > 0 {
-                pens.label.width("…")
-            } else {
-                0.0
-            }
+    let pen = |crumb| match crumb {
+        Crumb::Separator => &pens.secondary,
+        Crumb::Hidden | Crumb::Above => &pens.label,
+        Crumb::Shown => &pens.strong,
     };
-    // Crumbs after the root hidden to fit, never the one shown.
-    let mut skip = 0;
-    while skip + 2 < names.len() && total(skip) > room {
-        skip += 1;
+    let root = labels::abbreviate_home(viewer.root());
+    let crumbs = viewer.breadcrumbs(bar, size_w, root, |crumb, text| pen(crumb).width(text));
+    for (crumb, text, x, w) in &crumbs.pieces {
+        let y = text_y + f64::from(u8::from(*crumb == Crumb::Separator));
+        pen(*crumb).draw(text, Rect::new(*x, y, *w, 16.0));
     }
-    let mut x = bar.x + 12.0;
-    let mut crumbs = Vec::new();
-    for (depth, name) in names.iter().enumerate() {
-        if depth > 0 && depth <= skip {
-            if depth == 1 {
-                pens.secondary
-                    .draw(separator, Rect::new(x, text_y + 1.0, separator_w, 15.0));
-                x += separator_w;
-                pens.label.draw("…", Rect::new(x, text_y, 20.0, 16.0));
-                x += pens.label.width("…");
-            }
-            continue;
-        }
-        if depth > 0 {
-            pens.secondary
-                .draw(separator, Rect::new(x, text_y + 1.0, separator_w, 15.0));
-            x += separator_w;
-        }
-        let w = widths[depth].min((bar.x + room + 12.0 - x).max(0.0));
-        let rect = Rect::new(x, text_y, w, 16.0);
-        if depth == last {
-            pens.strong.draw(name, rect);
-        } else {
-            pens.label.draw(name, rect);
-            crumbs.push((Rect::new(x - 3.0, bar.y, w + 6.0, bar.h), depth));
-        }
-        x += w;
-    }
-    crumbs
-}
-
-/// `/Users/me/Music` as `~/Music`.
-fn abbreviate_home(path: &Path) -> String {
-    if let Some(home) = ::std::env::var_os("HOME").map(::std::path::PathBuf::from)
-        && let Ok(rest) = path.strip_prefix(&home)
-    {
-        return if rest.as_os_str().is_empty() {
-            "~".to_string()
-        } else {
-            format!("~/{}", rest.display())
-        };
-    }
-    path.display().to_string()
+    crumbs.clicks
 }
 
 /// The window opened with no folder: the volumes and the home folder as rows, each with how

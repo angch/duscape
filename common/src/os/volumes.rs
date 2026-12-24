@@ -3,7 +3,7 @@
 //!
 //! Linux reads `/proc/self/mounts` and keeps the block-backed and the well-known network
 //! filesystems, one line a source (a bind mount or a btrfs subvolume of a volume already
-//! listed is left out); macOS asks `getmntinfo` for the local mounts; Windows walks the drive
+//! listed is left out); macOS asks `getfsstat` for the local mounts; Windows walks the drive
 //! letters, and an elevated one the drives the user mapped by their shares. Each is sized with
 //! the platform's free-space call, as `df` would be.
 
@@ -34,10 +34,64 @@ pub fn volumes() -> Vec<Volume> {
     found
 }
 
-/// Whether a volume is worth offering: one with a size, or a share by its path — an elevated
-/// window's mapped drive, listed unsized where it cannot reach the server yet (`with_mapped`).
+/// Whether a volume is worth offering: one with a size, or one on a server that has not said its
+/// size in time — an elevated window's mapped drive, by its share (`with_mapped`), or a network
+/// mount on Linux.
 fn offered(volume: &Volume) -> bool {
-    volume.total > 0 || volume.path.to_string_lossy().starts_with(r"\\")
+    volume.total > 0
+        || NETWORK.contains(&volume.filesystem.as_str())
+        || volume.path.to_string_lossy().starts_with(r"\\")
+}
+
+/// Network filesystems worth listing on Linux though they are not block-backed; the scan itself
+/// refuses to cross onto them, but named as the root they are scanned.
+const NETWORK: [&str; 8] = [
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "fuse.sshfs",
+    "fuse.rclone",
+    "9p",
+    "virtiofs",
+];
+
+/// How long the chooser waits for servers to say their sizes: the window's thread lists the
+/// volumes, and a server that is away takes an SMB connect's timeout to say so — tens of
+/// seconds — or, for a hard NFS mount on Linux, for ever. Past it a share is listed unsized.
+#[cfg(any(target_os = "linux", windows))]
+const SHARE_WAIT: ::std::time::Duration = ::std::time::Duration::from_millis(400);
+
+/// `ask` of each of `paths`, each on a thread of its own, and what they answer within `wait`,
+/// for them all together: several servers away cost one wait. A thread still waiting then is
+/// left to finish, or not, on its own.
+#[cfg(any(target_os = "linux", windows, test))]
+fn within<T: Send + 'static>(
+    wait: ::std::time::Duration,
+    paths: Vec<PathBuf>,
+    ask: fn(&Path) -> Option<T>,
+) -> Vec<Option<T>> {
+    let asked: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let (sender, answer) = ::std::sync::mpsc::channel();
+            // Should the thread not start, the sender goes with it and the answer is none.
+            let _ = ::std::thread::Builder::new()
+                .name("share_size".to_string())
+                .spawn(move || {
+                    let _ = sender.send(ask(&path));
+                });
+            answer
+        })
+        .collect();
+    let deadline = ::std::time::Instant::now() + wait;
+    asked
+        .into_iter()
+        .map(|answer| {
+            let left = deadline.saturating_duration_since(::std::time::Instant::now());
+            answer.recv_timeout(left).ok().flatten()
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -45,55 +99,25 @@ mod imp {
     use ::std::collections::HashSet;
     use ::std::path::{Path, PathBuf};
 
-    use super::Volume;
+    use super::{NETWORK, SHARE_WAIT, Volume, within};
+    use crate::os::mounts::unescape;
 
-    /// Network filesystems worth listing though they are not block-backed; the scan itself
-    /// refuses to cross onto them, but named as the root they are scanned.
-    const NETWORK: [&str; 8] = [
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "fuse.sshfs",
-        "fuse.rclone",
-        "9p",
-        "virtiofs",
-    ];
     /// Block-backed mounts that are no disk of the user's: snaps, live images.
     const SKIPPED: [&str; 3] = ["squashfs", "iso9660", "udf"];
 
-    /// One line of `/proc/self/mounts`: source, mount point, filesystem.
-    pub(super) fn parse(table: &str) -> Vec<(String, PathBuf, String)> {
+    /// One line of `/proc/self/mounts`: source, mount point, filesystem. Read as bytes: read
+    /// as text, one mount point that is not UTF-8 left the list empty.
+    pub(super) fn parse(table: &[u8]) -> Vec<(String, PathBuf, String)> {
         table
-            .lines()
+            .split(|&byte| byte == b'\n')
             .filter_map(|line| {
-                let mut fields = line.split(' ');
-                let source = unescape(fields.next()?);
-                let target = unescape(fields.next()?);
-                let kind = fields.next()?.to_string();
-                Some((source, PathBuf::from(target), kind))
+                let mut fields = line.split(|&byte| byte == b' ').map(unescape);
+                let source = fields.next()?.to_string_lossy().into_owned();
+                let target = PathBuf::from(fields.next()?);
+                let kind = fields.next()?.to_string_lossy().into_owned();
+                Some((source, target, kind))
             })
             .collect()
-    }
-
-    /// `\040` and friends, as the kernel writes a space, a tab, a newline or a backslash.
-    fn unescape(field: &str) -> String {
-        let mut out = String::with_capacity(field.len());
-        let mut chars = field.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                let digits: String = chars.clone().take(3).collect();
-                if digits.len() == 3
-                    && let Ok(code) = u8::from_str_radix(&digits, 8)
-                {
-                    out.push(code as char);
-                    chars.nth(2);
-                    continue;
-                }
-            }
-            out.push(c);
-        }
-        out
     }
 
     /// Whether a mount is one to offer: a device, or a network filesystem.
@@ -115,29 +139,40 @@ mod imp {
             .collect()
     }
 
-    fn sized(source: String, path: PathBuf, filesystem: String) -> Option<Volume> {
-        let fs = ::rustix::fs::statvfs(&path).ok()?;
-        let total = fs.f_blocks.saturating_mul(fs.f_frsize);
-        let used = fs
-            .f_blocks
-            .saturating_sub(fs.f_bfree)
-            .saturating_mul(fs.f_frsize);
-        Some(Volume {
-            path,
-            label: source,
-            filesystem,
-            total,
-            used,
-        })
+    /// Free bytes and bytes in all, as `df` counts them.
+    fn free_and_total(path: &Path) -> Option<(u64, u64)> {
+        let fs = ::rustix::fs::statvfs(path).ok()?;
+        let bytes = |blocks: u64| blocks.saturating_mul(fs.f_frsize);
+        Some((bytes(fs.f_bfree), bytes(fs.f_blocks)))
     }
 
     pub fn volumes() -> Vec<Volume> {
-        let Ok(table) = ::std::fs::read_to_string(Path::new("/proc/self/mounts")) else {
+        let Ok(table) = ::std::fs::read("/proc/self/mounts") else {
             return Vec::new();
         };
-        choose(parse(&table))
+        // A local filesystem answers from memory; a server is asked aside, since `statvfs` on
+        // a hard NFS mount whose server is gone does not return.
+        let (remote, local): (Vec<_>, Vec<_>) = choose(parse(&table))
             .into_iter()
-            .filter_map(|(source, path, kind)| sized(source, path, kind))
+            .partition(|(_, _, kind)| NETWORK.contains(&kind.as_str()));
+        let paths = remote.iter().map(|(_, path, _)| path.clone()).collect();
+        let sizes = within(SHARE_WAIT, paths, free_and_total);
+        let local = local.into_iter().map(|mount| {
+            let size = free_and_total(&mount.1);
+            (mount, size)
+        });
+        local
+            .chain(remote.into_iter().zip(sizes))
+            .map(|((label, path, filesystem), size)| {
+                let (free, total) = size.unwrap_or((0, 0));
+                Volume {
+                    path,
+                    label,
+                    filesystem,
+                    total,
+                    used: total.saturating_sub(free),
+                }
+            })
             .collect()
     }
 
@@ -148,7 +183,7 @@ mod imp {
 
         #[test]
         fn the_mount_table_is_read_and_sifted() {
-            let table = "\
+            let table = b"\
 sysfs /sys sysfs rw,nosuid 0 0
 /dev/nvme0n1p2 / ext4 rw,relatime 0 0
 /dev/nvme0n1p1 /boot/efi vfat rw 0 0
@@ -161,6 +196,8 @@ pool/data /data zfs rw 0 0
 ";
             let mounts = parse(table);
             assert_eq!(mounts.len(), 9);
+            let odd = parse(b"/dev/sdc1 /mnt/caf\xe9 ext4 rw 0 0\n/dev/sdd1 /mnt/b ext4 rw 0 0\n");
+            assert_eq!(odd.len(), 2, "a path that is not UTF-8 hides no other");
             assert_eq!(mounts[6].1, Path::new("/mnt/my disk"), "\\040 is a space");
             assert!(wanted("/dev/sda1", "ext4") && !wanted("tmpfs", "tmpfs"));
             assert!(!wanted("/dev/loop3", "squashfs"), "a snap is not a disk");
@@ -183,16 +220,13 @@ pool/data /data zfs rw 0 0
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use ::std::ffi::CStr;
-    use ::std::path::{Path, PathBuf};
+    use ::std::path::Path;
 
     use super::Volume;
+    use crate::os::mounts;
 
-    fn text(bytes: &[libc::c_char]) -> String {
-        // SAFETY: the kernel NUL-terminates the names it fills in.
-        unsafe { CStr::from_ptr(bytes.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
+    fn text(name: &[libc::c_char]) -> String {
+        mounts::path(name).to_string_lossy().into_owned()
     }
 
     /// Whether a local mount is one to offer: not a device or automount table, and of the
@@ -207,19 +241,10 @@ mod imp {
     }
 
     pub fn volumes() -> Vec<Volume> {
-        let mut list: *mut libc::statfs = ::std::ptr::null_mut();
-        // SAFETY: `getmntinfo` fills `list` with a kernel-owned array it also sizes; the
-        // memory stays valid until the next call on this thread.
-        let count = unsafe { libc::getmntinfo(&raw mut list, libc::MNT_NOWAIT) };
-        if count <= 0 || list.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: `count` entries were filled in at `list`.
-        let mounts = unsafe { ::std::slice::from_raw_parts(list, count as usize) };
-        mounts
+        mounts::table()
             .iter()
             .filter_map(|mount| {
-                let path = PathBuf::from(text(&mount.f_mntonname));
+                let path = mounts::path(&mount.f_mntonname);
                 let filesystem = text(&mount.f_fstypename);
                 let local = mount.f_flags & libc::MNT_LOCAL as u32 != 0;
                 if !wanted(&path, &filesystem, local) {
@@ -333,67 +358,22 @@ mod imp {
         NETRESOURCEW, RESOURCETYPE_DISK, WNetGetConnectionW, WNetGetResourceInformationW,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
         RegOpenKeyExW,
     };
 
-    use super::{MappedDrive, Volume, network_filesystem, with_mapped};
+    use super::{MappedDrive, SHARE_WAIT, Volume, network_filesystem, with_mapped, within};
+    use crate::os::{free_and_total, wide};
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_REMOTE: u32 = 4;
 
     fn until_nul(wide: &[u16]) -> String {
-        let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-        OsString::from_wide(&wide[..len])
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    /// How long the chooser waits for a share it has no letter for to say its size: the
-    /// window's thread lists the volumes, and a server that is away takes an SMB connect's
-    /// timeout to say so — tens of seconds. Past it the share is listed unsized.
-    const SHARE_WAIT: ::std::time::Duration = ::std::time::Duration::from_millis(400);
-
-    /// `ask(path)` on a thread of its own, its answer if it comes within `wait`; the thread
-    /// left to finish (or not) on its own otherwise.
-    fn within<T: Send + 'static>(
-        wait: ::std::time::Duration,
-        path: ::std::path::PathBuf,
-        ask: fn(&::std::path::Path) -> Option<T>,
-    ) -> Option<T> {
-        let (sender, answer) = ::std::sync::mpsc::channel();
-        ::std::thread::Builder::new()
-            .name("share_size".to_string())
-            .spawn(move || {
-                let _ = sender.send(ask(&path));
-            })
-            .ok()?;
-        answer.recv_timeout(wait).ok().flatten()
-    }
-
-    /// Free bytes and bytes in all at `path`, a drive's root or a share.
-    fn free_and_total(path: &::std::path::Path) -> Option<(u64, u64)> {
-        use ::std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
-        // SAFETY: `wide` is NUL-terminated and the three outputs are live `u64`s.
-        let sized = unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &raw mut available,
-                &raw mut total,
-                &raw mut free,
-            )
-        };
-        (sized != 0 && total > 0).then_some((free, total))
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(Some(0)).collect()
+        crate::os::until_nul(wide).to_string_lossy().into_owned()
     }
 
     /// A string value of the open key `key`'s subkey `subkey`, if it has one.
@@ -484,20 +464,8 @@ mod imp {
         if !matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) {
             return None;
         }
-        let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
-        // SAFETY: `root` is NUL-terminated and the three outputs are live `u64`s. An empty
-        // removable drive fails here, and is left out.
-        let sized = unsafe {
-            GetDiskFreeSpaceExW(
-                root.as_ptr(),
-                &raw mut available,
-                &raw mut total,
-                &raw mut free,
-            )
-        };
-        if sized == 0 || total == 0 {
-            return None;
-        }
+        // An empty removable drive has no size, and is left out.
+        let (free, total) = free_and_total(&root)?;
         let mut label = [0u16; 256];
         let mut filesystem = [0u16; 256];
         let (mut serial, mut max_component, mut flags) = (0u32, 0u32, 0u32);
@@ -609,7 +577,11 @@ mod imp {
             bit < 26 && mask & (1 << bit) != 0
         };
         with_mapped(letters, mapped_drives(), present, |path| {
-            within(SHARE_WAIT, path.to_path_buf(), free_and_total)
+            within(SHARE_WAIT, vec![path.to_path_buf()], |path| {
+                free_and_total(&wide(path))
+            })
+            .pop()
+            .flatten()
         })
     }
 }
@@ -692,6 +664,30 @@ mod tests {
         assert!(super::offered(&volume(r"\\nas\Away", 0)));
         assert!(!super::offered(&volume("/mnt/empty", 0)));
         assert!(super::offered(&volume("/", 10)));
+    }
+
+    /// A server that does not answer costs the wait once, however many there are, and takes
+    /// nothing from the ones that do; a mount left unsized by it is offered still.
+    #[test]
+    fn a_server_that_is_away_does_not_hold_the_list() {
+        use ::std::time::{Duration, Instant};
+        let started = Instant::now();
+        let paths = ["away", "here", "away", "away"].map(PathBuf::from);
+        let answers = super::within(Duration::from_millis(300), paths.to_vec(), |path| {
+            if path == Path::new("away") {
+                ::std::thread::sleep(Duration::from_secs(5));
+            }
+            Some(1)
+        });
+        assert_eq!(answers, [None, Some(1), None, None]);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(super::offered(&Volume {
+            path: PathBuf::from("/mnt/nas"),
+            label: "nas:/export".to_string(),
+            filesystem: "nfs4".to_string(),
+            total: 0,
+            used: 0,
+        }));
     }
 
     /// A network drive is named by how it is reached, never by the server's filesystem.

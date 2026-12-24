@@ -15,12 +15,12 @@
 //! index, link count and allocation (`os::file_identity`), as the walk before it opened each
 //! for the link count — the same sizes as the native walker's, and as `dua-core`'s.
 
-use ::std::collections::VecDeque;
 use ::std::fs::Metadata;
 use ::std::path::Path;
+use ::std::sync::Arc;
 use ::std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use ::std::sync::{Arc, Condvar, Mutex};
 
+use crate::queue::SharedQueue;
 use crate::{DirEntries, EntryMeta, ScanItem, ScanOptions, cores};
 
 /// Workers for the portable walk: `--threads`, else the cores up to eight (the cap the walk
@@ -45,14 +45,6 @@ struct Job {
     depth: usize,
 }
 
-/// The queue the workers share: directories waiting, and how many are being listed, so that
-/// the walk ends when both are none.
-#[derive(Default)]
-struct Queue {
-    waiting: VecDeque<Job>,
-    listing: usize,
-}
-
 /// The rules a directory's entries are walked by, fixed for the walk.
 #[derive(Clone)]
 struct Rules {
@@ -74,22 +66,10 @@ impl Rules {
     }
 
     /// Whether to go down into the directory `name`, an entry at `depth`. The scan's root is
-    /// scanned whatever it is named; below it, a share's snapshot folders are listed, not
-    /// entered; `-x` stops at another device.
-    fn descend(
-        &self,
-        path: &Path,
-        name: &::std::ffi::OsStr,
-        depth: usize,
-        meta: &Metadata,
-    ) -> bool {
-        if !self.max_depth.is_none_or(|max| depth < max) {
-            return false;
-        }
-        if libduscape::nas::left_out(name, self.snapshots).is_some() {
-            return false;
-        }
-        self.device.is_none_or(|root| device(path, meta) == root)
+    /// scanned whatever it is named; `-x` stops at another device.
+    fn descend(&self, path: &Path, depth: usize, meta: &Metadata) -> bool {
+        self.max_depth.is_none_or(|max| depth < max)
+            && self.device.is_none_or(|root| device(path, meta) == root)
     }
 }
 
@@ -100,57 +80,29 @@ pub fn walk_directories(
 ) -> impl Iterator<Item = DirEntries> + use<> {
     let root = libduscape::os::canonical_root(root);
     let rules = Rules::new(&root, options);
-    let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-    queue
-        .0
-        .lock()
-        .expect("a fresh queue")
-        .waiting
-        .push_back(Job {
-            path: Arc::from(root.as_path()),
-            depth: 0,
-        });
+    let queue = Arc::new(SharedQueue::new(vec![Job {
+        path: Arc::from(root.as_path()),
+        depth: 0,
+    }]));
     // Bounded, so a walk ahead of its reader waits rather than holding the tree in memory.
     let (sender, receiver): (SyncSender<DirEntries>, Receiver<DirEntries>) = sync_channel(64);
     for index in 0..thread_count(options) {
         let (queue, sender, rules) = (Arc::clone(&queue), sender.clone(), rules.clone());
         ::std::thread::Builder::new()
             .name(format!("portable_walk_{index}"))
-            .spawn(move || work(&queue, &sender, &rules))
+            .spawn(move || {
+                while let Some(job) = queue.next() {
+                    let (entries, below) = list(&job, &rules);
+                    if sender.send(entries).is_err() {
+                        queue.stop(); // the reader stopped
+                        return;
+                    }
+                    queue.done(below);
+                }
+            })
             .expect("spawning a walker thread");
     }
     receiver.into_iter()
-}
-
-/// One worker: take a directory, list it, queue its subdirectories, send it; until the queue is
-/// empty and nobody is listing (nothing more can come), or the reader has gone.
-fn work(queue: &(Mutex<Queue>, Condvar), sender: &SyncSender<DirEntries>, rules: &Rules) {
-    let (lock, wake) = queue;
-    loop {
-        let job = {
-            let mut state = lock.lock().expect("the queue's lock");
-            loop {
-                if let Some(job) = state.waiting.pop_back() {
-                    state.listing += 1;
-                    break job;
-                }
-                if state.listing == 0 {
-                    wake.notify_all();
-                    return;
-                }
-                state = wake.wait(state).expect("the queue's lock");
-            }
-        };
-        let (entries, below) = list(&job, rules);
-        let mut state = lock.lock().expect("the queue's lock");
-        state.waiting.extend(below);
-        state.listing -= 1;
-        wake.notify_all();
-        drop(state);
-        if sender.send(entries).is_err() {
-            return; // the reader stopped
-        }
-    }
 }
 
 /// List one directory: its entries, and the subdirectories to walk next.
@@ -197,7 +149,11 @@ fn list(job: &Job, rules: &Rules) -> (DirEntries, Vec<Job>) {
                 shared_extent: 0,
             },
         );
-        if is_dir && rules.descend(&path, &name, depth, &metadata) {
+        // A share's snapshot folders are listed and noted, not entered.
+        if is_dir
+            && rules.descend(&path, depth, &metadata)
+            && !entries.leave_out(&name, true, rules.snapshots)
+        {
             below.push(Job {
                 path: Arc::from(path.as_path()),
                 depth,

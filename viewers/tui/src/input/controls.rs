@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::App;
-use crate::app::ListJump;
+use crate::app::{ListJump, UiMode};
 use crate::config::Keybinds;
 use libduscape::FileToDelete;
 
@@ -112,7 +112,9 @@ fn handle_mouse<B: Backend>(evt: &Event, app: &mut App<B>) -> bool {
     true
 }
 
-pub fn handle_keypress_loading_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
+/// The keys of a mode that shows the board, during the scan ([`UiMode::Loading`]) or after it:
+/// all the same but what would change the tree, which waits for the finished one.
+pub fn handle_keypress_board<B: Backend>(evt: &Event, app: &mut App<B>) {
     if handle_mouse(evt, app) {
         return;
     }
@@ -124,59 +126,26 @@ pub fn handle_keypress_loading_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
         app.jump_list(jump);
         return;
     }
+    let scanning = matches!(app.ui_mode, UiMode::Loading);
     let kb = &app.keybinds;
     if kb.is_quit(evt) {
         app.prompt_exit();
     } else if kb.switch_panel.matches_event(evt) {
         app.switch_focus();
     } else if kb.delete.matches_event(evt) {
-        app.show_warning_modal();
-    } else if kb.toggle_size.matches_event(evt) {
-        app.toggle_size();
-    } else if kb.is_move_right(evt) {
-        app.move_selected_right();
-    } else if kb.is_move_left(evt) {
-        app.move_selected_left();
-    } else if kb.is_move_down(evt) {
-        app.move_selected_down();
-    } else if kb.is_move_up(evt) {
-        app.move_selected_up();
-    } else if kb.is_zoom_in(evt) {
-        app.zoom_in();
-    } else if kb.zoom_out.matches_event(evt) {
-        app.zoom_out();
-    } else if kb.reset_zoom.matches_event(evt) {
-        app.reset_zoom();
-    } else if kb.is_enter(evt) {
-        app.handle_enter();
-    } else if kb.parent.matches_event(evt) {
-        app.go_up();
-    }
-}
-
-pub fn handle_keypress_normal_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
-    if handle_mouse(evt, app) {
-        return;
-    }
-    if let Some(delta) = shift_arrow(evt) {
-        app.extend_selection(delta);
-        return;
-    }
-    if let Some(jump) = list_jump(evt) {
-        app.jump_list(jump);
-        return;
-    }
-    let kb = &app.keybinds;
-    if kb.is_quit(evt) {
-        app.prompt_exit();
-    } else if kb.switch_panel.matches_event(evt) {
-        app.switch_focus();
-    } else if kb.delete.matches_event(evt) {
-        app.prompt_file_deletion();
+        if scanning {
+            app.show_warning_modal();
+        } else {
+            app.prompt_file_deletion();
+        }
     } else if kb.rescan.matches_event(evt) {
-        app.rescan_selected();
+        if !scanning {
+            app.rescan_selected();
+        }
     } else if kb.rescan_all.matches_event(evt) {
-        app.rescan_all();
+        if !scanning {
+            app.rescan_all();
+        }
     } else if kb.toggle_size.matches_event(evt) {
         app.toggle_size();
     } else if kb.is_move_right(evt) {
@@ -207,7 +176,7 @@ pub fn handle_keypress_delete_file_mode<B: Backend>(
 ) {
     let kb = &app.keybinds;
     if kb.is_quit(evt) || kb.is_cancel(evt) {
-        app.normal_mode();
+        app.close_modal();
     } else if kb.is_confirm(evt) {
         app.delete_files(files);
     }
@@ -216,7 +185,7 @@ pub fn handle_keypress_delete_file_mode<B: Backend>(
 pub fn handle_keypress_error_message<B: Backend>(evt: &Event, app: &mut App<B>) {
     let kb = &app.keybinds;
     if kb.is_quit(evt) || kb.parent.matches_event(evt) {
-        app.normal_mode();
+        app.close_modal();
     }
 }
 
@@ -229,10 +198,7 @@ pub fn handle_keypress_screen_too_small<B: Backend>(evt: &Event, app: &mut App<B
 pub fn handle_keypress_exiting_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
     let kb = &app.keybinds;
     if kb.is_quit(evt) || kb.is_cancel(evt) {
-        app.reset_ui_mode();
-        // we have to manually call render here to make sure ui gets updated
-        // because reset_ui_mode does not call it itself
-        app.render();
+        app.close_modal();
     } else if kb.is_confirm(evt) {
         app.exit();
     }

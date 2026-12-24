@@ -46,10 +46,8 @@ pub fn reveal(paths: &[&Path]) -> Result<(), String> {
     #[cfg(windows)]
     {
         use ::std::os::windows::process::CommandExt;
-        // Explorer selects one entry, and reads `/select,"path"` itself rather than by the
-        // usual rules: a Windows path cannot hold a quote, so this is always well formed.
         let mut command = Command::new("explorer.exe");
-        command.raw_arg(format!("/select,\"{}\"", first.display()));
+        command.raw_arg(explorer_select(first));
         spawn(command, "show it in Explorer")
     }
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -109,19 +107,39 @@ fn reap(mut child: Child) {
         });
 }
 
+/// Explorer's argument to open a folder with `path` selected. It selects one entry, and reads
+/// `/select,"path"` itself rather than by the usual rules: a Windows path cannot hold a quote,
+/// so this is always well formed.
+#[cfg(any(windows, test))]
+fn explorer_select(path: &Path) -> ::std::ffi::OsString {
+    let mut argument = ::std::ffi::OsString::from("/select,\"");
+    argument.push(shell_path(path));
+    argument.push("\"");
+    argument
+}
+
+/// `path` as the shell and the programs it starts take it: without the `\\?\` a scan's paths
+/// carry, which Explorer does not read — asked to select `\\?\C:\x`, it opens Documents. A name
+/// that is no valid UTF-16 is passed as it is, since dropping the prefix would go through text
+/// and name another file.
+#[cfg(any(windows, test))]
+fn shell_path(path: &Path) -> ::std::ffi::OsString {
+    path.to_str().map_or_else(
+        || path.into(),
+        |text| crate::format::without_verbatim_prefix(text).into(),
+    )
+}
+
 /// The shell's own open, which reads the file's association as a double-click in Explorer
 /// does. (`explorer.exe <file>` also opens it, but takes a comma in the path for a switch.)
 #[cfg(windows)]
 fn shell_open(path: &Path) -> Result<(), String> {
-    use ::std::os::windows::ffi::OsStrExt;
-
+    use crate::os::wide;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let wide =
-        |text: &::std::ffi::OsStr| -> Vec<u16> { text.encode_wide().chain(Some(0)).collect() };
-    let verb = wide("open".as_ref());
-    let file = wide(path.as_os_str());
+    let verb = wide("open");
+    let file = wide(shell_path(path));
     // SAFETY: both strings are NUL-terminated and alive for the call; the rest may be null.
     let result = unsafe {
         ShellExecuteW(
@@ -144,19 +162,29 @@ fn shell_open(path: &Path) -> Result<(), String> {
     }
 }
 
-/// `path` as a `file://` URI, every byte outside the unreserved set and `/` percent-encoded. A
-/// comma is encoded too, since `dbus-send` splits an array's items at commas.
+/// `path` as a `file://` URI. A comma is encoded too, since `dbus-send` splits an array's items
+/// at commas.
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for &byte in path.as_os_str().as_encoded_bytes() {
+    format!(
+        "file://{}",
+        percent_encode(path.as_os_str().as_encoded_bytes())
+    )
+}
+
+/// A path's bytes as a URI writes them: every byte outside the unreserved set and `/`
+/// percent-encoded.
+#[must_use]
+pub fn percent_encode(path: &[u8]) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for &byte in path {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(byte as char);
+            encoded.push(byte as char);
         } else {
-            let _ = write!(uri, "%{byte:02X}");
+            let _ = write!(encoded, "%{byte:02X}");
         }
     }
-    uri
+    encoded
 }
 
 #[cfg(test)]
@@ -169,6 +197,20 @@ mod tests {
             file_uri(Path::new("/home/me/My Music,old/ü.mp3")),
             "file:///home/me/My%20Music%2Cold/%C3%BC.mp3"
         );
+    }
+
+    #[test]
+    fn explorer_is_given_a_path_without_the_verbatim_prefix() {
+        for (path, argument) in [
+            (
+                r"\\?\C:\My Files\a,b.txt",
+                r#"/select,"C:\My Files\a,b.txt""#,
+            ),
+            (r"\\?\UNC\nas\share\x", r#"/select,"\\nas\share\x""#),
+            (r"C:\plain", r#"/select,"C:\plain""#),
+        ] {
+            assert_eq!(explorer_select(Path::new(path)), argument);
+        }
     }
 
     #[test]

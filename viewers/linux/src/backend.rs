@@ -2,6 +2,9 @@
 //! frame and gives back input. `x11` and `wayland` each implement [`Backend`] and turn their own
 //! events into [`Input`]; the app never sees a protocol.
 
+use ::std::io::Write;
+use ::std::sync::Arc;
+
 use crate::canvas::Canvas;
 
 /// X keysyms for the keys that type no character. Both backends speak keysyms: X11 has them
@@ -28,10 +31,13 @@ pub mod keys {
     pub const KP_PAGE_UP: u32 = 0xff9a;
     pub const KP_PAGE_DOWN: u32 = 0xff9b;
     pub const KP_END: u32 = 0xff9c;
+    pub const KP_BEGIN: u32 = 0xff9d;
     pub const KP_INSERT: u32 = 0xff9e;
     pub const KP_DELETE: u32 = 0xff9f;
     pub const KP_ADD: u32 = 0xffab;
+    pub const KP_SEPARATOR: u32 = 0xffac;
     pub const KP_SUBTRACT: u32 = 0xffad;
+    pub const KP_DECIMAL: u32 = 0xffae;
     pub const KP_0: u32 = 0xffb0;
     pub const F1: u32 = 0xffbe;
     pub const F5: u32 = 0xffc2;
@@ -109,9 +115,11 @@ pub trait Backend {
 }
 
 /// The keysym a key press means, from a key's unshifted and shifted keysyms. A key with one
-/// keysym shifts by case, and Caps Lock only ever changes letters. `shifted == 0` means the key
-/// has only one.
-pub fn level_keysym(plain: u32, shifted: u32, shift: bool, lock: bool) -> u32 {
+/// keysym shifts by case, and Caps Lock only ever changes letters. Num Lock (`num`) is the
+/// keypad's shift, and Shift undoes it there. `shifted == 0` means the key has only one.
+pub fn level_keysym(plain: u32, shifted: u32, shift: bool, lock: bool, num: bool) -> u32 {
+    /// The keypad's keysyms, `KP_Space` to `KP_Equal`.
+    const KEYPAD: ::std::ops::RangeInclusive<u32> = 0xff80..=0xffbd;
     // Only Latin-1 keysyms are characters; the rest (arrows, function keys) have no case.
     let latin1 = |keysym: u32| char::from_u32(keysym).filter(|_| keysym < 0x100);
     let (lower, upper) = if shifted == 0 {
@@ -126,11 +134,21 @@ pub fn level_keysym(plain: u32, shifted: u32, shift: bool, lock: bool) -> u32 {
         (plain, shifted)
     };
     let is_letter = latin1(lower).is_some_and(char::is_alphabetic);
+    let shift = shift != (num && KEYPAD.contains(&shifted));
     if shift != (lock && is_letter) {
         upper
     } else {
         lower
     }
+}
+
+/// Write what is on the clipboard to a program pasting it, on a thread of its own: a pipe holds
+/// 64 KiB, and a program that asked and does not read the rest would stop every event of the
+/// window with it.
+pub fn hand_over(mut to: impl Write + Send + 'static, text: Arc<Vec<u8>>) {
+    let _ = ::std::thread::Builder::new()
+        .name("clipboard".to_string())
+        .spawn(move || to.write_all(&text));
 }
 
 /// Open a window on the windowing system the environment names: `DUSCAPE_BACKEND` (`wayland`
@@ -177,14 +195,42 @@ mod tests {
     #[test]
     fn letters_shift_by_case_and_caps_lock_only_touches_letters() {
         let a = u32::from('a');
-        assert_eq!(level_keysym(a, 0, false, false), a);
-        assert_eq!(level_keysym(a, 0, true, false), u32::from('A'));
-        assert_eq!(level_keysym(a, 0, false, true), u32::from('A'));
-        assert_eq!(level_keysym(a, 0, true, true), a);
+        assert_eq!(level_keysym(a, 0, false, false, false), a);
+        assert_eq!(level_keysym(a, 0, true, false, false), u32::from('A'));
+        assert_eq!(level_keysym(a, 0, false, true, false), u32::from('A'));
+        assert_eq!(level_keysym(a, 0, true, true, false), a);
         let (one, bang) = (u32::from('1'), u32::from('!'));
-        assert_eq!(level_keysym(one, bang, false, false), one);
-        assert_eq!(level_keysym(one, bang, true, false), bang);
-        assert_eq!(level_keysym(one, bang, false, true), one);
-        assert_eq!(level_keysym(keys::LEFT, 0, true, true), keys::LEFT);
+        assert_eq!(level_keysym(one, bang, false, false, false), one);
+        assert_eq!(level_keysym(one, bang, true, false, false), bang);
+        assert_eq!(level_keysym(one, bang, false, true, false), one);
+        assert_eq!(level_keysym(keys::LEFT, 0, true, true, false), keys::LEFT);
+    }
+
+    #[test]
+    fn a_paste_nobody_reads_does_not_stop_the_window() {
+        use ::std::io::Read;
+        let (mut reader, writer) = ::std::io::pipe().expect("a pipe");
+        // More than a pipe holds: written here, this would never return.
+        let text = Arc::new(vec![b'x'; 1 << 20]);
+        hand_over(writer, Arc::clone(&text));
+        let mut pasted = Vec::new();
+        reader.read_to_end(&mut pasted).expect("read");
+        assert_eq!(pasted.len(), text.len());
+    }
+
+    #[test]
+    fn num_lock_shifts_the_keypad_alone() {
+        let seven = keys::KP_0 + 7;
+        let keypad = |shift, num| level_keysym(keys::KP_HOME, seven, shift, false, num);
+        assert_eq!(keypad(false, false), keys::KP_HOME);
+        assert_eq!(keypad(false, true), seven);
+        assert_eq!(keypad(true, true), keys::KP_HOME);
+        assert_eq!(keypad(true, false), seven);
+        let (one, bang) = (u32::from('1'), u32::from('!'));
+        assert_eq!(level_keysym(one, bang, false, false, true), one);
+        assert_eq!(
+            level_keysym(u32::from('a'), 0, false, false, true),
+            u32::from('a')
+        );
     }
 }

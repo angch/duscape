@@ -1,3 +1,4 @@
+use ::std::ffi::OsStr;
 use ::std::hash::BuildHasher;
 
 use crate::model::files::hash::FastBuildHasher;
@@ -5,7 +6,8 @@ use crate::model::{Folder, SizeKind};
 use crate::tiles::Area;
 use crate::tiles::files_in_folder::FileType;
 use crate::tiles::{
-    FileMetadata, Grid, Plan, Share, Speck, Tile, TreeMap, files_in_folder, scatter,
+    Direction, FileMetadata, Grid, Plan, Share, Speck, Tile, TreeMap, files_in_folder, scatter,
+    zoomed,
 };
 
 /// The free space of a volume, shown as a tile beside its root's entries: how much, and its
@@ -57,7 +59,8 @@ pub struct Board {
     /// Where the entries are laid out: the area, less the free and unscanned space's strip.
     entries_area: Area,
     pub selected_index: Option<usize>, // None means nothing is selected
-    pub previous_indices_and_zoom_level: Vec<(Option<usize>, usize)>, // Stack of previous stats
+    /// The zoom each folder above the one shown was left at, for going back up.
+    pub previous_zoom_levels: Vec<usize>,
     pub zoom_level: usize,
     area: Area,
     files: Vec<FileMetadata>,
@@ -76,6 +79,7 @@ pub struct Board {
 
 impl Board {
     pub fn new(folder: &Folder) -> Self {
+        let listing = files_in_folder(folder, SizeKind::Disk);
         Self {
             tiles: vec![],
             unrenderable_tile_coordinates: None,
@@ -85,11 +89,11 @@ impl Board {
             unscanned_index: None,
             purgeable_index: None,
             entries_area: Area::default(),
-            files: files_in_folder(folder, 0, SizeKind::Disk),
-            listing: files_in_folder(folder, 0, SizeKind::Disk),
+            files: listing.clone(),
+            listing,
             kind: SizeKind::Disk,
             selected_index: None,
-            previous_indices_and_zoom_level: vec![],
+            previous_zoom_levels: Vec::new(),
             zoom_level: 0,
             area: Area::default(),
             grid: Grid::TERMINAL,
@@ -174,7 +178,10 @@ impl Board {
         self.lay_out(Some(&plan));
     }
     fn relist(&mut self, folder: &Folder) {
-        self.listing = files_in_folder(folder, 0, self.kind);
+        self.listing = files_in_folder(folder, self.kind);
+        // The folder may hold fewer entries than when it was zoomed (a delete, a rescan): the
+        // zoom goes back as far as it must to leave one of them on the board.
+        self.zoom_level = self.zoom_level.min(self.listing.len().saturating_sub(1));
         self.refile(folder);
     }
     /// The entries on the board at the zoom: the listing, or the zoom's fewer.
@@ -182,7 +189,7 @@ impl Board {
         self.files = if self.zoom_level == 0 {
             self.listing.clone()
         } else {
-            files_in_folder(folder, self.zoom_level, self.kind)
+            zoomed(&self.listing, folder.sizes.get(self.kind), self.zoom_level)
         };
     }
     /// Every entry of the folder on the board, largest first, including those the zoom leaves
@@ -252,11 +259,15 @@ impl Board {
     fn fill(&mut self) {
         self.lay_out(None);
     }
+    /// The selection stays on its entry, wherever its tile now is, and is lost with the tile:
+    /// kept by index it passed to whatever came to that place — a scan re-sorting the folder, the
+    /// other size shown, a zoom — and a delete or a Ctrl+click then took an entry nobody chose.
     fn lay_out(&mut self, plan: Option<&Plan>) {
         self.generation += 1;
+        let selected = self.currently_selected().map(|tile| tile.name.clone());
         let free = self.free.filter(|_| self.zoom_level == 0);
         let (entries, strip) = match free {
-            Some(free) => self.cut_strip(&free),
+            Some(free) => cut_strip(self.area, &free),
             None => (self.area, None),
         };
         self.entries_area = entries;
@@ -289,6 +300,7 @@ impl Board {
                 &Self::space_entry(FREE_SPACE_NAME, free.bytes, free.share),
             ));
         }
+        self.select_named(selected.as_deref());
     }
     /// The unscanned space's tile in `area`, and when the scan is over and some of it may be
     /// purgeable, that part's beside the free space (the far end of `area` along the strip).
@@ -328,51 +340,6 @@ impl Board {
             ));
         }
     }
-    /// The areas cut for the free and unscanned space, first, not ranked among the entries.
-    /// The free space is a band along the board's bottom, its whole width, as tall as its
-    /// share: its height and width are fixed by the free space and the volume's size, which
-    /// the scan does not change, so it stands still from the first frame to the last — cut
-    /// from a strip as wide as free and unscanned together, as it was before 2026-10-05, it
-    /// kept its area but changed shape as the scan found more, as if the free space changed.
-    /// The unscanned space is a strip at the right of the rest, its share of the whole board:
-    /// as the scan goes it narrows, and the entries grow into it. Returns the entries' area,
-    /// and the unscanned part (`None` when it rounds to nothing) and the free one.
-    fn cut_strip(&self, free: &FreeSpace) -> (Area, Option<(Option<Area>, Area)>) {
-        let area = self.area;
-        // No room at all (a board not given an area yet, a window minimised): no strip.
-        if area.width == 0 || area.height == 0 {
-            return (area, None);
-        }
-        let band = ((f64::from(area.height) * free.share).round() as u16).clamp(1, area.height);
-        let free_area = Area {
-            y: area.y + area.height - band,
-            height: band,
-            ..area
-        };
-        let rest = Area {
-            height: area.height - band,
-            ..area
-        };
-        // The unscanned space's share of the rest, so its area is its share of the board.
-        let rest_share = 1.0 - free.share;
-        let part = if rest_share > 0.0 {
-            (free.unscanned_share / rest_share).min(1.0)
-        } else {
-            0.0
-        };
-        let strip = (f64::from(rest.width) * part).round() as u16;
-        let strip = strip.min(rest.width);
-        let unscanned = (strip > 0 && rest.height > 0).then_some(Area {
-            x: rest.x + rest.width - strip,
-            width: strip,
-            ..rest
-        });
-        let entries = Area {
-            width: rest.width - strip,
-            ..rest
-        };
-        (entries, Some((unscanned, free_area)))
-    }
     /// The free or unscanned space as what a tile is made of.
     fn space_entry(name: &str, bytes: u64, share: f64) -> FileMetadata {
         FileMetadata {
@@ -401,8 +368,15 @@ impl Board {
             None => None,
         }
     }
-    pub fn pop_previous_index_and_zoom_level(&mut self) -> Option<(Option<usize>, usize)> {
-        self.previous_indices_and_zoom_level.pop()
+    /// Select the tile of the entry `name`, or nothing if it has none.
+    pub fn select_named(&mut self, name: Option<&OsStr>) {
+        self.selected_index = name.and_then(|name| {
+            (0..self.tiles.len())
+                .find(|&index| self.selectable(index) && self.tiles[index].name == name)
+        });
+    }
+    pub fn pop_previous_zoom_level(&mut self) -> Option<usize> {
+        self.previous_zoom_levels.pop()
     }
     pub fn move_to_largest_folder(&mut self) {
         let next_index = self
@@ -417,100 +391,25 @@ impl Board {
             self.set_selected_index(&index);
         }
     }
-    pub fn move_selected_right(&mut self) {
-        match self.currently_selected() {
-            Some(currently_selected) => {
-                let next_index = self
-                    .tiles
-                    .iter()
-                    .enumerate()
-                    .filter(|&(index, c)| {
-                        self.selectable(index)
-                            && c.is_directly_right_of(currently_selected)
-                            && c.horizontally_overlaps_with(currently_selected)
-                    })
-                    // get the index of the tile with the most overlap with currently selected
-                    .max_by_key(|(_, c)| c.get_horizontal_overlap_with(currently_selected))
-                    .map(|(index, _)| index);
-                match next_index {
-                    Some(i) => self.set_selected_index(&i),
-                    None => self.reset_selected_index(), // move off the edge of the screen resets selection
-                }
-            }
-            None => self.select_first(),
-        }
-    }
-    pub fn move_selected_left(&mut self) {
-        match self.currently_selected() {
-            Some(currently_selected) => {
-                let next_index = self
-                    .tiles
-                    .iter()
-                    .enumerate()
-                    .filter(|&(index, c)| {
-                        self.selectable(index)
-                            && c.is_directly_left_of(currently_selected)
-                            && c.horizontally_overlaps_with(currently_selected)
-                    })
-                    // get the index of the tile with the most overlap with currently selected
-                    .max_by_key(|(_, c)| c.get_horizontal_overlap_with(currently_selected))
-                    .map(|(index, _)| index);
-                match next_index {
-                    Some(i) => self.set_selected_index(&i),
-                    None => self.reset_selected_index(), // move off the edge of the screen resets selection
-                }
-            }
-            None => self.select_first(),
-        }
-    }
-    pub fn move_selected_down(&mut self) {
-        match self.currently_selected() {
-            Some(currently_selected) => {
-                let next_index = self
-                    .tiles
-                    .iter()
-                    .enumerate()
-                    .filter(|&(index, c)| {
-                        self.selectable(index)
-                            && c.is_directly_below(currently_selected)
-                            && c.vertically_overlaps_with(currently_selected)
-                    })
-                    // get the index of the tile with the most overlap with currently selected
-                    .max_by_key(|(_, c)| c.get_vertical_overlap_with(currently_selected))
-                    .map(|(index, _)| index);
-                match next_index {
-                    Some(i) => self.set_selected_index(&i),
-                    None => self.reset_selected_index(), // move off the edge of the screen resets selection
-                }
-            }
-            None => self.select_first(),
-        }
-    }
-    pub fn move_selected_up(&mut self) {
-        match self.currently_selected() {
-            Some(currently_selected) => {
-                let next_index = self
-                    .tiles
-                    .iter()
-                    .enumerate()
-                    .filter(|&(index, c)| {
-                        self.selectable(index)
-                            && c.is_directly_above(currently_selected)
-                            && c.vertically_overlaps_with(currently_selected)
-                    })
-                    // get the index of the tile with the most overlap with currently selected
-                    .max_by_key(|(_, c)| c.get_vertical_overlap_with(currently_selected))
-                    .map(|(index, _)| index);
-                match next_index {
-                    Some(i) => self.set_selected_index(&i),
-                    None => self.reset_selected_index(), // move off the edge of the screen resets selection
-                }
-            }
-            None => self.select_first(),
-        }
+    /// Move the selection to the tile next to it in `direction`, the one that shares most of
+    /// that edge. Off the edge of the board nothing is selected, and from nothing the first tile.
+    pub fn move_selected(&mut self, direction: Direction) {
+        let Some(selected) = self.currently_selected() else {
+            self.select_first();
+            return;
+        };
+        self.selected_index = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| self.selectable(index))
+            .filter_map(|(index, tile)| Some((tile.beside(direction, selected)?, index)))
+            .max()
+            .map(|(_, index)| index);
     }
     pub fn zoom_in(&mut self, folder: &Folder) {
-        if self.zoom_level < self.files.len() {
+        // The last entry stays: zoomed past a folder's only one, the board was blank.
+        if self.zoom_level < self.files.len() && self.files.len() > 1 {
             self.zoom_level += 1;
             self.refile(folder);
             self.fill();
@@ -546,10 +445,54 @@ impl Board {
                 && (tile.y..tile.y.saturating_add(tile.height)).contains(&row)
         })
     }
-    pub fn record_current_index_and_zoom_level(&mut self) {
-        self.previous_indices_and_zoom_level
-            .push((self.get_selected_index(), self.zoom_level));
+    pub fn record_zoom_level(&mut self) {
+        self.previous_zoom_levels.push(self.zoom_level);
     }
+}
+
+/// The areas cut for the free and unscanned space, first, not ranked among the entries.
+/// The free space is a band along the board's bottom, its whole width, as tall as its
+/// share: its height and width are fixed by the free space and the volume's size, which
+/// the scan does not change, so it stands still from the first frame to the last — cut
+/// from a strip as wide as free and unscanned together, as it was before 2026-10-05, it
+/// kept its area but changed shape as the scan found more, as if the free space changed.
+/// The unscanned space is a strip at the right of the rest, its share of the whole board:
+/// as the scan goes it narrows, and the entries grow into it. Returns the entries' area,
+/// and the unscanned part (`None` when it rounds to nothing) and the free one.
+fn cut_strip(area: Area, free: &FreeSpace) -> (Area, Option<(Option<Area>, Area)>) {
+    // No room at all (a board not given an area yet, a window minimised): no strip.
+    if area.width == 0 || area.height == 0 {
+        return (area, None);
+    }
+    let band = ((f64::from(area.height) * free.share).round() as u16).clamp(1, area.height);
+    let free_area = Area {
+        y: area.y + area.height - band,
+        height: band,
+        ..area
+    };
+    let rest = Area {
+        height: area.height - band,
+        ..area
+    };
+    // The unscanned space's share of the rest, so its area is its share of the board.
+    let rest_share = 1.0 - free.share;
+    let part = if rest_share > 0.0 {
+        (free.unscanned_share / rest_share).min(1.0)
+    } else {
+        0.0
+    };
+    let strip = (f64::from(rest.width) * part).round() as u16;
+    let strip = strip.min(rest.width);
+    let unscanned = (strip > 0 && rest.height > 0).then_some(Area {
+        x: rest.x + rest.width - strip,
+        width: strip,
+        ..rest
+    });
+    let entries = Area {
+        width: rest.width - strip,
+        ..rest
+    };
+    (entries, Some((unscanned, free_area)))
 }
 
 /// `area` cut in two down its height: `part` of it at its foot, beside the free space below,
@@ -570,5 +513,82 @@ fn split_foot(area: Area, part: f64) -> (Option<Area>, Option<Area>) {
                 ..area
             }),
         ),
+    }
+}
+
+/// Proofs run by the Kani model checker (`make verify`): every area a `u16` can hold and every
+/// share, not a sample. What rounds is a float, and a cell lost or claimed twice is a gap or an
+/// overlap on screen, or a subtraction that ends the program.
+#[cfg(kani)]
+mod proofs {
+    use super::{Area, FreeSpace, cut_strip, split_foot};
+
+    /// Any area whose far edges are cells a `u16` can name, as every board's are.
+    fn any_area() -> Area {
+        let area = Area {
+            x: kani::any(),
+            y: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+        };
+        kani::assume(area.x.checked_add(area.width).is_some());
+        kani::assume(area.y.checked_add(area.height).is_some());
+        area
+    }
+
+    /// The unseen strip's two parts are it, cut across: the same sides, the one ending where the
+    /// other starts, whatever the part (a NaN too).
+    #[kani::proof]
+    fn a_foot_and_the_rest_are_the_whole_strip() {
+        let area = any_area();
+        match split_foot(area, kani::any()) {
+            (Some(rest), Some(foot)) => {
+                assert!((rest.x, rest.width) == (area.x, area.width));
+                assert!((foot.x, foot.width) == (area.x, area.width));
+                assert!(rest.y == area.y && rest.height > 0 && foot.height > 0);
+                assert!(foot.y == rest.y + rest.height);
+                assert!(foot.y + foot.height == area.y + area.height);
+            }
+            (Some(whole), None) | (None, Some(whole)) => assert!(whole == area),
+            (None, None) => panic!("the strip is gone"),
+        }
+    }
+
+    /// The entries, the unscanned strip and the free band are the board, cut in three: each
+    /// starts where the one before it ends, and their far edges are the board's.
+    #[kani::proof]
+    fn the_board_is_cut_with_nothing_lost() {
+        let area = any_area();
+        let share: f64 = kani::any();
+        let unscanned_share: f64 = kani::any();
+        // What `Board::set_free_space` lets through.
+        kani::assume(share > 0.0 && unscanned_share >= 0.0 && share + unscanned_share <= 1.0);
+        let free = FreeSpace {
+            bytes: 1,
+            share,
+            unscanned: 0,
+            unscanned_share,
+            scanned: false,
+            purgeable: 0,
+        };
+        let (entries, strip) = cut_strip(area, &free);
+        assert!((entries.x, entries.y) == (area.x, area.y));
+        let Some((unscanned, band)) = strip else {
+            assert!(entries == area && (area.width == 0 || area.height == 0));
+            return;
+        };
+        assert!((band.x, band.width) == (area.x, area.width) && band.height > 0);
+        assert!(band.y == entries.y + entries.height);
+        assert!(band.y + band.height == area.y + area.height);
+        let right = entries.x + entries.width;
+        match unscanned {
+            Some(strip) => {
+                assert!((strip.y, strip.height) == (entries.y, entries.height));
+                assert!(strip.x == right && strip.width > 0);
+                assert!(strip.x + strip.width == area.x + area.width);
+            }
+            // Nothing above the band, or nothing unscanned to the nearest cell.
+            None => assert!(entries.height == 0 || right == area.x + area.width),
+        }
     }
 }

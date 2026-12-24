@@ -19,6 +19,49 @@ pub struct FileMetadata {
     pub file_type: FileType,
 }
 
+impl FileMetadata {
+    /// What `entry`, called `name`, is, `size` big and `percentage` of its folder.
+    fn of(entry: &FileOrFolder, name: OsString, size: u128, percentage: f64) -> Self {
+        let (descendants, file_type) = match entry {
+            FileOrFolder::Folder(folder) => (Some(folder.num_descendants), FileType::Folder),
+            FileOrFolder::File(_) => (None, FileType::File),
+        };
+        Self {
+            name,
+            size,
+            descendants,
+            percentage,
+            file_type,
+        }
+    }
+}
+
+/// What the shares of `folder`'s entries are of.
+///
+/// A folder is never larger than the entries inside it, but it can be *smaller*: shared blocks —
+/// hard links, or XFS/btrfs reflinks — reached twice under one folder are held once, so the
+/// folder's size is the space it occupies while each entry still reports its own full size.
+///
+/// Dividing by the folder's size would then give fractions summing to more than 1.0 (four
+/// reflinked copies of one file give 4.0), and the layout would run off the board. The tiles are
+/// shares of the space their siblings take between them, which is what fills the board exactly
+/// and is the only reading that stays self-consistent when blocks are shared.
+fn shared_out(folder: &Folder, kind: SizeKind) -> u128 {
+    let entries: u128 = folder.contents.values().map(|entry| entry.size(kind)).sum();
+    folder.sizes.get(kind).max(entries)
+}
+
+/// The entry `name` of `folder` as [`files_in_folder`] gives it, without naming and sorting the
+/// rest: on a folder of 87k files that took 3 ms each time the pointer rested on one, and
+/// this 0.1 (release build).
+#[must_use]
+pub fn entry_in_folder(folder: &Folder, name: &OsStr, kind: SizeKind) -> Option<FileMetadata> {
+    let entry = folder.contents.get(name)?;
+    let size = entry.size(kind);
+    let share = calculate_percentage(size, shared_out(folder, kind), folder.contents.len());
+    Some(FileMetadata::of(entry, name.to_os_string(), size, share))
+}
+
 fn calculate_percentage(size: u128, total_size: u128, total_files_in_parent: usize) -> f64 {
     if size == 0 && total_size == 0 {
         // if all files in the folder are of size 0, we'll want to display them all as
@@ -30,9 +73,9 @@ fn calculate_percentage(size: u128, total_size: u128, total_files_in_parent: usi
 }
 
 /// The `limit` largest entries of `folder` by the size of `kind`, largest first, with each one's
-/// share of the whole folder — what [`files_in_folder`] gives for them, without building and
-/// sorting the rest: for a layout with room for `limit` tiles at most, in a folder of tens of
-/// thousands of entries, relaid out on every batch of a scan.
+/// share of the whole folder, without naming and sorting the rest: for a layout with room for
+/// `limit` tiles at most, in a folder of tens of thousands of entries, relaid out on every
+/// batch of a scan.
 #[must_use]
 pub fn largest_in_folder(folder: &Folder, kind: SizeKind, limit: usize) -> Vec<FileMetadata> {
     largest_in_folder_from(folder, kind, limit, 0.0)
@@ -82,8 +125,7 @@ impl<'a> Ranking<'a> {
     /// `folder`'s entries of `least_share` of it or more, ranked as far as none.
     #[must_use]
     pub fn new(folder: &'a Folder, kind: SizeKind, least_share: f64) -> Self {
-        let entries_total: u128 = folder.contents.values().map(|entry| entry.size(kind)).sum();
-        let total_size = folder.sizes.get(kind).max(entries_total);
+        let total_size = shared_out(folder, kind);
         let least = least_of(least_share, total_size);
         let entries = folder
             .contents
@@ -101,7 +143,7 @@ impl<'a> Ranking<'a> {
 
     /// Rank the first `to`, or as many as there are.
     fn rank_to(&mut self, to: usize) {
-        // Largest first, ties by name: the order `files_in_folder` sorts into.
+        // Largest first, ties by name.
         let by_rank = |a: &Ranked<'_>, b: &Ranked<'_>| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1));
         let to = to.min(self.entries.len());
         if to <= self.sorted {
@@ -130,19 +172,7 @@ impl<'a> Ranking<'a> {
             .iter()
             .take_while(|&&(size, _, _)| size >= least)
             .map(|&(size, _, entry)| {
-                let (descendants, file_type) = match entry {
-                    FileOrFolder::Folder(folder) => {
-                        (Some(folder.num_descendants), FileType::Folder)
-                    }
-                    FileOrFolder::File(_) => (None, FileType::File),
-                };
-                FileMetadata {
-                    size,
-                    name: OsString::new(),
-                    descendants,
-                    percentage: self.percentage(size),
-                    file_type,
-                }
+                FileMetadata::of(entry, OsString::new(), size, self.percentage(size))
             })
             .collect()
     }
@@ -181,59 +211,23 @@ fn least_of(least_share: f64, total_size: u128) -> u128 {
     }
 }
 
-/// The entries of `folder`, largest first by the size of `kind`, less the `offset` largest (the
-/// zoom).
-pub fn files_in_folder(folder: &Folder, offset: usize, kind: SizeKind) -> Vec<FileMetadata> {
-    let mut files = Vec::new();
-    // A folder is never larger than the entries inside it, but it can be *smaller*: shared blocks
-    // — hard links, or XFS/btrfs reflinks — reached twice under one folder are held once, so the
-    // folder's size is the space it occupies while each entry still reports its own full size.
-    //
-    // Dividing by the folder's size would then give fractions summing to more than 1.0 (four
-    // reflinked copies of one file give 4.0), and the layout would run off the board. The tiles
-    // are shares of the space their siblings take between them, which is what fills the board
-    // exactly and is the only reading that stays self-consistent when blocks are shared.
-    let entries_total: u128 = folder.contents.values().map(|entry| entry.size(kind)).sum();
-    let total_size = folder.sizes.get(kind).max(entries_total);
-    for (name, file_or_folder) in &folder.contents {
-        files.push({
-            let size = file_or_folder.size(kind);
-            let name = name.to_os_string();
-            let (descendants, file_type) = match file_or_folder {
-                FileOrFolder::Folder(folder) => (Some(folder.num_descendants), FileType::Folder),
-                FileOrFolder::File(_file) => (None, FileType::File),
-            };
-            let percentage = calculate_percentage(size, total_size, folder.contents.len());
-            FileMetadata {
-                name,
-                size,
-                descendants,
-                percentage,
-                file_type,
-            }
-        });
-    }
-    files.sort_by(|a, b| {
-        if a.percentage == b.percentage {
-            a.name.partial_cmp(&b.name).expect("could not compare name")
-        } else {
-            b.percentage
-                .partial_cmp(&a.percentage)
-                .expect("could not compare percentage")
-        }
-    });
-    if offset > 0 {
-        let removed_items = files.drain(..offset);
-        let number_of_files_without_removed_contents = folder.contents.len() - removed_items.len();
-        let removed_size = removed_items.fold(0, |acc, file| acc + file.size);
-        let size_without_removed_items = total_size - removed_size;
-        for file in &mut files {
-            file.percentage = calculate_percentage(
-                file.size,
-                size_without_removed_items,
-                number_of_files_without_removed_contents,
-            );
-        }
+/// Every entry of `folder`, largest first by the size of `kind`.
+#[must_use]
+pub fn files_in_folder(folder: &Folder, kind: SizeKind) -> Vec<FileMetadata> {
+    largest_in_folder(folder, kind, usize::MAX)
+}
+
+/// `listing`, a folder's whole [`files_in_folder`], less its `zoom` largest: their shares are of
+/// what is left of the folder, whose size is `folder_size`. A zoom past the end leaves nothing.
+#[must_use]
+pub fn zoomed(listing: &[FileMetadata], folder_size: u128, zoom: usize) -> Vec<FileMetadata> {
+    let (left_out, shown) = listing.split_at(zoom.min(listing.len()));
+    let sum = |files: &[FileMetadata]| files.iter().map(|file| file.size).sum::<u128>();
+    // Never less than the entries together, as in [`shared_out`].
+    let left = folder_size.saturating_sub(sum(left_out)).max(sum(shown));
+    let mut files = shown.to_vec();
+    for file in &mut files {
+        file.percentage = calculate_percentage(file.size, left, shown.len());
     }
     files
 }

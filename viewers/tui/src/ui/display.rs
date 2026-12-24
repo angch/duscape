@@ -2,12 +2,11 @@ use ::ratatui::Frame;
 use ::ratatui::Terminal;
 use ::ratatui::backend::Backend;
 use ::ratatui::layout::Rect;
-use ::std::ffi::OsString;
 use ::std::path::PathBuf;
 use ::std::time::Duration;
 
 use libduscape::FileTree;
-use libduscape::tiles::{Area, Board, FileMetadata, Grid, Nested, Nesting, nest_with};
+use libduscape::tiles::{Area, Board, FileMetadata, Grid, Marks, Nested, Nesting, nest_with};
 
 use crate::UiMode;
 use crate::config::Keybinds;
@@ -38,21 +37,21 @@ pub struct TitleStatus {
 
 /// What the app knows about the side panel that the tree does not: which panel has the keyboard,
 /// which entry the list highlights, and the entry in hand for the status line.
-pub struct PanelState {
+pub struct PanelState<'a> {
     pub list_focused: bool,
     pub highlighted: Option<usize>,
     pub selected: Option<FileMetadata>,
-    /// Names of the entries in a multi-selection.
-    pub marked: Vec<OsString>,
+    /// The entries in a multi-selection.
+    pub marked: &'a Marks,
     /// What the preview below the list shows, and its caption.
     pub preview: Preview,
     pub caption: String,
 }
 
 /// Everything the frame needs from the app beyond the tree and the board.
-pub struct ViewStatus {
+pub struct ViewStatus<'a> {
     pub title: TitleStatus,
-    pub panel: PanelState,
+    pub panel: PanelState<'a>,
 }
 
 /// What a mode shows of the chrome every mode has — the title, the treemap and the bottom
@@ -124,7 +123,7 @@ fn render_side_panel(
             &board.tiles,
         )
         .focused(panel_state.list_focused)
-        .marked(&panel_state.marked),
+        .marked(panel_state.marked),
         panel,
     );
     if let Some(preview) = areas.preview {
@@ -311,7 +310,7 @@ where
                         board.unrenderable_tile_coordinates,
                         board.selected_index,
                     )
-                    .marked(&panel_state.marked)
+                    .marked(panel_state.marked)
                     .focused(!panel_state.list_focused)
                     .nested(nested, &NESTING)
                     .scanning(chrome.scanning),

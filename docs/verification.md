@@ -1,6 +1,6 @@
 # Verification: what is proved, what is sampled, and where each pays
 
-Two kinds of check beyond the unit tests, each for what the other cannot do. Both are the
+Three kinds of check beyond the unit tests, each for what the others cannot do. All are the
 fences of AGENTS.md's "Code Conventions" in their strongest form: a property written down
 as something that fails when it stops holding.
 
@@ -16,12 +16,12 @@ array's length, a loop's unwinding). The harnesses live beside the code they pro
 
 ```bash
 cargo install --locked kani-verifier && cargo kani setup   # once; CBMC is fetched
-make verify                         # every proof, both crates
-HARNESS=no_record_makes_the_parser_panic make verify   # one proof
+make verify                         # every proof, all three crates
+HARNESS=no_attribute_makes_the_parser_panic make verify   # one proof
 ```
 
 CI runs them (`verify.yml`, `model-checking/kani-github-action`) on a push that touches
-`common`, `scanners` or the manifests.
+`common`, `scanners`, `viewers/shared` or the manifests.
 
 Where a proof pays: pure code over a few words of input, where the inputs are untrusted or
 the arithmetic is the point. Here:
@@ -29,10 +29,18 @@ the arithmetic is the point. Here:
 | Proof | Over | Holds |
 |-------|------|-------|
 | `file_or_folder::proofs::a_files_two_sizes_come_back_exact` | every `(disk, apparent)` in u64 × u64 | `File` packs a file's two sizes into 16 bytes (an `i32` difference, or a box when they are 2 GiB apart); both come back exact |
-| `ntfs::proofs::the_two_walks_of_a_run_list_agree` | every run list of 6 bytes (one to three runs, an offset up to five bytes wide) | `occupied_clusters`, the fast walk the MFT reader runs once per attribute of every record, counts exactly the runs `decode_runs` decodes with a cluster, and neither panics. Writing it found that the fast walk counted on past a run going below cluster zero, where the slow one stopped |
-| `ntfs::proofs::no_record_makes_the_parser_panic` | every 40-byte `FILE` record (the header and one attribute, or an attribute list) | fixups and the attribute walk panic on no input (an MFT is untrusted: `security.md`). The proof runs on a 64-bit target; the one add that could wrap on a 32-bit one (`at + length`, read while writing it) is checked |
+| `ntfs::proofs::a_run_list_ends_and_never_panics`, `a_run_offset_is_sign_extended` | every run list of 6 bytes (one to three runs, an offset up to five bytes wide); every one-run offset | the one walk of a run list, which the MFT reader, the metadata sizes and `data_runs` share, ends, neither panics nor overflows, and reads a backward run as one. (There were two walks, and a proof that they agreed; writing that one found that they did not) |
+| `ntfs::proofs::no_attribute_makes_the_parser_panic`, `no_mapping_makes_the_parser_panic`, `no_attribute_list_makes_the_parser_panic` | every 40 bytes of attributes after any record header, every mapping, every one-entry attribute list | an MFT is untrusted (`security.md`): no input panics the parser. Fixups are sampled: a symbolic index over two sectors did not finish |
+| `mft::proofs::no_file_name_makes_the_parser_panic` | every `$FILE_NAME` with room for two characters | nor its name's length |
+| `ext4_layout::proofs::a_superblock_accepted_keeps_offsets_on_the_device` | every superblock and group descriptor, any device length | parsed or refused without a panic, and one accepted gives no offset off the device |
+| `ext4_layout::proofs::no_inode_makes_the_parser_panic`, `no_directory_block_gives_a_name_that_leaves_it`, `no_extent_leaves_the_device` | every 128-byte inode; every 12-byte directory entry; every entry of an extent tree | no panic; a name is never `.`, `..`, empty or holding `/` or NUL; no block off the filesystem, nor more than the directory has |
+| `cache::proofs::a_number_written_reads_back`, `no_damaged_field_is_read_past_its_end` | every `u64`; every 12 bytes | the saved scan's varints come back exact, and a damaged file is refused, not read past |
 | `archive::proofs::no_extra_field_makes_zip64_panic` | every 24-byte extra field, any sizes | likewise for the Zip64 field |
 | `placement::runs::proofs::summing_runs_never_overflows` | every three `(vcn, lcn)` pairs and cluster size | the Windows retrieval-pointer sum neither overflows nor miscounts the allocated runs. Writing it made the sum saturating: the pairs are the driver's, but a preview must not panic on a damaged volume's |
+| `board::proofs::a_foot_and_the_rest_are_the_whole_strip`, `the_board_is_cut_with_nothing_lost` | every board and share | the free and unscanned space cut off a board and what is left are the board, with no cell lost or taken twice |
+| `nested::proofs::the_parts_around_an_inside_are_the_tile_less_it` | every tile and inside | a folder filled only around its entries is filled everywhere else |
+| `rect_float::proofs::rounding_keeps_the_far_edges` | edges to 1/256 of a cell (any `f64` did not finish) | rounding a tile to cells keeps its far edges |
+| `state::tween::proofs::a_slide_stays_between_its_ends` | every pair of tiles and moment | a sliding tile is never outside the span of where it was and will be |
 
 What makes a harness tractable: bound the input (a `[u8; N]`, not a `Vec`), name the loop
 bound (`#[kani::unwind(n)]`: one more than the most iterations any loop in the call can
@@ -46,6 +54,22 @@ the 64-byte index for two hours. They are sampled instead (`archive::properties`
 that takes minutes is bounded too wide, not wrong: the run list went from 12 bytes to 6
 (three runs, every offset width that sign-extends) and the record from 64 to 40, each
 then under two minutes.
+
+## Thread protocols: Shuttle, over the interleavings
+
+[Shuttle](https://github.com/awslabs/shuttle) runs a test's threads under a scheduler of its
+own, in thousands of orders. A protocol's `std` locks, channels and threads are swapped for
+Shuttle's behind the `shuttle` feature, and its checks are in `#[cfg(all(test, feature =
+"shuttle"))] mod shuttle_tests` beside it, run by `make verify-threads`. It has no time: a
+protocol that needs a timeout to end deadlocks there.
+
+| Protocol | Holds |
+|----------|-------|
+| `queue::SharedQueue` (macOS, the portable walk, the snapshots' walk) | every folder is read once, the workers all end when nothing is left and none before, and one stopped lets every waiting worker go |
+| `queue::StealQueue` and `BatchWalk` (Linux and Windows) | the same, through each worker's own stack and the batches; dropped part way, it ends |
+| `archives::Wanted` | each archive is read by one worker at a time, and a stop is seen |
+| `scan::Focus` | a watcher sees only folders the viewer set, and the last one in the end |
+| `preview::Reader`, the shared previewer | the last request is answered, last, under its own generation |
 
 ## Properties: proptest, sampled widely
 
@@ -66,6 +90,15 @@ its grouping, a second tree for the first.
 | the tree is the same in every arrival order | the tree built in another order | the per-folder sizes and counts of a `FileTree` do not depend on the order the directories arrive in: the one thing a parallel walk never promises, and what the ledger's order-independence (`sharded`) rests on |
 | the extent ranges are apart, in order, and cover what a bitmap does; what snapshots hold alone is counted once | a bitmap of the bytes | `Ranges` (what a macOS snapshot alone holds of a file written over) against the same bytes marked one by one |
 | no byte string makes the zip index parser or a member's name panic; a member's path has no way up | the name's bytes; a directory built of random names | `parse_index` returns an index or an error on random bytes (a member's path never empty, its header never below the shift); `name_text` gives a character a byte; `member_path` has no empty part, `.`, `..` or separator; a directory of random names lists exactly the plain ones. Proofs in the first version, moved here when no bound finished (above) |
+| undoing an NTFS record's fixups touches the sectors' ends alone | the record before | wherever the update sequence says its array is |
+| steering a walk toward the folder shown loses no directory | the jobs numbered | `focus::arrange` and `take_toward` only reorder, and what is toward the focus is popped first |
+| no btrfs search result makes its parser panic | random items, cut short | never more of the buffer used than there is |
+| a steady relayout's tiles are inside, apart, and account for every entry | as the treemap's | whatever layout it started from |
+| an arrow goes to the tile across most of the edge; a rounded tile ends at its far edge | every tile measured | the four directions, one rule |
+| `Contents` answers as a hash map does | a `HashMap` | a folder's entries through any run of inserts and removals |
+| an archive is expanded as its index lists it | the index | every member once, a file never also a folder |
+| a folder holds each linked file once | a set of inodes a folder | the ledger against the naive count |
+| only what the user picked is chosen or marked | a model of the picks | a state machine over the desktop `Viewer`: random keys, clicks, deletes, rescans |
 
 A property test that fails prints the shrunk input; put that input in an ordinary test
 beside it, so the case stays named once the property is green again.
@@ -74,11 +107,13 @@ beside it, so the case stays named once the property is green again.
 
 - The walkers and the window: they wait on the disk and the display, and what they decide
   is tested by fixtures (`make test-fs`) and snapshots instead.
-- The threads at large: Shuttle covers the three protocols above; the rest of the thread
+- The threads at large: Shuttle covers the protocols above; the rest of the thread
   model is held by its tests and by the design in AGENTS.md ("Thread Model").
 - The DOS port: a port by hand, checked against `TreeMap` by `viewers/dos/test.py`.
 
-2026-12-11, Kani 0.68 on a 27 GB desktop, one harness at a time (six at once were killed
-for memory): the two sizes 0.5 s, the retrieval sum 2.6 s, the record 38 s, the run list
-107 s, the Zip64 field 212 s — `make verify` about six minutes with the build. A harness
-past 15 minutes was re-bounded or sampled, never left to run. `make verify-threads`: 6 s.
+2026-12-23, Kani 0.69 on a 16-core Apple laptop, one harness at a time: the run list 26 s, the
+superblock 14 s, a directory entry 34 s, the rounding 53 s, the Zip64 field 57 s, the slide 100 s,
+every other one under 10 s — `make verify` about six minutes with the build. A harness past a few minutes was
+re-bounded or sampled, never left to run: extents gathered in a `Vec` did not finish, the
+arithmetic that says which are sound took a quarter of a second. Each new proof was seen to fail
+on a line broken for it (two did not at first, and were tightened). `make verify-threads`: 4 s.

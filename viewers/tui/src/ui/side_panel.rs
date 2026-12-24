@@ -5,7 +5,6 @@
 //! divider. [`screen_areas`] decides where it goes and [`entry_at`] which entry a cell shows, and
 //! both the renderer and the mouse use them, so a click lands on the row that was drawn.
 
-use ::std::ffi::OsString;
 use ::std::fmt::Write as _;
 use ::std::ops::Range;
 use ::std::path::Path;
@@ -14,10 +13,10 @@ use ::ratatui::buffer::Buffer;
 use ::ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ::ratatui::style::{Color, Modifier, Style};
 use ::ratatui::widgets::Widget;
-use ::unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ::unicode_width::UnicodeWidthStr;
 
-use libduscape::format::{DisplayCount, DisplaySize};
-use libduscape::tiles::{FileMetadata, FileType, Tile};
+use libduscape::format::{DisplayCount, DisplaySize, end_within, printable, start_within};
+use libduscape::tiles::{FileMetadata, FileType, Marks, Tile};
 
 use crate::preview::{BlockImage, Preview};
 
@@ -190,7 +189,7 @@ pub struct SidePanel<'a> {
     /// marks the treemap's selection.
     focused: bool,
     /// Names of the entries in a multi-selection.
-    marked: &'a [OsString],
+    marked: Option<&'a Marks>,
 }
 
 impl<'a> SidePanel<'a> {
@@ -206,36 +205,17 @@ impl<'a> SidePanel<'a> {
             selected,
             tiles,
             focused: false,
-            marked: &[],
+            marked: None,
         }
     }
-    pub fn marked(mut self, marked: &'a [OsString]) -> Self {
-        self.marked = marked;
+    pub fn marked(mut self, marked: &'a Marks) -> Self {
+        self.marked = Some(marked);
         self
     }
     pub fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
         self
     }
-}
-
-/// Characters a name may not carry onto the screen: a control character would reach the
-/// terminal as a command, and the name is only being shown, not copied.
-fn printable(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
-}
-
-/// The longest start of `chars` that fits in `width` columns.
-fn take_width(chars: impl Iterator<Item = char>, width: usize) -> Vec<char> {
-    let mut used = 0;
-    chars
-        .take_while(|c| {
-            used += UnicodeWidthChar::width(*c).unwrap_or(0);
-            used <= width
-        })
-        .collect()
 }
 
 /// `text` cut or padded to exactly `width` columns. What is cut is the middle, marked `…`, so
@@ -247,16 +227,15 @@ fn fit(text: &str, width: usize) -> String {
     let mut fitted = if UnicodeWidthStr::width(text) <= width {
         text.to_string()
     } else if width <= 1 {
-        take_width(text.chars(), width).into_iter().collect()
+        start_within(text, width).to_string()
     } else {
         let tail_width = (width - 1) / 2;
         let head_width = width - 1 - tail_width;
-        let mut tail = take_width(text.chars().rev(), tail_width);
-        tail.reverse();
-        let mut fitted: String = take_width(text.chars(), head_width).into_iter().collect();
-        fitted.push('…');
-        fitted.extend(tail);
-        fitted
+        format!(
+            "{}…{}",
+            start_within(text, head_width),
+            end_within(text, tail_width)
+        )
     };
     let used = UnicodeWidthStr::width(fitted.as_str());
     fitted.extend(::std::iter::repeat_n(' ', width.saturating_sub(used)));
@@ -428,7 +407,9 @@ impl SidePanel<'_> {
             }
 
             let on_board = self.tiles.iter().any(|tile| tile.name == entry.name);
-            let marked = self.marked.contains(&entry.name);
+            let marked = self
+                .marked
+                .is_some_and(|marks| marks.contains_name(&entry.name));
             let cursor = Some(index) == self.selected;
             // No dark gray anywhere: on a black background it is close to unreadable.
             // The treemap's rule too (`highlight`), so the row and its tile look alike.
@@ -463,7 +444,7 @@ impl SidePanel<'_> {
 
 /// `text` cut at the end to at most `width` columns: for preview lines, whose start matters.
 fn cut_end(text: &str, width: usize) -> String {
-    take_width(text.chars(), width).into_iter().collect()
+    start_within(text, width).to_string()
 }
 
 /// The area below the list: a caption naming what is previewed, then the preview. A kitty
@@ -755,7 +736,8 @@ mod tests {
             disk: None,
             over: None,
         };
-        let marked = [entries[2].name.clone()];
+        let mut marked = libduscape::tiles::Marks::default();
+        marked.push(vec![entries[2].name.clone()]);
         let mut buf = Buffer::empty(area);
         SidePanel::new(details, &entries, Some(0), &[])
             .focused(true)

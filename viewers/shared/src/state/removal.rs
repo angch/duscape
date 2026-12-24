@@ -166,7 +166,7 @@ impl Viewer {
                     partly: some,
                 } => {
                     if *some {
-                        partly.push(file.path_to_file.clone());
+                        partly.push(file.clone());
                     }
                     if let Some(error) = error {
                         failures.push((file, error.clone()));
@@ -175,8 +175,9 @@ impl Viewer {
             }
         }
         self.removed(&removed, deletion.freed);
-        for relative in partly {
-            self.start_rescan(relative);
+        if let Some(rescanner) = &self.rescanner {
+            self.rescans
+                .rescan_partly_deleted(rescanner, &self.tree, &partly);
         }
         if !removed.is_empty() {
             let size: u128 = removed.iter().map(|file| file.size).sum();
@@ -260,8 +261,7 @@ impl Viewer {
         while !self.tree.current_folder_exists() && self.tree.leave_folder() {
             self.zooms.pop();
             self.board.reset_zoom_index();
-            self.selected = None;
-            self.list_top = 0;
+            self.forget_view();
         }
     }
 }

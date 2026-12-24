@@ -6,6 +6,7 @@ use ::std::path::Path;
 use ::std::time::Instant;
 
 use duscape_scan::parallel;
+use libduscape::format::{printable, shown_path};
 use libduscape::{DisplayCount, DisplaySize, ScanOptions};
 
 /// Scan `path` as the app does and print the report on stdout.
@@ -18,9 +19,9 @@ pub fn run(path: &Path, mut options: ScanOptions) {
         ::std::env::consts::OS,
         ::std::env::consts::ARCH
     );
-    println!("  folder: {}", libduscape::format::shown_path(path));
+    println!("  folder: {}", printable(&shown_path(path)));
     for (what, words) in duscape_scan::environment(path, options) {
-        println!("  {what}: {words}");
+        println!("  {what}: {}", printable(&words));
     }
     let start = Instant::now();
     let Some((tree, failed, _, _)) = parallel::build_tree(
@@ -56,7 +57,7 @@ fn snapshots(path: &Path, options: ScanOptions) {
     let names = snapshots::list(&volume).unwrap_or_default();
     println!(
         "\nLocal snapshots of {}: {}",
-        volume.display(),
+        printable(&shown_path(&volume)),
         DisplayCount(names.len() as u64)
     );
     if names.is_empty() {
@@ -73,7 +74,7 @@ fn snapshots(path: &Path, options: ScanOptions) {
     );
     if !snapshots::can_read() {
         for name in &names {
-            println!("  {}", name.to_string_lossy());
+            println!("  {}", printable(&name.to_string_lossy()));
         }
         println!("  not read: reading a snapshot needs root");
         return;
@@ -84,7 +85,7 @@ fn snapshots(path: &Path, options: ScanOptions) {
         return;
     };
     for reading in &readings {
-        println!("  {}", reading.describe());
+        println!("  {}", printable(&reading.describe()));
     }
     println!(
         "  held by the snapshots alone: {}, in {:.1}s",
@@ -115,7 +116,7 @@ fn largest(folder: &libduscape::Folder, indent: usize, depth: usize) {
             "{:indent$}{} {}",
             "",
             DisplaySize(size as f64),
-            name.to_string_lossy()
+            printable(&name.to_string_lossy())
         );
         if let FileOrFolder::Folder(inner) = entry
             && depth < DEPTH

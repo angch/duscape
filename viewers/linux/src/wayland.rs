@@ -6,7 +6,6 @@
 //! the app thread sends requests (a frame, a title, the clipboard) straight to the connection,
 //! which is made for that.
 
-use ::std::io::Write;
 use ::std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use ::std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use ::std::sync::{Arc, Mutex};
@@ -43,7 +42,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::{self, XdgWmBase},
 };
 
-use crate::backend::{Backend, Button, Input, Mods};
+use crate::backend::{Backend, Button, Input, Mods, hand_over};
 use crate::canvas::Canvas;
 use crate::xkb::Xkb;
 
@@ -115,6 +114,7 @@ struct State {
     shift: bool,
     control: bool,
     lock: bool,
+    num_lock: bool,
     /// Key repeat: rate (per second) and delay (ms), and a count that a release or another press
     /// bumps, so the repeating thread knows to stop.
     repeat: (i32, i32),
@@ -448,11 +448,13 @@ impl Dispatch<WlKeyboard, ()> for State {
                 mods_locked,
                 ..
             } => {
-                // xkb's real modifiers come in a fixed order: Shift, Lock, Control, Mod1…
+                // xkb's real modifiers come in a fixed order: Shift, Lock, Control, Mod1, Mod2…
+                // Mod2 is Num Lock in every keymap xkeyboard-config makes.
                 let mods = mods_depressed | mods_latched | mods_locked;
                 state.shift = mods & 1 != 0;
                 state.lock = mods & 2 != 0;
                 state.control = mods & 4 != 0;
+                state.num_lock = mods & 16 != 0;
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => state.repeat = (rate, delay),
             wl_keyboard::Event::Key {
@@ -466,7 +468,10 @@ impl Dispatch<WlKeyboard, ()> for State {
                 if key_state != WEnum::Value(KeyState::Pressed) {
                     return;
                 }
-                let Some(keysym) = state.xkb.keysym(key, state.shift, state.lock) else {
+                let Some(keysym) = state
+                    .xkb
+                    .keysym(key, state.shift, state.lock, state.num_lock)
+                else {
                     return;
                 };
                 let mods = state.mods();
@@ -628,8 +633,7 @@ impl Dispatch<WlDataSource, Arc<Vec<u8>>> for State {
     ) {
         match event {
             wl_data_source::Event::Send { fd, .. } => {
-                let mut file = ::std::fs::File::from(fd);
-                let _ = file.write_all(text);
+                hand_over(::std::fs::File::from(fd), Arc::clone(text));
             }
             wl_data_source::Event::Cancelled => source.destroy(),
             _ => {}
@@ -911,6 +915,7 @@ impl Wayland {
             shift: false,
             control: false,
             lock: false,
+            num_lock: false,
             repeat: (25, 400),
             held: Arc::new(AtomicU64::new(0)),
             pointer_at: (0.0, 0.0),
@@ -1022,7 +1027,10 @@ impl Backend for Wayland {
         let pool = self.pool.as_mut().expect("just made");
         let buffer = pool.fill(canvas, &self.shared.qh);
         let surface = &self.shared.surface;
-        surface.set_buffer_scale(self.shared.scale.load(Ordering::Acquire));
+        // The scale this frame was drawn at, not the output's by now: the dispatch thread may have
+        // been told a new one meanwhile, and a buffer whose size is no multiple of its scale is a
+        // protocol error, which ends the connection.
+        surface.set_buffer_scale(canvas.scale as i32);
         surface.attach(Some(buffer), 0, 0);
         surface.damage_buffer(0, 0, width as i32, height as i32);
         surface.commit();

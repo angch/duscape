@@ -35,7 +35,7 @@
 )]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -51,8 +51,8 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// rather than shown: 3 when the macOS walker began keying APFS clones (`shared_extent`) and
 /// leaving a disk image's volume out where the scan counts its image — a version-2 file has
 /// neither, and a catch-up re-lists only the folders that changed, so it would have kept both
-/// overcounts until each folder did.
-const VERSION: u32 = 3;
+/// overcounts until each folder did; 4 when the key took in who scanned.
+const VERSION: u32 = 4;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
 const FOOTER: u8 = 1;
@@ -76,6 +76,9 @@ pub struct Key {
     pub max_depth: Option<usize>,
     pub one_file_system: bool,
     pub snapshots: bool,
+    /// Who scanned: what another user could not read is saved as unread, and `sudo` with the
+    /// home folder kept would start from that.
+    pub user: u32,
 }
 
 impl Key {
@@ -86,6 +89,7 @@ impl Key {
             max_depth: options.max_depth,
             one_file_system: options.one_file_system,
             snapshots: options.snapshots,
+            user: effective_user(),
         }
     }
 
@@ -97,7 +101,20 @@ impl Key {
         hash.update(self.root.as_os_str().as_encoded_bytes());
         hash.update(&self.max_depth.map_or(u64::MAX, |d| d as u64).to_le_bytes());
         hash.update(&[u8::from(self.one_file_system), u8::from(self.snapshots)]);
+        hash.update(&self.user.to_le_bytes());
         format!("{:016x}.scan", hash.finish())
+    }
+}
+
+/// The effective user's id, where there is one.
+fn effective_user() -> u32 {
+    #[cfg(unix)]
+    {
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
     }
 }
 
@@ -372,6 +389,7 @@ fn encode_clear(key: &Key, stamp: &Stamp) -> Vec<u8> {
     put_varint(&mut fields, key.max_depth.map_or(u64::MAX, |d| d as u64));
     fields.push(u8::from(key.one_file_system));
     fields.push(u8::from(key.snapshots));
+    put_varint(&mut fields, u64::from(key.user));
     put_varint(&mut fields, stamp.event_id);
     put_varint(&mut fields, stamp.device);
     put_bytes(&mut fields, stamp.log_uuid.as_bytes());
@@ -407,6 +425,7 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
     let one_file_system = *fields.get(cursor.pos)? != 0;
     let snapshots = *fields.get(cursor.pos + 1)? != 0;
     cursor.pos += 2;
+    let user = u32::try_from(cursor.varint()?).ok()?;
     let event_id = cursor.varint()?;
     let device = cursor.varint()?;
     let log_uuid = cursor.string()?;
@@ -418,6 +437,7 @@ fn decode_clear(bytes: &[u8]) -> Option<(Key, Stamp, usize)> {
             max_depth,
             one_file_system,
             snapshots,
+            user,
         },
         Stamp {
             event_id,
@@ -499,9 +519,18 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
     }
 
     fn open(dir: &Path, key: Key, stamp: Stamp) -> Option<Writing> {
+        // Numbered within the process too: a window can start the same folder again while its
+        // last recording is still ending, and the one would remove the other's file. The
+        // process comes last, where the sweep reads it.
+        static PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fs::create_dir_all(dir).ok()?;
         let final_path = dir.join(key.file_name());
-        let temp = dir.join(format!("{}.{}.part", key.file_name(), std::process::id()));
+        let part = PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = dir.join(format!(
+            "{}.{part}.{}.part",
+            key.file_name(),
+            std::process::id()
+        ));
         let file = open_private(&temp).ok()?;
         let mut plain = BufWriter::with_capacity(1 << 20, file);
         plain.write_all(&encode_clear(&key, &stamp)).ok()?;
@@ -962,9 +991,9 @@ pub struct CachedScan<'a> {
     /// directories are skipped.
     walk_whole: HashSet<PathBuf>,
     dropped: HashSet<PathBuf>,
-    /// A hard-linked file's sizes and link count as listed afresh, by inode: patched into
-    /// every saved directory that still names it.
-    linked: HashMap<u64, (u64, u64, u64)>,
+    /// The hard-linked files as listed afresh: patched into every saved directory that still
+    /// names one.
+    linked: Linked,
     walker: Walker<'a>,
     walking: Option<Box<dyn Iterator<Item = DirEntries> + 'a>>,
     pending: VecDeque<DirEntries>,
@@ -987,14 +1016,14 @@ impl<'a> CachedScan<'a> {
         note: String,
     ) -> Self {
         let mut fresh = HashMap::new();
-        let mut linked = HashMap::new();
+        let mut linked = Linked::default();
         let mut dropped = HashSet::new();
         let mut relisted = 0;
         for (relative, listed) in relist_all(root, &changes.listed, list, threads) {
             match listed {
                 Ok(listing) => {
                     relisted += 1;
-                    note_links(&mut linked, &listing);
+                    linked.note(&listing);
                     fresh.insert(relative, listing);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1051,8 +1080,14 @@ impl<'a> CachedScan<'a> {
         let under_skipped =
             parent.is_some_and(|index| self.skip.get(index).copied().unwrap_or(false));
         // With nothing named, nothing is looked up: the stream goes through as it is.
-        let untouched =
-            self.dropped.is_empty() && self.walk_whole.is_empty() && self.fresh.is_empty();
+        // A folder that could not be read then is asked for again now, whatever the log says:
+        // being allowed to read it (Full Disk Access given, `chmod` on a folder above) is no
+        // change to the folder, and replayed it stayed empty for as long as it was unchanged.
+        let unread = saved.failed > 0 && saved.is_empty() && saved.unlisted.is_zero();
+        let untouched = !unread
+            && self.dropped.is_empty()
+            && self.walk_whole.is_empty()
+            && self.fresh.is_empty();
         if under_skipped || (untouched && self.note.is_none()) {
             self.skip.push(under_skipped);
             if !under_skipped {
@@ -1070,7 +1105,7 @@ impl<'a> CachedScan<'a> {
         }
         self.skip.push(false);
         let depth = relative.components().count();
-        if self.walk_whole.contains(&relative) {
+        if self.walk_whole.contains(&relative) || (unread && !self.fresh.contains_key(&relative)) {
             if let Some(flag) = self.skip.last_mut() {
                 *flag = true;
             }
@@ -1083,7 +1118,7 @@ impl<'a> CachedScan<'a> {
                 let new = self.reconcile(&relative, &saved, &fresh);
                 (fresh, new)
             }
-            None => (self.patch_links(saved), Vec::new()),
+            None => (self.linked.patch(saved), Vec::new()),
         };
         if let Some(note) = self.note.take() {
             directory.note(NOTE_CAUGHT_UP, None, note);
@@ -1094,7 +1129,7 @@ impl<'a> CachedScan<'a> {
             let path = join_relative(&self.root, &sub);
             let walk = (self.walker)(&path, depth + 1);
             for directory in walk {
-                note_links(&mut self.linked, &directory);
+                self.linked.note(&directory);
                 self.pending.push_back(directory);
             }
         }
@@ -1102,29 +1137,28 @@ impl<'a> CachedScan<'a> {
     }
 
     /// A directory listed afresh against its saved listing: subfolders gone are dropped with
-    /// what was under them; subfolders new are returned, to be walked.
+    /// what was under them; subfolders new are returned, to be walked. A subfolder of the same
+    /// name with another inode is both: `mv App App.old && mv App.new App` changes the parent
+    /// alone, so the log never names what is inside, and by name `App` was the old one still.
     fn reconcile(
         &mut self,
         relative: &Path,
         saved: &DirEntries,
         fresh: &DirEntries,
     ) -> Vec<PathBuf> {
-        let now: HashSet<&OsStr> = fresh
-            .iter()
-            .filter(|(_, meta)| meta.is_dir)
-            .map(|(name, _)| name)
-            .collect();
-        let mut before: HashSet<&OsStr> = HashSet::new();
-        for (name, _) in saved.iter().filter(|(_, meta)| meta.is_dir) {
-            before.insert(name);
-            if !now.contains(name) {
-                self.dropped.insert(relative.join(name));
-            }
-        }
+        let folders = |listing: &DirEntries| -> HashSet<(OsString, u64)> {
+            listing
+                .iter()
+                .filter(|(_, meta)| meta.is_dir)
+                .map(|(name, meta)| (name.to_os_string(), meta.inode))
+                .collect()
+        };
+        let (before, now) = (folders(saved), folders(fresh));
+        self.dropped
+            .extend(before.difference(&now).map(|(name, _)| relative.join(name)));
         let mut new: Vec<PathBuf> = now
-            .into_iter()
-            .filter(|name| !before.contains(name))
-            .map(|name| relative.join(name))
+            .difference(&before)
+            .map(|(name, _)| relative.join(name))
             .collect();
         // A new subfolder that the log also says to walk whole is walked once, here.
         for sub in &new {
@@ -1133,35 +1167,6 @@ impl<'a> CachedScan<'a> {
         }
         new.sort();
         new
-    }
-
-    /// A saved directory with its hard-linked files as they were listed now: their sizes, and
-    /// their link counts — a file linked into a changed folder since the save is listed there
-    /// with two names, and its saved copy must say so too, or the ledger sees it once and the
-    /// tree counts it twice.
-    fn patch_links(&self, saved: DirEntries) -> DirEntries {
-        if self.linked.is_empty()
-            || !saved
-                .iter()
-                .any(|(_, meta)| !meta.is_dir && self.linked.contains_key(&meta.inode))
-        {
-            return saved;
-        }
-        let mut patched = DirEntries::with_capacity(Arc::clone(&saved.path), saved.len(), 0);
-        patched.failed = saved.failed;
-        patched.unlisted = saved.unlisted;
-        for (name, meta) in saved.iter() {
-            let mut meta = *meta;
-            if !meta.is_dir
-                && let Some(&(size, apparent, links)) = self.linked.get(&meta.inode)
-            {
-                meta.size = size;
-                meta.apparent = apparent;
-                meta.links = links;
-            }
-            patched.push(name, meta);
-        }
-        patched
     }
 }
 
@@ -1197,13 +1202,68 @@ fn relist_all(
     results.into_inner().expect("no panic")
 }
 
-/// Remember every hard-linked file as listed now: its sizes and its link count.
-fn note_links(linked: &mut HashMap<u64, (u64, u64, u64)>, listing: &DirEntries) {
-    for (_, meta) in listing.iter() {
-        if meta.links > 1 && !meta.is_dir {
-            linked.insert(meta.inode, (meta.size, meta.apparent, meta.links));
+/// Hard-linked files as listed now: their sizes and link counts, by inode and then by the
+/// device the inode is on, since a scan of `/` covers several volumes and an inode number
+/// names a file on one of them alone.
+#[derive(Default)]
+struct Linked(HashMap<u64, HashMap<u64, LinkedFile>>);
+
+#[derive(Clone, Copy)]
+struct LinkedFile {
+    size: u64,
+    apparent: u64,
+    links: u64,
+}
+
+impl Linked {
+    /// Remember every hard-linked file of `listing`. The device is asked for only when there
+    /// is one, which few directories have.
+    fn note(&mut self, listing: &DirEntries) {
+        let mut device = None;
+        for (_, meta) in listing.iter() {
+            if meta.links > 1 && !meta.is_dir {
+                let device = *device.get_or_insert_with(|| device_of(&listing.path));
+                self.0.entry(meta.inode).or_default().insert(
+                    device,
+                    LinkedFile {
+                        size: meta.size,
+                        apparent: meta.apparent,
+                        links: meta.links,
+                    },
+                );
+            }
         }
     }
+
+    /// `saved` with its hard-linked files as they were listed now: their sizes, and their
+    /// link counts — a file linked into a changed folder since the save is listed there with
+    /// two names, and its saved copy must say so too, or the ledger sees it once and the tree
+    /// counts it twice.
+    fn patch(&self, saved: DirEntries) -> DirEntries {
+        let named = |meta: &EntryMeta| (!meta.is_dir).then(|| self.0.get(&meta.inode)).flatten();
+        if self.0.is_empty() || !saved.iter().any(|(_, meta)| named(meta).is_some()) {
+            return saved;
+        }
+        let device = device_of(&saved.path);
+        let mut patched = DirEntries::with_capacity(Arc::clone(&saved.path), saved.len(), 0);
+        patched.failed = saved.failed;
+        patched.unlisted = saved.unlisted;
+        for (name, meta) in saved.iter() {
+            let mut meta = *meta;
+            if let Some(now) = named(&meta).and_then(|by_device| by_device.get(&device)) {
+                meta.size = now.size;
+                meta.apparent = now.apparent;
+                meta.links = now.links;
+            }
+            patched.push(name, meta);
+        }
+        patched
+    }
+}
+
+/// The device of the folder at `path`; 0 where it cannot be asked.
+fn device_of(path: &Path) -> u64 {
+    libduscape::os::volume_id(path).unwrap_or(0)
 }
 
 impl Iterator for CachedScan<'_> {
@@ -1213,7 +1273,7 @@ impl Iterator for CachedScan<'_> {
             if let Some(walking) = self.walking.as_mut() {
                 match walking.next() {
                     Some(directory) => {
-                        note_links(&mut self.linked, &directory);
+                        self.linked.note(&directory);
                         return Some(directory);
                     }
                     None => self.walking = None,
@@ -1300,3 +1360,43 @@ pub use sweep::{ROOM, Removed, clear, sweep};
 
 #[cfg(test)]
 mod tests;
+
+/// Proofs run by the Kani model checker (`make verify`): over every input, not a sample.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every number written reads back, and nothing after it is read.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn a_number_written_reads_back() {
+        let value: u64 = kani::any();
+        let mut out = Vec::with_capacity(11);
+        put_varint(&mut out, value);
+        let written = out.len();
+        out.push(kani::any());
+        let mut cursor = Cursor {
+            bytes: &out,
+            pos: 0,
+        };
+        assert_eq!(cursor.varint(), Some(value));
+        assert_eq!(cursor.pos, written);
+    }
+
+    /// A damaged file's fields are refused, never read past their end: every 12 bytes, as the
+    /// length and bytes a name is, and as a footer.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn no_damaged_field_is_read_past_its_end() {
+        let fields: [u8; 12] = kani::any();
+        let mut cursor = Cursor {
+            bytes: &fields,
+            pos: 0,
+        };
+        if let Some(bytes) = cursor.bytes() {
+            assert!(bytes.len() < cursor.pos);
+        }
+        assert!(cursor.pos <= fields.len());
+        let _ = decode_footer(&fields);
+    }
+}

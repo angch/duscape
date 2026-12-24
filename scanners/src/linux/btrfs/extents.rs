@@ -184,3 +184,36 @@ impl Args {
         u32::from_ne_bytes(self.bytes[64..68].try_into().expect("four bytes"))
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Whatever the kernel hands back, a damaged filesystem's items with it: no panic, and
+        /// never more of the buffer used than there is. Lengths are drawn short, or nearly
+        /// every buffer would end at its first item.
+        #[test]
+        fn no_search_result_makes_the_parser_panic(
+            items in prop::collection::vec(
+                (prop::array::uniform28(any::<u8>()), 0..80u32, prop::collection::vec(any::<u8>(), 80)),
+                0..6,
+            ),
+            claimed in 0..8u32,
+            cut in 0..200usize,
+        ) {
+            let mut buffer = Vec::new();
+            for (header, len, body) in &items {
+                buffer.extend(header);
+                buffer.extend(len.to_ne_bytes());
+                buffer.extend(&body[..*len as usize]);
+            }
+            buffer.truncate(buffer.len().saturating_sub(cut));
+            if let Some(parsed) = parse(&buffer, claimed) {
+                prop_assert!(parsed.used <= buffer.len());
+                prop_assert_eq!(parsed.last.is_some(), claimed > 0);
+            }
+        }
+    }
+}

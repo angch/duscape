@@ -240,15 +240,23 @@ impl Contents {
         }
     }
 
+    /// Take `name` out. The last entry takes its place, and the index is told of the two names
+    /// that changed rather than made again: every marked entry of a delete comes through here, one
+    /// call each, and building an index of 87k names for each of 2,000 took 4.9 s on the drawing
+    /// thread (release build; under 1 ms so).
     pub fn remove(&mut self, name: &OsStr) -> Option<FileOrFolder> {
         let position = self.position(name)?;
         let removed = self.entries.swap_remove(position);
-        // The name's bytes stay in the buffer. Reclaiming them would mean shifting every later
-        // entry's offset, and removal happens one file at a time from the UI, so the garbage is
-        // bounded by what a person deletes by hand.
-        if self.index.is_some() {
-            self.index = None;
-            self.index_if_large();
+        // The name's bytes stay in the buffer: reclaiming them would mean shifting every later
+        // entry's offset, and what is removed is bounded by what a person deletes by hand.
+        if let Some(index) = &mut self.index {
+            index.remove(name.as_encoded_bytes());
+            if let Some(moved) = self.entries.get(position) {
+                let start = moved.offset as usize;
+                if let Some(at) = index.get_mut(&self.names[start..start + moved.len as usize]) {
+                    *at = position as u32;
+                }
+            }
         }
         Some(removed.node)
     }
@@ -455,5 +463,118 @@ mod tests {
             .collect();
         seen.sort();
         assert_eq!(seen, ["one", "three", "two"].map(OsString::from));
+    }
+}
+
+/// Property test (docs/verification.md): a folder's contents against a `HashMap`, over any
+/// sequence of the calls the tree makes, either side of [`INDEX_ABOVE`] and back again. What it
+/// is for is [`Contents::remove`], which keeps the name index in step by hand.
+#[cfg(test)]
+mod properties {
+    use ::proptest::prelude::*;
+    use ::std::collections::HashMap;
+
+    use super::*;
+    use crate::model::File;
+
+    /// Names are drawn from this many, so that calls meet on the same ones, and folders cross
+    /// the threshold both ways.
+    const NAMES: u16 = 160;
+
+    #[derive(Debug, Clone)]
+    enum Call {
+        Insert(u16, u64),
+        InsertIfAbsent(u16, u64),
+        Folder(u16),
+        /// A directory's entries as the scan hands them over, names packed.
+        Absorb(Vec<u16>),
+        Remove(u16),
+    }
+
+    fn call() -> impl Strategy<Value = Call> {
+        prop_oneof![
+            2 => (0..NAMES, 0u64..1_000).prop_map(|(name, size)| Call::Insert(name, size)),
+            1 => (0..NAMES, 0u64..1_000).prop_map(|(name, size)| Call::InsertIfAbsent(name, size)),
+            1 => (0..NAMES).prop_map(Call::Folder),
+            1 => prop::collection::vec(0..NAMES, 0..60).prop_map(Call::Absorb),
+            6 => (0..NAMES).prop_map(Call::Remove),
+        ]
+    }
+
+    /// An entry as the oracle holds it: a file's size, or `None` for a folder.
+    fn plain(node: &FileOrFolder) -> Option<u64> {
+        match node {
+            FileOrFolder::File(file) => Some(file.disk()),
+            FileOrFolder::Folder(_) => None,
+        }
+    }
+
+    fn apply(call: &Call, contents: &mut Contents, oracle: &mut HashMap<String, Option<u64>>) {
+        let named = |name: &u16| format!("n{name}");
+        let file = |size: u64| FileOrFolder::File(File::sized(size));
+        match call {
+            Call::Insert(name, size) => {
+                let old = contents.insert(OsStr::new(&named(name)), file(*size));
+                assert_eq!(
+                    old.as_ref().map(plain),
+                    oracle.insert(named(name), Some(*size))
+                );
+            }
+            Call::InsertIfAbsent(name, size) => {
+                contents.insert_if_absent(OsStr::new(&named(name)), || file(*size));
+                oracle.entry(named(name)).or_insert(Some(*size));
+            }
+            Call::Folder(name) => {
+                // A file of the name would be a file in the middle of a path.
+                if oracle.get(&named(name)).is_none_or(Option::is_none) {
+                    contents.folder_or_insert(OsStr::new(&named(name)));
+                    oracle.insert(named(name), None);
+                }
+            }
+            Call::Absorb(names) => {
+                let packed = names.iter().map(named).collect::<String>();
+                let mut offset = contents.absorb_names(packed.into_bytes());
+                for name in names {
+                    let name = named(name);
+                    let node = FileOrFolder::Folder(Box::default());
+                    contents.place(offset, name.len() as u32, node, true);
+                    offset += name.len() as u32;
+                    oracle.entry(name).or_insert(None);
+                }
+            }
+            Call::Remove(name) => {
+                let removed = contents.remove(OsStr::new(&named(name)));
+                assert_eq!(removed.as_ref().map(plain), oracle.remove(&named(name)));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn contents_answer_as_a_hash_map_does(
+            preloaded in 0..NAMES,
+            calls in prop::collection::vec(call(), 0..200),
+        ) {
+            let (mut contents, mut oracle) = (Contents::default(), HashMap::new());
+            apply(&Call::Absorb((0..preloaded).collect()), &mut contents, &mut oracle);
+            for call in &calls {
+                apply(call, &mut contents, &mut oracle);
+                prop_assert_eq!(contents.len(), oracle.len());
+                for name in 0..NAMES {
+                    let name = format!("n{name}");
+                    prop_assert_eq!(
+                        contents.get(OsStr::new(&name)).map(plain),
+                        oracle.get(&name).copied(),
+                        "{} after {:?}", name, call
+                    );
+                }
+            }
+            let listed: HashMap<String, Option<u64>> = contents
+                .iter()
+                .map(|(name, node)| (name.to_string_lossy().into_owned(), plain(node)))
+                .collect();
+            prop_assert_eq!(listed, oracle);
+        }
     }
 }

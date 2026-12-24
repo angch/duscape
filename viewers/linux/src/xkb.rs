@@ -44,13 +44,13 @@ impl Xkb {
 
     /// The keysym for an evdev key code with these modifiers, or `None` for a key that means
     /// nothing here (a modifier, a media key).
-    pub fn keysym(&self, evdev: u32, shift: bool, lock: bool) -> Option<u32> {
+    pub fn keysym(&self, evdev: u32, shift: bool, lock: bool, num: bool) -> Option<u32> {
         let (plain, shifted) = self
             .levels
             .get(&(evdev + 8))
             .copied()
             .or_else(|| us_fallback(evdev))?;
-        (plain != 0).then(|| level_keysym(plain, shifted, shift, lock))
+        (plain != 0).then(|| level_keysym(plain, shifted, shift, lock, num))
     }
 }
 
@@ -229,10 +229,17 @@ fn keysym_from_name(name: &str) -> u32 {
         "KP_Delete" => keys::KP_DELETE,
         "KP_Add" => keys::KP_ADD,
         "KP_Subtract" => keys::KP_SUBTRACT,
-        "KP_0" => keys::KP_0,
+        // The digits but 0 do nothing here, but are not nothing: a level read as `0` is a level
+        // the key has not got, and Num Lock then left the key an arrow.
+        "KP_Begin" => keys::KP_BEGIN,
+        "KP_Decimal" => keys::KP_DECIMAL,
+        "KP_Separator" => keys::KP_SEPARATOR,
         "F1" => keys::F1,
         "F5" => keys::F5,
-        _ => 0,
+        _ => match name.strip_prefix("KP_").map(str::as_bytes) {
+            Some(&[digit @ b'0'..=b'9']) => keys::KP_0 + u32::from(digit - b'0'),
+            _ => 0,
+        },
     }
 }
 
@@ -318,23 +325,43 @@ xkb_geometry "pc(pc105)" { width= 470; };
 };"#;
 
     #[test]
+    fn num_lock_makes_the_keypad_digits() {
+        let xkb = Xkb::parse(
+            r#"xkb_keymap {
+xkb_keycodes "evdev" { <KP7> = 79; <KPDL> = 91; <KP0> = 90; };
+xkb_symbols "pc" {
+    key  <KP7> { type= "KEYPAD", symbols[Group1]= [ KP_Home, KP_7 ] };
+    key <KPDL> { type= "KEYPAD", symbols[Group1]= [ KP_Delete, KP_Decimal ] };
+    key  <KP0> { type= "KEYPAD", symbols[Group1]= [ KP_Insert, KP_0 ] };
+};
+};"#,
+        );
+        assert_eq!(xkb.keysym(71, false, false, false), Some(keys::KP_HOME));
+        assert_eq!(xkb.keysym(71, false, false, true), Some(keys::KP_0 + 7));
+        // The decimal point typed is not a delete asked for.
+        assert_eq!(xkb.keysym(83, false, false, true), Some(keys::KP_DECIMAL));
+        assert_eq!(xkb.keysym(83, true, false, true), Some(keys::KP_DELETE));
+        assert_eq!(xkb.keysym(82, false, false, true), Some(keys::KP_0));
+    }
+
+    #[test]
     fn keycodes_symbols_and_aliases_are_read() {
         let xkb = Xkb::parse(KEYMAP);
         assert_eq!(xkb.len(), 7);
-        assert_eq!(xkb.keysym(1, false, false), Some(keys::ESCAPE));
-        assert_eq!(xkb.keysym(2, false, false), Some(u32::from('1')));
-        assert_eq!(xkb.keysym(2, true, false), Some(u32::from('!')));
-        assert_eq!(xkb.keysym(16, false, false), Some(u32::from('q')));
-        assert_eq!(xkb.keysym(16, true, false), Some(u32::from('Q')));
+        assert_eq!(xkb.keysym(1, false, false, false), Some(keys::ESCAPE));
+        assert_eq!(xkb.keysym(2, false, false, false), Some(u32::from('1')));
+        assert_eq!(xkb.keysym(2, true, false, false), Some(u32::from('!')));
+        assert_eq!(xkb.keysym(16, false, false, false), Some(u32::from('q')));
+        assert_eq!(xkb.keysym(16, true, false, false), Some(u32::from('Q')));
         assert_eq!(
-            xkb.keysym(30, false, true),
+            xkb.keysym(30, false, true, false),
             Some(u32::from('A')),
             "through the alias"
         );
-        assert_eq!(xkb.keysym(105, true, false), Some(keys::LEFT));
-        assert_eq!(xkb.keysym(96, false, false), Some(keys::KP_ENTER));
+        assert_eq!(xkb.keysym(105, true, false, false), Some(keys::LEFT));
+        assert_eq!(xkb.keysym(96, false, false, false), Some(keys::KP_ENTER));
         // ß has no name this reads, so the key means nothing rather than the US `-`.
-        assert_eq!(xkb.keysym(12, false, false), None);
+        assert_eq!(xkb.keysym(12, false, false, false), None);
     }
 
     #[test]
@@ -342,24 +369,24 @@ xkb_geometry "pc(pc105)" { width= 470; };
         // Dumped with `xkbcomp -xkb $DISPLAY`: the format a compositor sends (xkb_v1).
         let xkb = Xkb::parse(include_str!("xkb_test_keymap.xkb"));
         assert!(xkb.len() > 100, "{} keys", xkb.len());
-        assert_eq!(xkb.keysym(30, false, false), Some(u32::from('a')));
-        assert_eq!(xkb.keysym(30, true, false), Some(u32::from('A')));
-        assert_eq!(xkb.keysym(13, false, false), Some(u32::from('=')));
-        assert_eq!(xkb.keysym(13, true, false), Some(u32::from('+')));
-        assert_eq!(xkb.keysym(103, false, false), Some(keys::UP));
-        assert_eq!(xkb.keysym(104, false, false), Some(keys::PAGE_UP));
-        assert_eq!(xkb.keysym(111, false, false), Some(keys::DELETE));
-        assert_eq!(xkb.keysym(15, true, false), Some(keys::ISO_LEFT_TAB));
+        assert_eq!(xkb.keysym(30, false, false, false), Some(u32::from('a')));
+        assert_eq!(xkb.keysym(30, true, false, false), Some(u32::from('A')));
+        assert_eq!(xkb.keysym(13, false, false, false), Some(u32::from('=')));
+        assert_eq!(xkb.keysym(13, true, false, false), Some(u32::from('+')));
+        assert_eq!(xkb.keysym(103, false, false, false), Some(keys::UP));
+        assert_eq!(xkb.keysym(104, false, false, false), Some(keys::PAGE_UP));
+        assert_eq!(xkb.keysym(111, false, false, false), Some(keys::DELETE));
+        assert_eq!(xkb.keysym(15, true, false, false), Some(keys::ISO_LEFT_TAB));
     }
 
     #[test]
     fn keys_the_keymap_lacks_fall_back_to_a_us_layout() {
         let xkb = Xkb::empty();
-        assert_eq!(xkb.keysym(32, false, false), Some(u32::from('d')));
-        assert_eq!(xkb.keysym(32, true, false), Some(u32::from('D')));
-        assert_eq!(xkb.keysym(13, true, false), Some(u32::from('+')));
-        assert_eq!(xkb.keysym(108, false, false), Some(keys::DOWN));
-        assert_eq!(xkb.keysym(28, false, false), Some(keys::RETURN));
-        assert_eq!(xkb.keysym(42, false, false), None, "Shift itself");
+        assert_eq!(xkb.keysym(32, false, false, false), Some(u32::from('d')));
+        assert_eq!(xkb.keysym(32, true, false, false), Some(u32::from('D')));
+        assert_eq!(xkb.keysym(13, true, false, false), Some(u32::from('+')));
+        assert_eq!(xkb.keysym(108, false, false, false), Some(keys::DOWN));
+        assert_eq!(xkb.keysym(28, false, false, false), Some(keys::RETURN));
+        assert_eq!(xkb.keysym(42, false, false, false), None, "Shift itself");
     }
 }

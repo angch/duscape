@@ -16,6 +16,8 @@ use ::std::sync::{Mutex, atomic::AtomicU64};
 #[cfg(feature = "shuttle")]
 use shuttle::sync::{Mutex, atomic::AtomicU64};
 
+#[cfg(feature = "cli")]
+pub mod args;
 mod places;
 pub use places::Places;
 
@@ -420,9 +422,13 @@ impl Issues {
     }
 
     /// What `duscape --issues` prints: every kind with its count, most first, then the examples.
+    /// Names and errors are made [`printable`](crate::format::printable): a file named with an escape sequence must not
+    /// drive the terminal it is reported on, nor one with a newline forge a line.
     #[must_use]
     pub fn report(&self) -> String {
         use ::std::fmt::Write;
+
+        use crate::format::printable;
         let mut out = String::new();
         if self.is_empty() {
             out.push_str("Nothing failed to read, and nothing was left out.\n");
@@ -434,14 +440,14 @@ impl Issues {
         let mut kinds: Vec<_> = self.kinds.iter().collect();
         kinds.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         for ((action, error), count) in kinds {
-            let _ = writeln!(out, "  {count:>10}  {action}: {error}");
+            let _ = writeln!(out, "  {count:>10}  {action}: {}", printable(error));
         }
         // Where they gather, by the name of the folder holding them: the ten commonest.
         let mut folders: Vec<_> = self.folders.iter().collect();
         folders.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let _ = writeln!(out, "By the name of the folder they are in:");
         for (name, count) in folders.iter().take(10) {
-            let _ = writeln!(out, "  {count:>10}  {name}");
+            let _ = writeln!(out, "  {count:>10}  {}", printable(name));
         }
         if folders.len() > 10 {
             let rest: u64 = folders[10..].iter().map(|(_, count)| **count).sum();
@@ -467,9 +473,9 @@ impl Issues {
             let _ = writeln!(
                 out,
                 "  {}: {}: {}",
-                crate::format::shown_path(&issue.path),
+                printable(&crate::format::shown_path(&issue.path)),
                 issue.action,
-                issue.error
+                printable(&issue.error)
             );
         }
         out
@@ -615,6 +621,13 @@ impl DirEntries {
                 &entry.meta,
             )
         })
+    }
+
+    /// Make room for `entries` more entries with `name_bytes` of names between them, for a walker
+    /// that has the listing before it looks at the entries.
+    pub fn reserve(&mut self, entries: usize, name_bytes: usize) {
+        self.names.reserve_exact(name_bytes);
+        self.entries.reserve_exact(entries);
     }
 
     /// Give back the slack both vectors grew while the directory was being read.
@@ -1352,5 +1365,29 @@ mod tests {
             "{}",
             one.report()
         );
+    }
+
+    /// A name is anyone's to choose: an escape in one must not reach the terminal the report is
+    /// printed on, nor a newline make a line of its own.
+    #[test]
+    fn the_report_prints_no_control_character_of_a_name_or_an_error() {
+        let mut issues = Issues::default();
+        for name in ["a\u{1b}[2J", "b\nforged"] {
+            issues.add(
+                Issue {
+                    path: PathBuf::from("/x").join(name).join("file"),
+                    action: "open",
+                    error: format!("{name}: no\u{9b}"),
+                },
+                Issues::KEPT,
+            );
+        }
+        let report = issues.report();
+        assert!(
+            !report.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "{report:?}"
+        );
+        assert!(report.contains("a?[2J"), "{report}");
+        assert!(!report.contains("\nforged"), "{report}");
     }
 }

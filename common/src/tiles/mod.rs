@@ -3,6 +3,7 @@ pub mod board;
 pub mod dust;
 
 pub mod files_in_folder;
+pub mod marks;
 pub mod nested;
 #[cfg(test)]
 mod properties;
@@ -17,6 +18,7 @@ pub use area::*;
 pub use board::*;
 pub use dust::*;
 pub use files_in_folder::*;
+pub use marks::*;
 pub use nested::*;
 pub use rect_float::*;
 pub use tile::*;

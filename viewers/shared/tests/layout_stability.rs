@@ -147,7 +147,8 @@ fn scan(root: &Path) -> (Vec<Vec<DirSummary>>, FileTree) {
         duscape_scan::Focus::default(),
         move |summaries| drop(batch.send(summaries)),
         move |tree| drop(done.send(tree)),
-    );
+    )
+    .expect("a thread");
     let tree = finished.recv().unwrap().expect("the scan finished");
     (batches.try_iter().collect(), tree)
 }

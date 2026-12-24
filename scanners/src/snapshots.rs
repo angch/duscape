@@ -37,12 +37,14 @@ use ::std::ffi::{OsStr, OsString};
 use ::std::io;
 use ::std::path::{Path, PathBuf};
 use ::std::sync::mpsc::sync_channel;
-use ::std::sync::{Arc, Condvar, Mutex};
+use ::std::sync::{Arc, Mutex};
 use ::std::time::{Duration, Instant, SystemTime};
 
 use libduscape::model::{FileTree, Folder};
 use libduscape::scan::{DirEntries, EntryMeta, LINKS_UNKNOWN};
 use libduscape::snapshots::FOLDER;
+
+use crate::queue::SharedQueue;
 
 pub mod extents;
 pub mod log;
@@ -155,40 +157,6 @@ struct Job {
     live: Option<PathBuf>,
     id: u64,
     whole: bool,
-}
-
-/// Folders still to look at, and how many workers are looking at one; empty and none means done.
-struct Queue {
-    state: Mutex<(Vec<Job>, usize)>,
-    wake: Condvar,
-}
-
-impl Queue {
-    fn pop(&self) -> Option<Job> {
-        let mut state = self.state.lock().ok()?;
-        loop {
-            if let Some(job) = state.0.pop() {
-                state.1 += 1;
-                return Some(job);
-            }
-            if state.1 == 0 {
-                return None;
-            }
-            state = self.wake.wait(state).ok()?;
-        }
-    }
-
-    fn finish(&self, children: Vec<Job>, stop: bool) {
-        if let Ok(mut state) = self.state.lock() {
-            if stop {
-                state.0.clear();
-            } else {
-                state.0.extend(children);
-            }
-            state.1 -= 1;
-        }
-        self.wake.notify_all();
-    }
 }
 
 /// What the walk shares between its workers: the rules, and the folders already looked at.
@@ -309,10 +277,7 @@ pub fn gone_from_live(
         },
         seen: Mutex::new(HashMap::new()),
     };
-    let queue = Queue {
-        state: Mutex::new((start(snapshot, live_root, scope), 0)),
-        wake: Condvar::new(),
-    };
+    let queue = SharedQueue::new(start(snapshot, live_root, scope));
     let walked = Mutex::new(Walked::default());
     let (sender, receiver) = sync_channel::<DirEntries>(threads.max(1) * 4);
     ::std::thread::scope(|scope| {
@@ -320,13 +285,16 @@ pub fn gone_from_live(
             let sender = sender.clone();
             let (queue, walked, walk) = (&queue, &walked, &walk);
             scope.spawn(move || {
-                while let Some(job) = queue.pop() {
+                while let Some(job) = queue.next() {
                     let (looked, kept, children) = walk.look_at_once(&job);
                     if let Ok(mut walked) = walked.lock() {
                         walked.add(&looked);
                     }
                     let sent = kept.is_none_or(|kept| sender.send(kept).is_ok());
-                    queue.finish(children, !sent || !keep_going());
+                    if !sent || !keep_going() {
+                        queue.stop();
+                    }
+                    queue.done(children);
                 }
             });
         }

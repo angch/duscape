@@ -33,7 +33,7 @@ fn files_in_folder_percentages_sum_to_one() {
     root.add_file(Path::new("x"), 75);
     root.add_file(Path::new("y"), 25);
 
-    let files = files_in_folder(&root, 0, crate::model::SizeKind::Disk);
+    let files = files_in_folder(&root, crate::model::SizeKind::Disk);
     assert_eq!(files.len(), 2);
     let sum: f64 = files.iter().map(|f| f.percentage).sum();
     assert!((sum - 1.0).abs() < f64::EPSILON);
@@ -107,7 +107,7 @@ fn entries_larger_than_the_folder_holding_them_stay_on_the_board() {
     // 1 MB rather than 4 MB.
     root.sizes = crate::model::Sizes::new(1_000_000, 1_000_000);
 
-    let files = files_in_folder(&root, 0, crate::model::SizeKind::Disk);
+    let files = files_in_folder(&root, crate::model::SizeKind::Disk);
     let sum: f64 = files.iter().map(|file| file.percentage).sum();
     assert!(
         sum <= 1.0 + 1e-9,
@@ -396,7 +396,7 @@ fn cells(tile: &crate::tiles::Tile) -> f64 {
 
 #[test]
 fn free_space_takes_its_share_and_is_no_entry() {
-    use crate::tiles::{FREE_SPACE_NAME, UNSCANNED_NAME};
+    use crate::tiles::{Direction, FREE_SPACE_NAME, UNSCANNED_NAME};
     let (root, mut board) = volume_board();
 
     assert_eq!(board.tiles.len(), 4);
@@ -440,16 +440,16 @@ fn free_space_takes_its_share_and_is_no_entry() {
     // The selection never lands on it: from nothing, nor by moving.
     let free = board.free_tile().expect("the free space has a tile");
     board.reset_selected_index();
-    board.move_selected_right();
+    board.move_selected(Direction::Right);
     assert_ne!(board.get_selected_index(), Some(free));
     for _ in 0..8 {
-        board.move_selected_right();
+        board.move_selected(Direction::Right);
         assert_ne!(board.get_selected_index(), Some(free));
-        board.move_selected_down();
+        board.move_selected(Direction::Down);
         assert_ne!(board.get_selected_index(), Some(free));
-        board.move_selected_left();
+        board.move_selected(Direction::Left);
         assert_ne!(board.get_selected_index(), Some(free));
-        board.move_selected_up();
+        board.move_selected(Direction::Up);
         assert_ne!(board.get_selected_index(), Some(free));
     }
 

@@ -2089,3 +2089,461 @@ fn a_single_entry_is_counted_in_the_singular() {
     let (_, right) = viewer.status();
     assert!(right.starts_with("1 entry in "), "{right}");
 }
+
+/// What a relayout, a rescan or a change of folder must not carry over: every one of these
+/// ended the program, or put an entry nobody picked where a delete or a Ctrl+click takes it.
+mod carried_over {
+    use super::*;
+
+    fn with_rescans(dir: &Path) -> (Viewer, mpsc::Receiver<(u64, Outcome)>) {
+        let (mut viewer, _) = viewer_on(dir);
+        viewer.set_tree_view(true);
+        let (sender, receiver) = mpsc::channel();
+        viewer.enable_rescans(Rescanner::new(
+            options(),
+            Arc::new(AtomicBool::new(true)),
+            move |id, outcome| {
+                let _ = sender.send((id, outcome));
+            },
+        ));
+        (viewer, receiver)
+    }
+
+    fn rescan_all(viewer: &mut Viewer, rescans: &mpsc::Receiver<(u64, Outcome)>) {
+        viewer.rescan_all();
+        let (id, outcome) = rescans
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the rescan ends");
+        viewer.rescan_done(id, outcome);
+    }
+
+    fn ctrl_click(viewer: &mut Viewer, name: &str) {
+        let row = viewer
+            .rows
+            .iter()
+            .position(|row| row.path == [name])
+            .expect("a row");
+        let list = viewer.layout.list.expect("a list");
+        let y = list.y + ROW * (row as f64 + 0.5);
+        let toggle = Mods {
+            toggle: true,
+            range: false,
+        };
+        viewer.click(list.x + 60.0, y, toggle);
+    }
+
+    #[test]
+    fn deleting_all_that_is_shown_zoomed_empties_the_board() {
+        let mut viewer = viewer();
+        viewer.zoom_in();
+        viewer.mark_all();
+        let targets = viewer.targets();
+        viewer.removed(&targets, true);
+        assert!(viewer.board.tiles.is_empty() && viewer.rows.is_empty());
+        assert_eq!(viewer.board.zoom_level, 0);
+    }
+
+    #[test]
+    fn a_file_gone_from_an_open_folder_does_not_choose_the_folder() {
+        let dir = on_disk("carried_nested");
+        fs::write(dir.join("big").join("second"), vec![b'x'; 100]).expect("write");
+        let (mut viewer, rescans) = with_rescans(&dir);
+        viewer.reveal(vec!["big".into(), "inside".into()], true);
+        fs::remove_file(dir.join("big").join("inside")).expect("remove");
+        rescan_all(&mut viewer, &rescans);
+        assert_eq!(viewer.cursor, Some(vec!["big".into()]));
+        assert!(!viewer.chosen, "placed on the folder, not picked");
+        ctrl_click(&mut viewer, "tiny.txt");
+        assert_eq!(marks(&viewer), ["tiny.txt"], "the folder is not swept in");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn back_at_the_root_the_same_name_is_not_in_hand() {
+        let dir = on_disk("carried_root");
+        let within = dir.join("proj").join("small");
+        fs::create_dir_all(&within).expect("mkdir");
+        fs::create_dir_all(dir.join("small")).expect("mkdir");
+        fs::write(within.join("x"), vec![b'x'; 5000]).expect("write");
+        fs::write(dir.join("proj").join("y"), vec![b'x'; 50]).expect("write");
+        let (mut viewer, rescans) = with_rescans(&dir);
+        assert!(viewer.enter(OsStr::new("proj")));
+        viewer.reveal(vec!["small".into(), "x".into()], true);
+        fs::remove_dir_all(dir.join("proj")).expect("remove");
+        rescan_all(&mut viewer, &rescans);
+        assert_eq!(viewer.depth(), 0);
+        assert!(!viewer.chosen);
+        assert_eq!(
+            viewer.cursor,
+            Some(vec![viewer.board.listing()[0].name.clone()]),
+            "the top of the list, placed"
+        );
+        assert!(viewer.rows.iter().all(|row| row.depth == 0), "none open");
+        ctrl_click(&mut viewer, "tiny.txt");
+        assert_eq!(marks(&viewer), ["tiny.txt"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same where it is the first scan's end that lacks the folder, not a rescan.
+    #[test]
+    fn a_finished_tree_without_the_folder_shown_starts_at_its_root() {
+        let mut viewer = viewer();
+        assert!(viewer.enter(OsStr::new("big")));
+        viewer.zooms = vec![3];
+        viewer.select_row(vec!["inside".into()], true);
+        let root = Path::new(ROOT);
+        let mut tree = FileTree::new(Folder::new(root), root);
+        tree.add_entry(meta(10, false), &root.join("inside"));
+        tree.add_entry(meta(20, false), &root.join("other"));
+        viewer.finish_scan(tree);
+        assert!(viewer.zooms.is_empty() && !viewer.chosen);
+        assert_eq!(viewer.cursor, Some(vec!["other".into()]));
+    }
+
+    fn peek_at(viewer: &mut Viewer, name: &str) {
+        let (x, y) = center_of(viewer, name);
+        viewer.hover_at(x, y);
+        ::std::thread::sleep(PEEK + Duration::from_millis(10));
+        assert!(viewer.peek_tick());
+        assert_eq!(viewer.shown().expect("shown").0, [name]);
+    }
+
+    #[test]
+    fn the_details_leave_with_the_folder() {
+        let mut viewer = viewer();
+        peek_at(&mut viewer, "medium.txt");
+        assert!(viewer.enter(OsStr::new("big")));
+        assert_eq!(viewer.shown().expect("shown").0, ["a"]);
+        assert!(viewer.go_up());
+        assert_eq!(viewer.shown().expect("shown").0, ["big"]);
+    }
+
+    #[test]
+    fn the_details_follow_the_arrows_in_the_treemap() {
+        let mut viewer = viewer();
+        peek_at(&mut viewer, "medium.txt");
+        viewer.focus = Focus::Treemap;
+        viewer.arrow(Direction::Right, false);
+        assert_eq!(
+            viewer.shown().map(|(path, _)| path),
+            viewer.cursor.as_deref()
+        );
+        assert!(viewer.peek.is_none());
+    }
+
+    #[test]
+    fn the_details_leave_with_the_file() {
+        let mut viewer = viewer();
+        peek_at(&mut viewer, "medium.txt");
+        viewer.tree.remove_path(&["medium.txt".into()]);
+        viewer.refresh_steady();
+        assert_eq!(viewer.shown().expect("shown").0, ["big"]);
+    }
+
+    /// The entry the pointer rests on is what the list says it is: found without listing the
+    /// folder, its share is of the same whole, shared blocks and empty folders too.
+    #[test]
+    fn the_entry_under_the_pointer_is_the_lists() {
+        let root = Path::new(ROOT);
+        let mut tree = FileTree::new(Folder::new(root), root);
+        let linked = libduscape::EntryMeta {
+            inode: 7,
+            links: 2,
+            ..meta(500, false)
+        };
+        for (path, entry) in [
+            ("a", linked),
+            ("b", linked),
+            ("c", meta(30, false)),
+            ("d", meta(0, true)),
+            ("d/empty", meta(0, false)),
+            ("d/none", meta(0, false)),
+        ] {
+            tree.add_entry(entry, &root.join(path));
+        }
+        let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
+        viewer.set_tree_view(true);
+        viewer.resize(1200.0, 800.0);
+        viewer.finish_scan(tree);
+        viewer.reveal(vec!["d".into(), "none".into()], true);
+        assert_eq!(viewer.rows.len(), 6);
+        for row in &viewer.rows {
+            assert_eq!(viewer.entry_at(&row.path).as_ref(), Some(&row.entry));
+        }
+        assert_eq!(viewer.entry_at(&["a".into(), "x".into()]), None);
+        assert_eq!(viewer.entry_at(&["gone".into()]), None);
+    }
+
+    /// The second pass puts the rest of a large folder's tiles among the ones there were, before
+    /// the next folder's: the tile under a pointer that has not moved is still the one pointed
+    /// at, not whatever took its number.
+    #[test]
+    fn the_second_pass_keeps_the_tile_pointed_at() {
+        let root = Path::new(ROOT);
+        let mut tree = FileTree::new(Folder::new(root), root);
+        for index in 0..3 * FIRST_PASS_ROOM {
+            tree.add_entry(meta(100, false), &root.join(format!("many/{index}")));
+        }
+        for index in 0..5 {
+            tree.add_entry(meta(1000, false), &root.join(format!("few/{index}")));
+        }
+        let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
+        viewer.set_tree_view(true);
+        viewer.set_pixel_scale(1.0);
+        viewer.resize(1600.0, 1000.0);
+        viewer.finish_scan(tree);
+        let started = Instant::now();
+        let time_enough = started + Duration::from_secs(3600);
+        assert!(!viewer.lay_nesting(false, Some(time_enough), started));
+        viewer.second_pass_owed = true;
+        let last = viewer.nested.len() - 1;
+        let pointed_at = viewer.nested_path(last);
+        assert_eq!(pointed_at[0], "few");
+        viewer.hover_nested = Some(last);
+        viewer.finish_second_pass();
+        let hovered = viewer.hover_nested.expect("still pointed at");
+        assert_ne!(hovered, last, "the tiles before it are more");
+        assert_eq!(viewer.nested_path(hovered), pointed_at);
+    }
+}
+
+/// The rule a delete's safety rests on, as a state machine (docs/verification.md): whatever the
+/// window is put through, what is in hand as *chosen* is an entry the user picked, and what is
+/// marked is what the user marked. Sizes, trees, folders and zooms change under both.
+mod properties {
+    use ::proptest::prelude::*;
+    use ::std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Files at three depths, the same names at each, so that a name carried from one folder to
+    /// another finds something there.
+    const FILES: [&str; 10] = [
+        "a/a/a", "a/a/b", "a/b", "a/c/a", "b/a", "b/b/a", "b/b/c", "c", "d", "e/a",
+    ];
+
+    /// What the user does with the entry it lands on, and what happens without them.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Click(usize, bool, bool),
+        Tile(usize, bool, bool),
+        Context(usize),
+        Arrow(Direction, bool),
+        Jump(Jump, bool),
+        Expand(usize),
+        MarkAll,
+        SwitchPanel,
+        // From here on nothing is picked.
+        Enter(usize),
+        Up,
+        Zoom(i8),
+        OtherSize,
+        Resize(u16, u16),
+        Rest(usize),
+        /// Another tree, of the files with a size and those sizes: a scan's end, a rescan's.
+        Tree(Vec<Option<u64>>),
+        Delete,
+    }
+
+    fn files() -> impl Strategy<Value = Vec<Option<u64>>> {
+        let size =
+            prop_oneof![1 => Just(None), 1 => Just(Some(0)), 6 => (1u64..5_000).prop_map(Some)];
+        prop::collection::vec(size, FILES.len())
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let arrow = prop::sample::select(vec![
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ]);
+        let jump = prop::sample::select(vec![Jump::PageUp, Jump::PageDown, Jump::Home, Jump::End]);
+        prop_oneof![
+            4 => (0usize..20, any::<bool>(), any::<bool>()).prop_map(|(at, t, r)| Step::Click(at, t, r)),
+            3 => (0usize..20, any::<bool>(), any::<bool>()).prop_map(|(at, t, r)| Step::Tile(at, t, r)),
+            1 => (0usize..20).prop_map(Step::Context),
+            4 => (arrow, any::<bool>()).prop_map(|(to, extend)| Step::Arrow(to, extend)),
+            1 => (jump, any::<bool>()).prop_map(|(to, extend)| Step::Jump(to, extend)),
+            2 => (0usize..20).prop_map(Step::Expand),
+            1 => Just(Step::MarkAll),
+            1 => Just(Step::SwitchPanel),
+            3 => (0usize..20).prop_map(Step::Enter),
+            2 => Just(Step::Up),
+            2 => (-1i8..2).prop_map(Step::Zoom),
+            2 => Just(Step::OtherSize),
+            1 => (200u16..1600, 200u16..1000).prop_map(|(w, h)| Step::Resize(w, h)),
+            1 => (0usize..20).prop_map(Step::Rest),
+            4 => files().prop_map(Step::Tree),
+            2 => Just(Step::Delete),
+        ]
+    }
+
+    fn tree_of(sizes: &[Option<u64>]) -> FileTree {
+        let root = Path::new(ROOT);
+        let mut tree = FileTree::new(Folder::new(root), root);
+        for (index, (path, size)) in FILES.iter().zip(sizes).enumerate() {
+            if let Some(size) = size {
+                // The two sizes rank the files differently.
+                let apparent = size * (index as u64 % 4) + 1;
+                let entry = EntryMeta {
+                    apparent,
+                    ..meta(*size, false)
+                };
+                tree.add_entry(entry, &root.join(path));
+            }
+        }
+        tree
+    }
+
+    /// Do `step`; whether it was the user picking or marking.
+    fn take(viewer: &mut Viewer, step: &Step) -> bool {
+        let rows = viewer.rows.len().max(1);
+        match step {
+            Step::Click(at, toggle, range) => {
+                viewer.list_top = 0;
+                if let Some(list) = viewer.layout.list {
+                    let y = list.y + ROW * ((at % rows) as f64 + 0.5);
+                    let mods = Mods {
+                        toggle: *toggle,
+                        range: *range,
+                    };
+                    viewer.click(list.x + list.w - 5.0, y, mods);
+                }
+            }
+            Step::Tile(at, toggle, range) => {
+                if let Some((x, y)) = centre_of_tile(viewer, *at) {
+                    let mods = Mods {
+                        toggle: *toggle,
+                        range: *range,
+                    };
+                    viewer.click(x, y, mods);
+                }
+            }
+            Step::Context(at) => {
+                if let Some((x, y)) = centre_of_tile(viewer, *at) {
+                    viewer.context_click(x, y);
+                }
+            }
+            Step::Arrow(to, extend) => viewer.arrow(*to, *extend),
+            Step::Jump(to, extend) => viewer.jump(*to, *extend),
+            Step::Expand(at) => viewer.toggle_row(at % rows),
+            Step::MarkAll => viewer.mark_all(),
+            Step::SwitchPanel => viewer.toggle_focus(),
+            _ => {
+                happen(viewer, step);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The steps that pick nothing.
+    fn happen(viewer: &mut Viewer, step: &Step) {
+        match step {
+            Step::Enter(at) => {
+                let listing = viewer.board.listing();
+                if !listing.is_empty() {
+                    let name = listing[at % listing.len()].name.clone();
+                    viewer.enter(&name);
+                }
+            }
+            Step::Up => {
+                viewer.go_up();
+            }
+            Step::Zoom(by) => match by {
+                -1 => viewer.zoom_out(),
+                0 => viewer.reset_zoom(),
+                _ => viewer.zoom_in(),
+            },
+            Step::OtherSize => viewer.toggle_size(),
+            Step::Resize(width, height) => viewer.resize(f64::from(*width), f64::from(*height)),
+            Step::Rest(at) => {
+                if let Some((x, y)) = centre_of_tile(viewer, *at) {
+                    viewer.hover_at(x, y);
+                    if let Some((_, since)) = &mut viewer.hover_target {
+                        *since -= PEEK;
+                    }
+                    viewer.peek_tick();
+                }
+            }
+            Step::Tree(sizes) => viewer.finish_scan(tree_of(sizes)),
+            Step::Delete => {
+                let targets = viewer.targets();
+                viewer.removed(&targets, true);
+            }
+            _ => unreachable!("the user's own"),
+        }
+    }
+
+    fn centre_of_tile(viewer: &Viewer, at: usize) -> Option<(f64, f64)> {
+        let tiles = &viewer.board.tiles;
+        let tile = tiles.get(at % tiles.len().max(1))?;
+        let rect = viewer
+            .layout
+            .cells_to_rect(tile.x, tile.y, tile.width, tile.height);
+        Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0))
+    }
+
+    /// Everything that must hold at rest, whatever led there.
+    fn check_state(viewer: &Viewer) -> Result<(), TestCaseError> {
+        let folder = viewer.tree.get_current_folder();
+        let first = viewer.cursor.as_ref().map(|path| path[0].clone());
+        prop_assert_eq!(&viewer.selected, &first, "one entry in hand");
+        prop_assert!(viewer.cursor.is_none() || viewer.cursor_row().is_some());
+        prop_assert!(!viewer.chosen || viewer.cursor.is_some());
+        let selected = viewer.board.currently_selected().map(|tile| &tile.name);
+        let has_tile = viewer
+            .board
+            .tiles
+            .iter()
+            .any(|tile| Some(&tile.name) == first.as_ref());
+        prop_assert_eq!(selected, first.as_ref().filter(|_| has_tile));
+        if let Some((path, _)) = viewer.shown() {
+            prop_assert!(folder.path(path).is_some(), "{path:?} shown and gone");
+        }
+        for path in viewer.marked.iter() {
+            prop_assert!(viewer.rows.iter().any(|row| &row.path == path));
+        }
+        let entries = viewer.board.listing().len();
+        prop_assert!(viewer.board.zoom_level < entries.max(1));
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(150))]
+        #[test]
+        fn only_what_the_user_picked_is_chosen_or_marked(
+            sizes in files(),
+            steps in prop::collection::vec(step(), 1..40),
+        ) {
+            let mut viewer = Viewer::new(Path::new(ROOT), SizeKind::Disk, 1);
+            viewer.set_tree_view(true);
+            viewer.resize(1200.0, 800.0);
+            viewer.finish_scan(tree_of(&sizes));
+            check_state(&viewer)?;
+            for step in &steps {
+                let in_hand = |viewer: &Viewer| {
+                    let cursor = viewer.cursor.as_ref().filter(|_| viewer.chosen)?;
+                    Some(viewer.row_path(cursor))
+                };
+                let marked = |viewer: &Viewer| -> BTreeSet<PathBuf> {
+                    viewer.marked.iter().map(|path| viewer.row_path(path)).collect()
+                };
+                let before = (in_hand(&viewer), marked(&viewer));
+                let picked = take(&mut viewer, step);
+                check_state(&viewer)?;
+                if !picked {
+                    let chosen = in_hand(&viewer);
+                    prop_assert!(chosen.is_none() || chosen == before.0, "{chosen:?} chosen by {step:?}");
+                    prop_assert!(marked(&viewer).is_subset(&before.1), "marked by {step:?}");
+                } else if let Step::Click(_, true, false) | Step::Tile(_, true, false) = step {
+                    // A Ctrl+click takes in the one clicked and the one that was chosen, no more.
+                    let new = marked(&viewer).difference(&before.1).count();
+                    let swept = usize::from(before.0.is_some());
+                    prop_assert!(new <= 1 + swept, "{new} marked by a Ctrl+click");
+                }
+            }
+        }
+    }
+}

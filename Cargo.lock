@@ -491,9 +491,11 @@ dependencies = [
 name = "duscape-viewer"
 version = "0.3.0-rc.8"
 dependencies = [
+ "clap",
  "duscape-scan",
  "image",
  "libduscape",
+ "proptest",
  "shuttle",
 ]
 
@@ -501,7 +503,6 @@ dependencies = [
 name = "duscape-windows"
 version = "0.3.0-rc.8"
 dependencies = [
- "clap",
  "duscape-scan",
  "duscape-viewer",
  "image",
@@ -762,6 +763,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "libduscape"
 version = "0.3.0-rc.8"
 dependencies = [
+ "clap",
  "flate2",
  "image",
  "libc",

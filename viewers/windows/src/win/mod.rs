@@ -18,23 +18,20 @@ use ::std::ffi::{OsString, c_void};
 use ::std::os::windows::ffi::OsStringExt;
 use ::std::path::{Path, PathBuf};
 use ::std::ptr::{null, null_mut};
-use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicBool, Ordering};
 use ::std::time::Instant;
 
-use clap::Parser;
-use duscape_scan::rescan::{Outcome, Rescanner};
-use duscape_viewer::chooser::{Chooser, Target};
-use duscape_viewer::deleting::{self, DeletionLayout, Ended, REDRAW_EVERY};
+use duscape_viewer::chooser::{Answer, Chooser, Target};
+use duscape_viewer::cli::Opt;
+use duscape_viewer::deleting::{self, Ended, REDRAW_EVERY};
+use duscape_viewer::input::{Asked, Key, Pressed};
 use duscape_viewer::menu::{Action, Entry, Platform};
 use duscape_viewer::passes::{Paints, paint_times, trace};
-use duscape_viewer::scan;
-use duscape_viewer::state::{
-    Direction, Hit, IDLE, Jump, Mods, Preview, ROW, Rect, Viewer, drop_later,
-};
+use duscape_viewer::scan::{self, Report};
+use duscape_viewer::state::{IDLE, Mods, Preview, ROW, Rect, Viewer, part_at};
 use libduscape::model::SizeKind;
 use libduscape::preview::{Reader, Ready};
-use libduscape::{DirSummary, FileTree, ScanOptions};
+use libduscape::{DirSummary, ScanOptions};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -65,7 +62,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
-use crate::cli::Opt;
 use crate::elevate;
 use crate::preview::{Picture, PreviewRequest, prepare_picture};
 
@@ -92,9 +88,6 @@ const DELETE_TIMER: usize = 5;
 /// here rather than taking in another `windows-sys` feature for two numbers.
 const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
-/// How many rows one notch of the wheel scrolls the list.
-const WHEEL_ROWS: isize = 3;
-
 /// For the start-up timeline under `DUSCAPE_PAINT_TIMES` (`passes::trace`): whether the first
 /// paint, and the first batch of the live outline, have been noted.
 static FIRST_PAINT: AtomicBool = AtomicBool::new(false);
@@ -102,14 +95,10 @@ static FIRST_BATCH: AtomicBool = AtomicBool::new(false);
 
 /// What a thread off the window's reports.
 enum AppMsg {
-    /// More of the live outline, from the scan numbered first (`Window::scans`).
-    Summaries(u64, Vec<DirSummary>),
-    /// The finished tree, from the scan numbered.
-    Scanned(u64, Box<FileTree>),
-    /// A rescan's outcome: the scan it belongs to, then the rescan's own id.
-    Rescanned(u64, u64, Outcome),
-    /// A preview decoded: the scan it was asked under, then the request's generation.
-    Preview(u64, u64, Ready<Picture>),
+    /// From the scan of this number, or a rescan of what it found.
+    Scan(u64, Report),
+    /// A preview decoded, for the request of this generation.
+    Preview(u64, Ready<Picture>),
     /// A delete has ended: the scan it was started under, the delete's id, how each entry went.
     Deleted(u64, u64, Vec<Ended>),
 }
@@ -131,11 +120,6 @@ struct Window {
     viewer: Viewer,
     options: ScanOptions,
     reader: Option<Reader<PreviewRequest>>,
-    /// Cleared when the window closes, or another folder is scanned, which stops the scan
-    /// and any rescan.
-    running: Arc<AtomicBool>,
-    /// Counts scans: what one that has been replaced still reports is dropped by its number.
-    scans: u64,
     /// Pixels per point: the screen's DPI over 96.
     scale: f64,
     /// The decoded picture behind `viewer.preview`, when that is a picture.
@@ -230,14 +214,7 @@ impl Window {
         if !matches!(self.viewer.preview, Preview::Picture(_)) {
             self.picture = None;
         }
-        set_title(
-            hwnd,
-            &format!(
-                "{} — {} — duscape",
-                self.viewer.title(),
-                self.viewer.subtitle()
-            ),
-        );
+        set_title(hwnd, &self.viewer.window_title());
         if self.viewer.message_left().is_some() {
             // SAFETY: a timer on our own window, killed once the message is down.
             unsafe { SetTimer(hwnd, FLASH_TIMER, 250, None) };
@@ -247,58 +224,18 @@ impl Window {
 
     fn on_app_message(&mut self, hwnd: HWND, message: AppMsg) {
         match message {
-            // Into the tree now, on screen at once if the last relayout was a frame ago, else
-            // when the frame is up: a burst of batches costs one relayout a frame, not one each.
-            AppMsg::Summaries(scan_id, summaries) => {
-                if scan_id != self.viewer.scan_id {
-                    return;
+            AppMsg::Scan(scan_id, report) => match self.viewer.current(scan_id, report) {
+                Some(Report::Batch(summaries)) => return self.on_batch(hwnd, summaries),
+                Some(Report::Done(tree)) => {
+                    self.outline_caught_up(hwnd);
+                    trace("finished tree");
+                    self.viewer.finish_scan(*tree);
+                    trace("finished tree laid out");
                 }
-                if !FIRST_BATCH.swap(true, Ordering::Relaxed) {
-                    trace(&format!(
-                        "first outline batch, {} summaries",
-                        summaries.len()
-                    ));
-                }
-                self.viewer.absorb_summaries(summaries);
-                // Batches come every few milliseconds on a warm walk, and `WM_TIMER` only once
-                // the queue is empty, on the timer's 15.6 ms ticks: so the batch that finds the
-                // frame up lays the view out itself, and the timer is for the last of a burst.
-                let since = self.outline_laid_out.elapsed();
-                if since >= scan::FRAME {
-                    return self.lay_out_outline(hwnd);
-                }
-                if !self.outline_behind {
-                    self.outline_behind = true;
-                    let left = scan::FRAME.saturating_sub(since).as_millis();
-                    let left = u32::try_from(left).unwrap_or(1).max(1);
-                    // SAFETY: our own timer on our own window.
-                    unsafe { SetTimer(hwnd, OUTLINE_TIMER, left, None) };
-                }
-                return;
-            }
-            AppMsg::Scanned(scan_id, tree) => {
-                if scan_id != self.viewer.scan_id {
-                    drop_later(tree);
-                    return;
-                }
-                self.outline_caught_up(hwnd);
-                trace("finished tree");
-                self.viewer.finish_scan(*tree);
-                trace("finished tree laid out");
-            }
-            AppMsg::Rescanned(scan_id, id, outcome) => {
-                if scan_id != self.viewer.scan_id {
-                    if let Outcome::Scanned(tree, ..) = outcome {
-                        drop_later(tree);
-                    }
-                    return;
-                }
-                self.viewer.rescan_done(id, outcome);
-            }
-            AppMsg::Preview(scan_id, generation, ready) => {
-                if scan_id != self.viewer.scan_id {
-                    return;
-                }
+                Some(Report::Rescanned(id, outcome)) => self.viewer.rescan_done(id, outcome),
+                None => return,
+            },
+            AppMsg::Preview(generation, ready) => {
                 let (preview, picture) = match ready {
                     Ready::Info(info) => (Preview::Info(info), None),
                     Ready::Text(lines) => (Preview::Text(lines), None),
@@ -330,31 +267,49 @@ impl Window {
         self.changed(hwnd);
     }
 
+    /// A batch of the outline: into the tree now, on screen at once if the last relayout was a
+    /// frame ago, else when the frame is up. A burst costs one relayout a frame, not one each.
+    fn on_batch(&mut self, hwnd: HWND, summaries: Vec<DirSummary>) {
+        if !FIRST_BATCH.swap(true, Ordering::Relaxed) {
+            trace(&format!(
+                "first outline batch, {} summaries",
+                summaries.len()
+            ));
+        }
+        self.viewer.absorb_summaries(summaries);
+        // Batches come every few milliseconds on a warm walk, and `WM_TIMER` only once the queue
+        // is empty, on the timer's 15.6 ms ticks: so the batch that finds the frame up lays the
+        // view out itself, and the timer is for the last of a burst.
+        let since = self.outline_laid_out.elapsed();
+        if since >= scan::FRAME {
+            return self.lay_out_outline(hwnd);
+        }
+        if !self.outline_behind {
+            self.outline_behind = true;
+            let left = scan::FRAME.saturating_sub(since).as_millis();
+            let left = u32::try_from(left).unwrap_or(1).max(1);
+            // SAFETY: our own timer on our own window.
+            unsafe { SetTimer(hwnd, OUTLINE_TIMER, left, None) };
+        }
+    }
+
     /// Input while a delete runs: Escape or the box's Cancel stops it, and nothing else is
     /// taken — the tree still holds what is going. Whether `msg` was input, and so handled.
     fn deleting_input(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         let cancel = match msg {
-            WM_KEYDOWN => wparam as u16 == VK_ESCAPE,
-            WM_LBUTTONDOWN => {
-                let (x, y) = (
-                    self.points(low_word(lparam)),
-                    self.points(high_word(lparam)),
-                );
-                let shown = self
-                    .viewer
-                    .deleting()
-                    .is_some_and(duscape_viewer::deleting::Deletion::shown);
-                shown
-                    && DeletionLayout::new(self.viewer.layout.bounds)
-                        .cancel
-                        .contains(x, y)
+            WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
+                self.viewer.cancel_delete();
+                true
             }
-            WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_XBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEMOVE
-            | WM_CHAR => false,
+            WM_LBUTTONDOWN => self.viewer.press_while_deleting(
+                self.points(low_word(lparam)),
+                self.points(high_word(lparam)),
+            ),
+            WM_KEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_XBUTTONUP | WM_MOUSEWHEEL
+            | WM_MOUSEMOVE | WM_CHAR => false,
             _ => return false,
         };
         if cancel {
-            self.viewer.cancel_delete();
             invalidate(hwnd);
         }
         true
@@ -385,66 +340,38 @@ impl Window {
         }
     }
 
-    fn on_key(&mut self, hwnd: HWND, key: u16) {
+    fn on_key(&mut self, hwnd: HWND, code: u16) {
+        let shift = key_down(VK_SHIFT);
+        let ctrl = key_down(VK_CONTROL);
+        let Some(key) = shared_key(code, shift, ctrl) else {
+            return;
+        };
         if self.chooser.is_some() {
             return self.chooser_key(hwnd, key);
         }
-        let shift = key_down(VK_SHIFT);
-        let ctrl = key_down(VK_CONTROL);
-        match key {
-            VK_UP => self.viewer.arrow(Direction::Up, shift),
-            VK_DOWN => self.viewer.arrow(Direction::Down, shift),
-            VK_LEFT => self.viewer.arrow(Direction::Left, shift),
-            VK_RIGHT => self.viewer.arrow(Direction::Right, shift),
-            VK_PRIOR => self.viewer.jump(Jump::PageUp, shift),
-            VK_NEXT => self.viewer.jump(Jump::PageDown, shift),
-            VK_HOME => self.viewer.jump(Jump::Home, shift),
-            VK_END => self.viewer.jump(Jump::End, shift),
-            VK_TAB => self.viewer.toggle_focus(),
-            VK_RETURN => {
-                self.viewer.enter_selected();
-            }
-            VK_ESCAPE | VK_BACK => {
-                self.viewer.go_up();
-            }
-            VK_DELETE => self.delete(hwnd),
-            VK_F5 if shift => self.viewer.rescan_all(),
-            VK_F5 => self.viewer.rescan_selected(),
-            // Ctrl+C copies the relative path, Ctrl+Shift+C the absolute one; Ctrl+A marks all.
-            0x43 if ctrl => {
-                self.viewer.copy_paths(shift);
-            }
-            0x41 if ctrl => self.viewer.mark_all(),
-            _ => return,
-        }
-        self.changed(hwnd);
+        self.key(hwnd, key, shift, ctrl);
     }
 
     /// Keys that are characters, as the keyboard layout makes them.
     fn on_char(&mut self, hwnd: HWND, character: u16) {
-        if self.chooser.is_some() {
-            return;
+        if self.chooser.is_none()
+            && let Some(ch) = char::from_u32(u32::from(character))
+        {
+            self.key(hwnd, Key::Char(ch), false, false);
         }
-        match char::from_u32(u32::from(character)) {
-            Some('+' | '=') => self.viewer.zoom_in(),
-            Some('-') => self.viewer.zoom_out(),
-            Some('0') => self.viewer.reset_zoom(),
-            Some('a') => self.viewer.toggle_size(),
-            Some('r') => self.viewer.rescan_selected(),
-            Some('R') => self.viewer.rescan_all(),
-            Some('s' | 'S') => self.viewer.toggle_sidebar(),
-            Some('d') => self.delete(hwnd),
-            _ => return,
-        }
-        self.changed(hwnd);
     }
 
-    /// The breadcrumb under a point, as the depth it leads up to.
-    fn crumb_at(&self, x: f64, y: f64) -> Option<usize> {
-        self.crumbs
-            .iter()
-            .find(|(rect, _)| rect.contains(x, y))
-            .map(|&(_, depth)| depth)
+    fn key(&mut self, hwnd: HWND, key: Key, shift: bool, ctrl: bool) {
+        match self.viewer.key(key, shift, ctrl) {
+            Asked::Done => {}
+            Asked::CopyPaths { absolute } => {
+                self.viewer.copy_paths(absolute);
+            }
+            // For good either way: there is no Recycle Bin here yet.
+            Asked::Remove { .. } => self.delete(hwnd),
+            Asked::NotAKey => return,
+        }
+        self.changed(hwnd);
     }
 
     /// A left click, `keys` being the message's `MK_` flags: the modifiers as they were when
@@ -455,49 +382,17 @@ impl Window {
             toggle: keys & MK_CONTROL != 0,
             range: keys & MK_SHIFT != 0,
         };
-        // A second click with Ctrl or Shift held is another mark, not an Enter: Windows makes
-        // it a double click whenever it lands where the first did, and taken as one it cleared
-        // the marks and opened the entry.
-        let (second, double) = (double, double && mods == Mods::default());
         if self.chooser.is_some() {
-            if let Some(index) = self.crumb_at(x, y) {
+            if let Some(index) = part_at(&self.crumbs, x, y) {
                 self.choose_row(hwnd, index);
             }
             return;
         }
-        if self.viewer.layout.chooser_button.contains(x, y) {
-            return self.open_chooser(hwnd);
+        match self.viewer.press(x, y, mods, double, &self.crumbs) {
+            Pressed::OpenChooser => self.open_chooser(hwnd),
+            Pressed::Done | Pressed::File => self.changed(hwnd),
+            Pressed::Nothing => {}
         }
-        if self.viewer.free_toggle().is_some() && self.viewer.layout.free_toggle.contains(x, y) {
-            self.viewer.toggle_free_space();
-            return self.changed(hwnd);
-        }
-        if let Some(depth) = self.crumb_at(x, y) {
-            self.viewer.go_to_depth(depth);
-            return self.changed(hwnd);
-        }
-        // A folder row's expander opens it in place; a double click there is one click,
-        // modifiers or not (the second click toggled it shut again).
-        if let Hit::Expander(index) = self.viewer.hit(x, y) {
-            if !second {
-                self.viewer.toggle_row(index);
-            }
-            return self.changed(hwnd);
-        }
-        if double {
-            if self.viewer.click(x, y, Mods::default()).is_some() {
-                self.viewer.enter_selected();
-            }
-        } else {
-            if self.viewer.click(x, y, mods).is_none() {
-                if !matches!(self.viewer.hit(x, y), Hit::SmallFiles) {
-                    return;
-                }
-                self.viewer
-                    .say("The entries too small for a tile are all in the list");
-            }
-        }
-        self.changed(hwnd);
     }
 
     /// Right-click: the entry under the pointer comes into hand — unless it is one of several
@@ -507,9 +402,10 @@ impl Window {
             return;
         }
         let (px, py) = (self.points(x), self.points(y));
-        if self.viewer.context_click(px, py) {
-            self.changed(hwnd);
+        if !self.viewer.context_click(px, py) {
+            return;
         }
+        self.changed(hwnd);
         let entries = self.viewer.context_menu(&PLATFORM);
         if entries.is_empty() {
             return;
@@ -609,18 +505,7 @@ impl Window {
             return;
         }
         let (x, y) = (self.points(x), self.points(y));
-        let layout = self.viewer.layout;
-        if layout.list.is_some_and(|list| list.contains(x, y)) {
-            let rows = if delta > 0 { -WHEEL_ROWS } else { WHEEL_ROWS };
-            self.viewer.scroll_list(rows);
-            self.viewer.hover_at(x, y);
-            invalidate(hwnd);
-        } else if layout.treemap.contains(x, y) {
-            if delta > 0 {
-                self.viewer.zoom_in();
-            } else {
-                self.viewer.zoom_out();
-            }
+        if self.viewer.wheel(delta > 0, x, y) {
             self.changed(hwnd);
         }
     }
@@ -640,29 +525,22 @@ impl Window {
         self.arm_peek(hwnd);
     }
 
-    /// The chooser's keys: up and down, Enter to scan, Escape back to the scan it was opened
-    /// over — or, opened with no folder, to close the window.
-    fn chooser_key(&mut self, hwnd: HWND, key: u16) {
+    /// The chooser's keys.
+    fn chooser_key(&mut self, hwnd: HWND, key: Key) {
         let bounds = self.viewer.layout.bounds;
         let Some(chooser) = &mut self.chooser else {
             return;
         };
-        let cancellable = chooser.cancellable();
-        match key {
-            VK_UP => chooser.arrow(false, bounds),
-            VK_DOWN => chooser.arrow(true, bounds),
-            VK_RETURN => {
-                let cursor = chooser.cursor;
-                return self.choose_row(hwnd, cursor);
-            }
-            VK_ESCAPE if cancellable => return self.close_chooser(hwnd),
+        match chooser.key(key, bounds) {
+            Answer::Moved => invalidate(hwnd),
+            Answer::Row(row) => self.choose_row(hwnd, row),
+            Answer::Cancel => self.close_chooser(hwnd),
             // SAFETY: our own window.
-            VK_ESCAPE => unsafe {
+            Answer::Close => unsafe {
                 DestroyWindow(hwnd);
             },
-            _ => return,
+            Answer::NotAKey => {}
         }
-        invalidate(hwnd);
     }
 
     /// The path bar's button: the chooser over the scan, with a way back to it.
@@ -693,45 +571,28 @@ impl Window {
             Some(Target::Cancel) => return self.close_chooser(hwnd),
             None => return,
         };
-        self.scan_chosen(hwnd, root);
+        self.scan_chosen(hwnd, &root);
     }
 
     /// Scan `root`, chosen in the window: as `run_with` would have with it on the command
     /// line — a whole local volume asks to run as administrator, and if that process starts
     /// this window closes.
-    fn scan_chosen(&mut self, hwnd: HWND, root: PathBuf) {
-        let root = root.canonicalize().unwrap_or(root);
-        if !root.is_dir() {
-            message(
-                hwnd,
-                &format!("Not a folder: {}", libduscape::format::shown_path(&root)),
-                MB_OK | MB_ICONERROR,
-            );
+    fn scan_chosen(&mut self, hwnd: HWND, root: &Path) {
+        let Some(root) = resolve(hwnd, root) else {
             return;
-        }
-        let (handed, notice) = handed_to_elevated(false, self.no_elevate, &root);
+        };
+        let (handed, notice) = handed_to_elevated(self.options, self.no_elevate, &root);
         if handed {
             // SAFETY: our own window; the elevated process has the scan.
             unsafe { DestroyWindow(hwnd) };
             return;
         }
-        // The scan shown so far stops, with its rescans; what either still reports is
-        // dropped by its number. The size shown and the side panel carry over.
-        let (shown, sidebar) = (self.viewer.tree.shown, self.viewer.sidebar);
-        self.running.store(false, Ordering::Release);
-        self.running = Arc::new(AtomicBool::new(true));
-        self.scans += 1;
-        self.viewer.cancel_rescans();
-        let mut viewer = fresh_viewer(&root, shown, self.scale, self.scans);
-        viewer.sidebar = sidebar;
-        if let Some(notice) = notice {
-            viewer.say(notice);
-        }
-        let old = ::std::mem::replace(&mut self.viewer, viewer);
-        drop_later(::std::mem::ManuallyDrop::into_inner(old.tree));
         self.picture = None;
         self.chooser = None;
-        self.start(hwnd, root);
+        self.start(hwnd, &root);
+        if let Some(notice) = notice {
+            self.viewer.say(notice);
+        }
         self.on_size(hwnd);
     }
 
@@ -746,18 +607,14 @@ impl Window {
 
     /// Delete what is marked, or the entry in hand, once the user has said yes.
     fn delete(&mut self, hwnd: HWND) {
-        if self.viewer.scanning {
-            self.viewer.say("Deleting waits for the scan to finish");
-            return;
-        }
-        let files = self.viewer.targets();
-        if files.is_empty() {
-            return;
-        }
-        if let Some(refusal) = Viewer::refusal(&files) {
-            message(hwnd, &refusal, MB_OK | MB_ICONERROR);
-            return;
-        }
+        let files = match self.viewer.removable() {
+            Ok(files) if files.is_empty() => return,
+            Ok(files) => files,
+            Err(refusal) => {
+                message(hwnd, &refusal, MB_OK | MB_ICONERROR);
+                return;
+            }
+        };
         if message(
             hwnd,
             &Viewer::delete_prompt(&files),
@@ -784,32 +641,45 @@ impl Window {
         }
     }
 
-    /// Start the scan, the preview thread and rescans, reporting to `hwnd`.
-    fn start(&mut self, hwnd: HWND, root: PathBuf) {
+    /// Scan `root`, reporting to `hwnd`.
+    fn start(&mut self, hwnd: HWND, root: &Path) {
         let window = hwnd as usize;
-        let scan_id = self.scans;
-        self.reader = Some(Reader::spawn(prepare_picture, move |generation, ready| {
-            post(window, AppMsg::Preview(scan_id, generation, ready));
-        }));
-        self.viewer.enable_rescans(Rescanner::new(
-            self.options,
-            Arc::clone(&self.running),
-            move |id, outcome| post(window, AppMsg::Rescanned(scan_id, id, outcome)),
-        ));
-        self.viewer.set_clipboard(libduscape::clipboard::copy);
-        scan::spawn(
-            root,
-            self.options,
-            Arc::clone(&self.running),
-            self.viewer.scan_focus(),
-            move |batch| post(window, AppMsg::Summaries(scan_id, batch)),
-            move |tree| {
-                if let Some(tree) = tree {
-                    post(window, AppMsg::Scanned(scan_id, Box::new(tree)));
-                }
-            },
-        );
+        self.viewer
+            .scan(root, self.options, move |scan_id, report| {
+                post(window, AppMsg::Scan(scan_id, report));
+            });
     }
+}
+
+/// The shared key a virtual key code is, if it is one that types no character — or one held with
+/// Ctrl, whose `WM_CHAR` is a control code. The rest come as `WM_CHAR`.
+fn shared_key(code: u16, shift: bool, ctrl: bool) -> Option<Key> {
+    Some(match code {
+        VK_UP => Key::Up,
+        VK_DOWN => Key::Down,
+        VK_LEFT => Key::Left,
+        VK_RIGHT => Key::Right,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_TAB => Key::Tab,
+        VK_RETURN => Key::Enter,
+        VK_ESCAPE => Key::Escape,
+        VK_BACK => Key::Backspace,
+        VK_DELETE => Key::Delete,
+        VK_F5 => Key::F5,
+        // A letter's code is its capital.
+        0x41..=0x5A if ctrl => {
+            let letter = char::from(code as u8);
+            Key::Char(if shift {
+                letter
+            } else {
+                letter.to_ascii_lowercase()
+            })
+        }
+        _ => return None,
+    })
 }
 
 /// What the context menu offers here beyond every viewer's items: Explorer, and deleting for
@@ -912,7 +782,7 @@ fn destroy(state: *mut Window, hwnd: HWND) {
     // SAFETY: the pointer came from `Box::into_raw` in `run`, and is cleared here once; no
     // handler holds a `&mut` to it (the caller checks the guard).
     let window = unsafe { Box::from_raw(state) };
-    window.running.store(false, Ordering::Release);
+    window.viewer.stop_scan();
     drop(window);
     // SAFETY: `hwnd` is the window being destroyed; clearing its user data ends every use of the pointer.
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
@@ -1185,15 +1055,17 @@ fn dispatch(window: &mut Window, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
 /// A whole local volume: ask to run as administrator, and if the elevated process starts, it
 /// takes over (true); declined, or elevated already, the scan goes on as it is. If the shell
 /// would not start it, the scan goes on too, with a notice for the status bar.
-fn handed_to_elevated(given: bool, no_elevate: bool, root: &Path) -> (bool, Option<String>) {
+fn handed_to_elevated(
+    options: ScanOptions,
+    no_elevate: bool,
+    root: &Path,
+) -> (bool, Option<String>) {
     if !elevate::wanted(root, no_elevate, libduscape::os::is_user_admin())
         || !elevate::is_local_disk(root)
     {
         return (false, None);
     }
-    let picked = (!given).then_some(root);
-    let args = elevate::relaunch_args(::std::env::args_os(), picked);
-    match elevate::relaunch(&args) {
+    match elevate::relaunch(&elevate::relaunch_args(options, root)) {
         Ok(()) => (true, None),
         Err(elevate::Refused::Declined) => (false, None),
         Err(elevate::Refused::Failed(code)) => (
@@ -1289,10 +1161,9 @@ fn dpi_scale() -> f64 {
     }
 }
 
-/// The command line and the folder to scan, resolved: `None` when there is nothing to do —
-/// `--help` shown, the chooser cancelled, no such folder.
+/// The command line; `None` when it was `--help`, `--version` or a mistake, told in a box.
 fn parse() -> Option<Opt> {
-    match Opt::try_parse() {
+    match Opt::parse_as("duscape-windows", "", ::std::env::args_os()) {
         Ok(opt) => Some(opt),
         Err(error) => {
             // No console to print to: `--help`, `--version` and mistakes all go in a box.
@@ -1307,60 +1178,64 @@ fn parse() -> Option<Opt> {
     }
 }
 
-/// The folder to scan: `folder`, else one picked in the dialog; resolved.
-fn resolve(folder: Option<PathBuf>) -> Option<PathBuf> {
-    let root = folder.or_else(pick_folder)?;
-    if !root.is_dir() {
-        message(
-            null_mut(),
-            &format!("Not a folder: {}", libduscape::format::shown_path(&root)),
-            MB_OK | MB_ICONERROR,
-        );
-        return None;
-    }
-    Some(root.canonicalize().unwrap_or(root))
-}
-
-/// A viewer on `root` as this window sets one up: the tree view (the list as a tree, folders
-/// open in place, drawn with their depth and an expander — `paint::draw_list`; the treemap
-/// nested, tiles inside the folder tiles — `paint::draw_nested`), the treemap in the screen's
-/// pixels so every entry big enough to see gets a tile, and the specks of its corners in a
-/// second pass when laying them out would be slow.
-fn fresh_viewer(root: &Path, shown: SizeKind, scale: f64, scan_id: u64) -> Viewer {
-    let mut viewer = Viewer::new(root, shown, scan_id);
-    viewer.set_tree_view(true);
-    viewer.set_pixel_scale(scale);
-    viewer.defer_to_second_pass(true);
-    viewer
+/// `folder` resolved, if it is one; else a box over `hwnd` says it is not.
+fn resolve(hwnd: HWND, folder: &Path) -> Option<PathBuf> {
+    scan::folder(folder)
+        .map_err(|shown| {
+            message(
+                hwnd,
+                &format!("Not a folder: {shown}"),
+                MB_OK | MB_ICONERROR,
+            )
+        })
+        .ok()
 }
 
 pub fn run() {
     if let Some(opt) = parse() {
-        let options = opt.scan_options();
-        run_with(opt.folder, options, opt.no_elevate);
+        run_with(opt.folder, opt.scan.options(), opt.no_elevate);
     }
 }
 
-/// The window on `folder` (else on the volumes to choose from), scanning with `options`; `no_elevate`
-/// never asks to run as administrator.
 /// The folder the window opens on and whether it was given: with none, the volumes to choose
 /// from (`Chooser`) and, until one is chosen, an empty viewer on the home folder for the
 /// layout's sake. A given whole volume may hand the scan to an elevated process (`None`), or
 /// leave a notice for the status bar.
 fn starting_root(
     folder: Option<PathBuf>,
+    options: ScanOptions,
     no_elevate: bool,
 ) -> Option<(PathBuf, bool, Option<String>)> {
     let Some(folder) = folder else {
         let home = duscape_viewer::chooser::home().unwrap_or_else(|| PathBuf::from("C:\\"));
         return Some((home, false, None));
     };
-    let root = resolve(Some(folder))?;
+    let root = resolve(null_mut(), &folder)?;
     // The root is resolved, so `.` in a volume root is the volume.
-    let (handed, notice) = handed_to_elevated(true, no_elevate, &root);
+    let (handed, notice) = handed_to_elevated(options, no_elevate, &root);
     (!handed).then_some((root, true, notice))
 }
 
+/// The window's viewer, on `root`: what is set here stays for every folder scanned after.
+fn new_viewer(root: &Path, options: ScanOptions, scale: f64) -> Viewer {
+    let shown = if options.show_apparent_size {
+        SizeKind::Apparent
+    } else {
+        SizeKind::Disk
+    };
+    let mut viewer = Viewer::new(root, shown, 0);
+    // The list as a tree, folders opened in place, and the treemap nested; its tiles in the
+    // screen's pixels, so every entry big enough to see gets one; and the specks of its corners
+    // in a second pass when laying them out would be slow.
+    viewer.set_tree_view(true);
+    viewer.set_pixel_scale(scale);
+    viewer.defer_to_second_pass(true);
+    viewer.set_clipboard(libduscape::clipboard::copy);
+    viewer
+}
+
+/// The window on `folder` (else on the volumes to choose from), scanning with `options`; `no_elevate`
+/// never asks to run as administrator.
 pub fn run_with(folder: Option<PathBuf>, options: ScanOptions, no_elevate: bool) {
     // First, so the timeline under `DUSCAPE_PAINT_TIMES` counts from here.
     trace("the window's start");
@@ -1370,26 +1245,15 @@ pub fn run_with(folder: Option<PathBuf>, options: ScanOptions, no_elevate: bool)
     }
     // SAFETY: called before any window exists.
     unsafe { SetProcessDPIAware() };
-    let Some((root, given, notice)) = starting_root(folder, no_elevate) else {
+    let Some((root, given, notice)) = starting_root(folder, options, no_elevate) else {
         return;
     };
-    let shown = if options.show_apparent_size {
-        SizeKind::Apparent
-    } else {
-        SizeKind::Disk
-    };
     let scale = dpi_scale();
-    let mut viewer = fresh_viewer(&root, shown, scale, 0);
-    if let Some(notice) = notice {
-        viewer.say(notice);
-    }
     let window = Box::new(Window {
         hwnd: 0,
-        viewer,
+        viewer: new_viewer(&root, options, scale),
         options,
         reader: None,
-        running: Arc::new(AtomicBool::new(true)),
-        scans: 0,
         scale,
         picture: None,
         crumbs: Vec::new(),
@@ -1451,8 +1315,15 @@ pub fn run_with(folder: Option<PathBuf>, options: ScanOptions, no_elevate: bool)
         // Through the guard like any handler: both re-enter the window procedure.
         run_handler(state, |window| {
             window.hwnd = hwnd as usize;
+            let to = window.hwnd;
+            window.reader = Some(Reader::spawn(prepare_picture, move |generation, ready| {
+                post(to, AppMsg::Preview(generation, ready));
+            }));
             if given {
-                window.start(hwnd, root);
+                window.start(hwnd, &root);
+                if let Some(notice) = notice {
+                    window.viewer.say(notice);
+                }
             }
             window.on_size(hwnd);
             0

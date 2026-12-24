@@ -61,6 +61,9 @@ pub fn fill(
     });
     let (sender, receiver) = std::sync::mpsc::sync_channel::<(PathBuf, DirEntries)>(BATCH * 4);
     std::thread::scope(|scope| {
+        // The scope's own, so that returning from it closes the channel: the workers are waited
+        // for as it ends, and one sending to a full channel nobody reads would never end.
+        let receiver = receiver;
         for _ in 0..threads.clamp(1, 32) {
             let sender = sender.clone();
             let pending = &pending;

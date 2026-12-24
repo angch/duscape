@@ -105,7 +105,7 @@ impl Places {
             nodes[0].total += count;
             let mut at = 0;
             for part in below.components() {
-                let name = part.as_os_str().to_string_lossy().into_owned();
+                let name = crate::format::printable(&part.as_os_str().to_string_lossy());
                 let next = match nodes[at]
                     .children
                     .iter()
@@ -181,7 +181,7 @@ impl Places {
             out,
             "  {:>10}  {}",
             nodes[0].total,
-            crate::format::shown_path(&root)
+            crate::format::printable(&crate::format::shown_path(&root))
         );
         write(&nodes, &open, 0, 1, &mut out);
         out

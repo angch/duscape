@@ -2,6 +2,15 @@ use ::std::ffi::OsString;
 
 use crate::tiles::{Area, FileMetadata, FileType, RectFloat};
 
+/// A way to move the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tile {
     pub x: u16,
@@ -33,6 +42,17 @@ impl Tile {
             file_type: file_metadata.file_type,
         }
     }
+    /// The entry it shows, as the listing has it.
+    #[must_use]
+    pub fn entry(&self) -> FileMetadata {
+        FileMetadata {
+            name: self.name.clone(),
+            size: self.size,
+            descendants: self.descendants,
+            percentage: self.percentage,
+            file_type: self.file_type,
+        }
+    }
     /// The cells it covers.
     #[must_use]
     pub fn area(&self) -> Area {
@@ -43,42 +63,36 @@ impl Tile {
             height: self.height,
         }
     }
-    pub fn is_directly_right_of(&self, other: &Self) -> bool {
-        self.x == other.x + other.width
-    }
-
-    pub fn is_directly_left_of(&self, other: &Self) -> bool {
-        self.x + self.width == other.x
-    }
-
-    pub fn is_directly_below(&self, other: &Self) -> bool {
-        self.y == other.y + other.height
-    }
-
-    pub fn is_directly_above(&self, other: &Self) -> bool {
-        self.y + self.height == other.y
-    }
-
-    pub fn horizontally_overlaps_with(&self, other: &Self) -> bool {
-        (self.y >= other.y && self.y <= (other.y + other.height))
-            || ((self.y + self.height) <= (other.y + other.height)
-                && (self.y + self.height) > other.y)
-            || (self.y <= other.y && (self.y + self.height >= (other.y + other.height)))
-            || (other.y <= self.y && (other.y + other.height >= (self.y + self.height)))
-    }
-
-    pub fn vertically_overlaps_with(&self, other: &Self) -> bool {
-        (self.x >= other.x && self.x <= (other.x + other.width))
-            || ((self.x + self.width) <= (other.x + other.width) && (self.x + self.width) > other.x)
-            || (self.x <= other.x && (self.x + self.width >= (other.x + other.width)))
-            || (other.x <= self.x && (other.x + other.width >= (self.x + self.width)))
-    }
-
-    pub fn get_vertical_overlap_with(&self, other: &Self) -> u16 {
-        std::cmp::min(self.x + self.width, other.x + other.width) - std::cmp::max(self.x, other.x)
-    }
-
-    pub fn get_horizontal_overlap_with(&self, other: &Self) -> u16 {
-        std::cmp::min(self.y + self.height, other.y + other.height) - std::cmp::max(self.y, other.y)
+    /// How many cells of the edge facing `direction` of `other` this tile lies along, when it is
+    /// directly that way of it: `None` when it is not. Zero is a tile below or right of the
+    /// edge's end, meeting it at the corner alone: a way on where nothing else is.
+    #[must_use]
+    pub fn beside(&self, direction: Direction, other: &Self) -> Option<u16> {
+        let (touching, start, end, other_start, other_end) = match direction {
+            Direction::Left | Direction::Right => (
+                if direction == Direction::Right {
+                    self.x == other.x + other.width
+                } else {
+                    self.x + self.width == other.x
+                },
+                self.y,
+                self.y + self.height,
+                other.y,
+                other.y + other.height,
+            ),
+            Direction::Up | Direction::Down => (
+                if direction == Direction::Down {
+                    self.y == other.y + other.height
+                } else {
+                    self.y + self.height == other.y
+                },
+                self.x,
+                self.x + self.width,
+                other.x,
+                other.x + other.width,
+            ),
+        };
+        (touching && start <= other_end && end > other_start)
+            .then(|| end.min(other_end) - start.max(other_start))
     }
 }

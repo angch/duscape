@@ -2,12 +2,11 @@ use ::ratatui::buffer::Buffer;
 use ::ratatui::layout::Rect;
 use ::ratatui::style::{Color, Style};
 use ::ratatui::widgets::Widget;
-use ::std::ffi::OsString;
 
 use crate::ui::grid::{
     draw_folder_header_on_grid, draw_rect_on_grid, draw_tile_text_on_grid, frame_on_grid,
 };
-use libduscape::tiles::{Area, Nested, Nesting, Tile};
+use libduscape::tiles::{Area, Marks, Nested, Nesting, Tile};
 
 /// The mark filling the "small files" corner: a small box one cell wide in every terminal.
 /// `□` is East Asian "ambiguous" width, drawn two cells wide by many terminals, which pushed
@@ -115,7 +114,7 @@ pub struct RectangleGrid<'a> {
     small_files_coordinates: Option<(u16, u16)>,
     selected_rect_index: Option<usize>,
     /// Names of the entries in a multi-selection, drawn marked.
-    marked: &'a [OsString],
+    marked: Option<&'a Marks>,
     /// Whether the treemap has the keyboard: the tile in hand is a bar in its colour, else only
     /// marked out, as the list's row is ([`crate::ui::highlight::highlight`]).
     focused: bool,
@@ -136,7 +135,7 @@ impl<'a> RectangleGrid<'a> {
             rectangles,
             small_files_coordinates,
             selected_rect_index,
-            marked: &[],
+            marked: None,
             focused: true,
             nested: None,
             scanning: false,
@@ -157,8 +156,8 @@ impl<'a> RectangleGrid<'a> {
         self.nested = Some((nested, nesting));
         self
     }
-    pub fn marked(mut self, marked: &'a [OsString]) -> Self {
-        self.marked = marked;
+    pub fn marked(mut self, marked: &'a Marks) -> Self {
+        self.marked = Some(marked);
         self
     }
 }
@@ -185,7 +184,9 @@ impl<'a> Widget for RectangleGrid<'a> {
                 } else {
                     false
                 };
-                let marked = self.marked.contains(&tile.name);
+                let marked = self
+                    .marked
+                    .is_some_and(|marks| marks.contains_name(&tile.name));
                 let holds = self
                     .nested
                     .filter(|(nested, _)| nested.tops.get(index).is_some_and(Option::is_some));

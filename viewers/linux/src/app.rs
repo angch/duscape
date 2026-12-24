@@ -4,8 +4,6 @@
 
 use ::std::io::Cursor;
 use ::std::path::{Path, PathBuf};
-use ::std::sync::Arc;
-use ::std::sync::atomic::{AtomicBool, Ordering};
 use ::std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use ::std::time::{Duration, Instant};
 
@@ -14,36 +12,30 @@ use crate::canvas::{Canvas, Rgba};
 use crate::draw::{self, TitleButton};
 use crate::font::Fonts;
 use crate::trash;
-use duscape_scan::rescan::{Outcome, Rescanner};
-use duscape_viewer::chooser::{Chooser, Target};
-use duscape_viewer::deleting::{self, DeletionLayout, Ended, REDRAW_EVERY};
+use duscape_viewer::chooser::{Answer, Chooser, Target};
+use duscape_viewer::deleting::{self, Ended, Question, REDRAW_EVERY};
+use duscape_viewer::input::{Asked, Clicks, Key, Pressed};
 use duscape_viewer::menu::{Action, Entry, Platform};
 use duscape_viewer::passes::{Paints, paint_times};
-use duscape_viewer::preview::{Loaded, Previewer};
-use duscape_viewer::scan;
-use duscape_viewer::state::{Direction, Hit, IDLE, Jump, Preview, Rect, Viewer, drop_later};
+use duscape_viewer::preview::Previewer;
+use duscape_viewer::scan::{self, Report};
+use duscape_viewer::state::{IDLE, Preview, Rect, Viewer, part_at};
 use libduscape::model::SizeKind;
-use libduscape::{DirSummary, DisplayCount, DisplaySize, FileToDelete, FileTree, ScanOptions};
+use libduscape::{FileToDelete, ScanOptions};
 
 /// The window's starting size and its minimum, in points.
 const WINDOW_SIZE: (f64, f64) = (1180.0, 760.0);
 const MIN_SIZE: (f64, f64) = (520.0, 340.0);
-/// Two clicks this close together, in time and place, are a double-click.
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
-const DOUBLE_CLICK_SLOP: f64 = 4.0;
 /// Pictures are shrunk to this many pixels a side once decoded, so that drawing one is cheap.
 const PICTURE_SIDE: u32 = 1024;
-/// Lines of a wheel notch.
-const WHEEL_ROWS: isize = 3;
 /// The title bar the app draws where the windowing system draws none, in points.
 pub const TITLE_BAR: f64 = 32.0;
 
 /// What comes to the loop.
 pub enum Msg {
     Input(Input),
-    Batch(u64, Vec<DirSummary>),
-    Done(u64, Option<Box<FileTree>>),
-    Rescanned(u64, u64, Outcome),
+    /// From the scan of this number, or a rescan of what it found.
+    Scan(u64, Report),
     Preview(u64, Preview, Option<Rgba>),
     /// A delete has ended: the scan it was started under, the delete's id, how each entry went.
     Deleted(u64, u64, Vec<Ended>),
@@ -60,8 +52,7 @@ enum Dialog {
     Confirm {
         files: Vec<FileToDelete>,
         permanently: bool,
-        title: String,
-        detail: String,
+        question: Question,
     },
     Notice {
         title: String,
@@ -125,12 +116,10 @@ pub struct App {
     /// Where the last frame drew the menu's items, and each one's index in its entries.
     popup_rows: Vec<(Rect, usize)>,
     options: ScanOptions,
-    running: Arc<AtomicBool>,
-    scans: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     previewer: Previewer,
-    last_click: Option<(Instant, f64, f64)>,
+    clicks: Clicks,
     focused: bool,
     dirty: bool,
     /// Outline batches taken into the tree and not yet laid out: done once for all that
@@ -160,7 +149,7 @@ impl App {
         );
         let deliver = tx.clone();
         let previewer = Previewer::spawn(move |generation, loaded| {
-            let (preview, picture) = decode(loaded);
+            let (preview, picture) = loaded.shown(decode_picture);
             let _ = deliver.send(Msg::Preview(generation, preview, picture));
         });
         let kind = if options.show_apparent_size {
@@ -176,6 +165,7 @@ impl App {
         // The treemap in the screen's pixels: every entry big enough to see gets a tile.
         viewer.set_pixel_scale(scale);
         viewer.defer_to_second_pass(true);
+        viewer.set_tree_view(true);
         viewer.resize(width, height);
         let mut app = Self {
             viewer,
@@ -192,12 +182,10 @@ impl App {
             popup: None,
             popup_rows: Vec::new(),
             options,
-            running: Arc::new(AtomicBool::new(false)),
-            scans: 0,
             tx,
             rx,
             previewer,
-            last_click: None,
+            clicks: Clicks::default(),
             focused: true,
             dirty: true,
             paints: Paints::default(),
@@ -208,7 +196,7 @@ impl App {
             snapshot: ::std::env::var_os("DUSCAPE_SNAPSHOT").map(PathBuf::from),
         };
         if let Some(root) = root {
-            app.start_scan(root.to_path_buf());
+            app.start_scan(root);
         }
         Ok(app)
     }
@@ -292,7 +280,7 @@ impl App {
                 self.render()?;
             }
         }
-        self.running.store(false, Ordering::Release);
+        self.viewer.stop_scan();
         Ok(())
     }
 
@@ -311,17 +299,11 @@ impl App {
     fn render(&mut self) -> Result<(), String> {
         self.dirty = false;
         if let Some(chooser) = &self.chooser {
-            let bounds = self.viewer.layout.bounds;
-            let below = Rect::new(
-                bounds.x,
-                bounds.y + self.viewer.top_inset,
-                bounds.w,
-                (bounds.h - self.viewer.top_inset).max(0.0),
-            );
+            let below = self.chooser_bounds();
             self.chooser_rows = draw::chooser(&mut self.canvas, &self.fonts, below, chooser);
             self.crumbs = Vec::new();
             self.popup_rows = Vec::new();
-            self.buttons = Vec::new();
+            self.draw_dialog();
             return self.finish_frame("duscape");
         }
         let started = Instant::now();
@@ -363,24 +345,30 @@ impl App {
             }
             None => Vec::new(),
         };
+        self.draw_dialog();
+        if let Some(deletion) = self.viewer.deleting().filter(|deletion| deletion.shown()) {
+            draw::deletion(&mut self.canvas, &self.fonts, bounds, deletion);
+        }
+        self.finish_frame(&self.viewer.window_title())
+    }
+
+    /// The question or notice over whatever else is drawn, the chooser too: a row of it may be
+    /// a volume since unplugged.
+    fn draw_dialog(&mut self) {
+        let bounds = self.viewer.layout.bounds;
         self.buttons = match &self.dialog {
             Dialog::None => Vec::new(),
             Dialog::Confirm {
                 permanently,
-                title,
-                detail,
+                question,
                 ..
             } => draw::dialog(
                 &mut self.canvas,
                 &self.fonts,
                 bounds,
-                title,
-                detail,
-                Some(if *permanently {
-                    "Delete"
-                } else {
-                    "Move to Trash"
-                }),
+                &question.title,
+                &question.detail,
+                Some(question.verb),
                 *permanently,
             ),
             Dialog::Notice { title, detail } => draw::dialog(
@@ -393,15 +381,6 @@ impl App {
                 false,
             ),
         };
-        if let Some(deletion) = self.viewer.deleting().filter(|deletion| deletion.shown()) {
-            draw::deletion(&mut self.canvas, &self.fonts, bounds, deletion);
-        }
-        let title = format!(
-            "{} — {} — duscape",
-            self.viewer.title(),
-            self.viewer.subtitle()
-        );
-        self.finish_frame(&title)
     }
 
     /// The title bar if the app draws one, the frame presented, and the title set.
@@ -450,21 +429,7 @@ impl App {
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Input(input) => self.input(input),
-            Msg::Batch(scan_id, summaries) => {
-                if scan_id == self.viewer.scan_id {
-                    self.viewer.absorb_summaries(summaries);
-                    self.outline_behind = true;
-                }
-            }
-            Msg::Done(scan_id, tree) => self.scan_done(scan_id, tree),
-            Msg::Rescanned(scan_id, id, outcome) => {
-                if scan_id == self.viewer.scan_id {
-                    self.viewer.rescan_done(id, outcome);
-                    self.changed();
-                } else if let Outcome::Scanned(tree, ..) = outcome {
-                    drop_later(tree);
-                }
-            }
+            Msg::Scan(scan_id, report) => self.scan_report(scan_id, report),
             Msg::Preview(generation, preview, picture) => {
                 if self.viewer.preview_ready(generation, preview) {
                     self.picture = picture;
@@ -518,27 +483,23 @@ impl App {
                 Input::Button { y, .. } if y < self.viewer.top_inset => {
                     return self.window_input(input);
                 }
-                Input::Key { keysym, .. } => keysym == keys::ESCAPE,
+                Input::Key {
+                    keysym: keys::ESCAPE,
+                    ..
+                } => {
+                    self.viewer.cancel_delete();
+                    true
+                }
                 Input::Button {
                     button: Button::Left,
                     x,
                     y,
                     ..
-                } => {
-                    self.viewer
-                        .deleting()
-                        .is_some_and(duscape_viewer::deleting::Deletion::shown)
-                        && DeletionLayout::new(self.viewer.layout.bounds)
-                            .cancel
-                            .contains(x, y)
-                }
-                Input::Button { .. } | Input::Motion { .. } => false,
+                } => self.viewer.press_while_deleting(x, y),
+                Input::Key { .. } | Input::Button { .. } | Input::Motion { .. } => false,
                 _ => return self.window_input(input),
             };
-            if cancel {
-                self.viewer.cancel_delete();
-                self.dirty = true;
-            }
+            self.dirty |= cancel;
             return;
         }
         self.window_input(input);
@@ -632,49 +593,23 @@ impl App {
         if self.chooser.is_some() {
             return self.chooser_key(keysym, ch);
         }
-        match keysym {
-            keys::LEFT | keys::KP_LEFT => self.viewer.arrow(Direction::Left, shift),
-            keys::RIGHT | keys::KP_RIGHT => self.viewer.arrow(Direction::Right, shift),
-            keys::UP | keys::KP_UP => self.viewer.arrow(Direction::Up, shift),
-            keys::DOWN | keys::KP_DOWN => self.viewer.arrow(Direction::Down, shift),
-            keys::PAGE_UP | keys::KP_PAGE_UP => self.viewer.jump(Jump::PageUp, shift),
-            keys::PAGE_DOWN | keys::KP_PAGE_DOWN => self.viewer.jump(Jump::PageDown, shift),
-            keys::HOME | keys::KP_HOME => self.viewer.jump(Jump::Home, shift),
-            keys::END | keys::KP_END => self.viewer.jump(Jump::End, shift),
-            keys::RETURN | keys::KP_ENTER => {
-                self.viewer.enter_selected();
+        match (keysym, control, ch) {
+            (keys::F1, ..) => return self.show_about(),
+            (_, true, Some('q' | 'Q' | 'w' | 'W')) | (_, false, Some('q')) => {
+                self.quit = true;
+                return;
             }
-            keys::ESCAPE | keys::BACKSPACE => {
-                self.viewer.go_up();
-            }
-            keys::TAB | keys::ISO_LEFT_TAB => self.viewer.toggle_focus(),
-            keys::DELETE | keys::KP_DELETE => return self.remove(shift),
-            keys::KP_ADD => self.viewer.zoom_in(),
-            keys::KP_SUBTRACT => self.viewer.zoom_out(),
-            keys::KP_0 => self.viewer.reset_zoom(),
-            keys::F1 => self.show_about(),
-            keys::F5 => self.viewer.rescan_all(),
-            _ => match (control, ch) {
-                (true, Some('c' | 'C')) => return self.copy_paths(shift),
-                (true, Some('a' | 'A')) => self.viewer.mark_all(),
-                (true, Some('q' | 'Q' | 'w' | 'W')) => self.quit = true,
-                (true, Some('r')) => self.viewer.rescan_selected(),
-                (true, Some('R')) => self.viewer.rescan_all(),
-                (true, _) => return,
-                (false, Some('a')) => self.viewer.toggle_size(),
-                (false, Some('+' | '=')) => self.viewer.zoom_in(),
-                (false, Some('-' | '_')) => self.viewer.zoom_out(),
-                (false, Some('0')) => self.viewer.reset_zoom(),
-                (false, Some('r')) => self.viewer.rescan_selected(),
-                (false, Some('R')) => self.viewer.rescan_all(),
-                (false, Some('s' | 'S')) => self.viewer.toggle_sidebar(),
-                (false, Some('d')) => return self.remove(false),
-                (false, Some('D')) => return self.remove(true),
-                (false, Some('q')) => self.quit = true,
-                _ => return,
-            },
+            _ => {}
         }
-        self.changed();
+        let Some(key) = shared_key(keysym) else {
+            return;
+        };
+        match self.viewer.key(key, shift, control) {
+            Asked::Done => self.changed(),
+            Asked::CopyPaths { absolute } => self.copy_paths(absolute),
+            Asked::Remove { permanently } => self.remove(permanently),
+            Asked::NotAKey => {}
+        }
     }
 
     // ---------------------------------------------------------------- the mouse
@@ -685,11 +620,7 @@ impl App {
         }
         if !matches!(self.dialog, Dialog::None) {
             if button == Button::Left
-                && let Some((_, confirms)) = self
-                    .buttons
-                    .iter()
-                    .find(|(rect, _)| rect.contains(x, y))
-                    .copied()
+                && let Some(confirms) = part_at(&self.buttons, x, y)
             {
                 self.answer(confirms);
             }
@@ -701,10 +632,7 @@ impl App {
         }
         if self.chooser.is_some() {
             if button == Button::Left
-                && let Some(&(_, index)) = self
-                    .chooser_rows
-                    .iter()
-                    .find(|(rect, _)| rect.contains(x, y))
+                && let Some(index) = part_at(&self.chooser_rows, x, y)
             {
                 self.choose_row(index);
             }
@@ -713,32 +641,30 @@ impl App {
         match button {
             Button::Left => self.left_click(x, y, mods),
             Button::Right => self.open_popup(x, y),
-            Button::WheelUp | Button::WheelDown => self.wheel(button == Button::WheelUp, x, y),
+            Button::WheelUp | Button::WheelDown => {
+                if self.viewer.wheel(button == Button::WheelUp, x, y) {
+                    self.changed();
+                }
+            }
             Button::Back if self.viewer.go_up() => self.changed(),
             Button::Back | Button::Other => {}
         }
     }
 
-    /// The chooser's keys: up and down, Enter to scan, Escape back to the scan it was opened
-    /// over — or, opened with no folder, to quit, as `q` does.
+    /// The chooser's keys, and `q` to quit from it as from the scan.
     fn chooser_key(&mut self, keysym: u32, ch: Option<char>) {
         let bounds = self.chooser_bounds();
         let Some(chooser) = &mut self.chooser else {
             return;
         };
-        let cancellable = chooser.cancellable();
-        match (keysym, ch) {
-            (keys::UP | keys::KP_UP, _) => chooser.arrow(false, bounds),
-            (keys::DOWN | keys::KP_DOWN, _) => chooser.arrow(true, bounds),
-            (keys::RETURN | keys::KP_ENTER, _) => {
-                let cursor = chooser.cursor;
-                return self.choose_row(cursor);
-            }
-            (keys::ESCAPE, _) if cancellable => return self.close_chooser(),
-            (keys::ESCAPE, _) | (_, Some('q')) => self.quit = true,
-            _ => return,
+        let answer = shared_key(keysym).map_or(Answer::NotAKey, |key| chooser.key(key, bounds));
+        match answer {
+            Answer::Moved => self.dirty = true,
+            Answer::Row(row) => self.choose_row(row),
+            Answer::Cancel => self.close_chooser(),
+            Answer::Close => self.quit = true,
+            Answer::NotAKey => self.quit |= ch == Some('q'),
         }
-        self.dirty = true;
     }
 
     /// The path bar's button: the chooser over the scan, with a way back to it.
@@ -772,7 +698,7 @@ impl App {
             .and_then(|chooser| chooser.target(index))
             .cloned();
         match target {
-            Some(Target::Scan(path)) => self.start_scan(path),
+            Some(Target::Scan(path)) => self.start_scan(&path),
             Some(Target::Cancel) => self.close_chooser(),
             // No dialog here: the Linux window lists no such row.
             Some(Target::Dialog) | None => {}
@@ -780,77 +706,15 @@ impl App {
     }
 
     fn left_click(&mut self, x: f64, y: f64, mods: Mods) {
-        if self.viewer.layout.chooser_button.contains(x, y) {
-            return self.open_chooser();
-        }
-        if self.viewer.free_toggle().is_some() && self.viewer.layout.free_toggle.contains(x, y) {
-            self.viewer.toggle_free_space();
-            self.last_click = None;
-            return self.changed();
-        }
-        if let Some(&(_, depth)) = self.crumbs.iter().find(|(rect, _)| rect.contains(x, y)) {
-            self.viewer.go_to_depth(depth);
-            self.last_click = None;
-            return self.changed();
-        }
-        let now = Instant::now();
-        let double = self.last_click.is_some_and(|(at, lx, ly)| {
-            now.duration_since(at) < DOUBLE_CLICK
-                && (lx - x).abs() <= DOUBLE_CLICK_SLOP
-                && (ly - y).abs() <= DOUBLE_CLICK_SLOP
-        });
-        // A folder row's expander opens it in place; the second click of a double is not a
-        // second toggle.
-        if let Hit::Expander(index) = self.viewer.hit(x, y) {
-            if double {
-                self.last_click = None;
-            } else {
-                self.last_click = Some((now, x, y));
-                self.viewer.toggle_row(index);
-            }
-            return self.changed();
-        }
+        let second = self.clicks.second(Instant::now(), x, y);
         let mods = duscape_viewer::state::Mods {
             toggle: mods.control,
             range: mods.shift,
         };
-        if double && !mods.toggle && !mods.range {
-            self.last_click = None;
-            if self
-                .viewer
-                .click(x, y, duscape_viewer::state::Mods::default())
-                .is_some()
-            {
-                self.viewer.enter_selected();
-            }
-        } else {
-            self.last_click = Some((now, x, y));
-            if self.viewer.click(x, y, mods).is_none()
-                && matches!(self.viewer.hit(x, y), Hit::SmallFiles)
-            {
-                self.viewer
-                    .say("The entries too small for a tile are all in the list");
-            }
-        }
-        self.changed();
-    }
-
-    /// A wheel notch: over the list it scrolls, over the treemap it zooms.
-    fn wheel(&mut self, up: bool, x: f64, y: f64) {
-        let layout = self.viewer.layout;
-        if layout.list.is_some_and(|list| list.contains(x, y)) {
-            self.viewer
-                .scroll_list(if up { -WHEEL_ROWS } else { WHEEL_ROWS });
-            self.viewer.hover_at(x, y);
-            self.dirty = true;
-        } else if layout.treemap.contains(x, y) {
-            if up {
-                self.viewer.zoom_in();
-            } else {
-                self.viewer.zoom_out();
-            }
-            self.viewer.hover_at(x, y);
-            self.changed();
+        match self.viewer.press(x, y, mods, second, &self.crumbs) {
+            Pressed::OpenChooser => self.open_chooser(),
+            Pressed::Done | Pressed::File => self.changed(),
+            Pressed::Nothing => {}
         }
     }
 
@@ -859,11 +723,7 @@ impl App {
         if button != Button::Left {
             return;
         }
-        if let Some(&(_, which)) = self
-            .title_buttons
-            .iter()
-            .find(|(rect, _)| rect.contains(x, y))
-        {
+        if let Some(which) = part_at(&self.title_buttons, x, y) {
             match which {
                 TitleButton::Close => self.quit = true,
                 TitleButton::Maximize => self.backend.toggle_maximize(),
@@ -871,84 +731,59 @@ impl App {
             }
             return;
         }
-        let now = Instant::now();
-        let double = self
-            .last_click
-            .is_some_and(|(at, ..)| now.duration_since(at) < DOUBLE_CLICK);
-        if double {
-            self.last_click = None;
+        if self.clicks.second(Instant::now(), x, y) {
             self.backend.toggle_maximize();
         } else {
-            self.last_click = Some((now, x, y));
             self.backend.begin_move();
         }
     }
 
     // ---------------------------------------------------------------- scanning
 
-    fn start_scan(&mut self, root: PathBuf) {
+    fn start_scan(&mut self, root: &Path) {
+        let root = match scan::folder(root) {
+            Ok(root) => root,
+            Err(path) => {
+                self.dialog = Dialog::Notice {
+                    title: "This is not a folder".to_string(),
+                    detail: path,
+                };
+                self.dirty = true;
+                return;
+            }
+        };
         self.chooser = None;
-        self.running.store(false, Ordering::Release);
-        let running = Arc::new(AtomicBool::new(true));
-        self.running = Arc::clone(&running);
-        self.scans += 1;
-        let scan_id = self.scans;
-        let mut options = self.options;
-        let (kind, sidebar) = (self.viewer.tree.shown, self.viewer.sidebar);
-        options.show_apparent_size = kind == SizeKind::Apparent;
-        self.viewer.cancel_rescans();
-        let mut viewer = Viewer::new(&root, kind, scan_id);
-        viewer.sidebar = sidebar;
-        viewer.set_tree_view(true);
-        viewer.set_pixel_scale(self.canvas.scale);
-        viewer.defer_to_second_pass(true);
-        let done = self.tx.clone();
-        viewer.enable_rescans(Rescanner::new(
-            options,
-            Arc::clone(&running),
-            move |id, outcome| {
-                let _ = done.send(Msg::Rescanned(scan_id, id, outcome));
-            },
-        ));
-        viewer.top_inset = self.viewer.top_inset;
-        let bounds = self.viewer.layout.bounds;
-        viewer.resize(bounds.w, bounds.h);
-        let old = ::std::mem::replace(&mut self.viewer, viewer);
-        drop_later(::std::mem::ManuallyDrop::into_inner(old.tree));
-        self.picture = None;
-        let (batch, done) = (self.tx.clone(), self.tx.clone());
-        scan::spawn(
-            root,
-            options,
-            running,
-            self.viewer.scan_focus(),
-            move |summaries| {
-                let _ = batch.send(Msg::Batch(scan_id, summaries));
-            },
-            move |tree| {
-                let _ = done.send(Msg::Done(scan_id, tree.map(Box::new)));
-            },
-        );
+        let tx = self.tx.clone();
+        self.viewer
+            .scan(&root, self.options, move |scan_id, report| {
+                let _ = tx.send(Msg::Scan(scan_id, report));
+            });
         self.changed();
     }
 
-    fn scan_done(&mut self, scan_id: u64, tree: Option<Box<FileTree>>) {
-        let Some(tree) = tree else {
-            return;
-        };
-        if scan_id != self.viewer.scan_id {
-            drop_later(tree);
-            return;
-        }
-        self.viewer.finish_scan(*tree);
-        self.changed();
-        if self.snapshot.is_some() {
-            // Long enough for the preview of what is in hand to arrive.
-            let tx = self.tx.clone();
-            ::std::thread::spawn(move || {
-                ::std::thread::sleep(Duration::from_millis(500));
-                let _ = tx.send(Msg::Snapshot);
-            });
+    fn scan_report(&mut self, scan_id: u64, report: Report) {
+        match self.viewer.current(scan_id, report) {
+            Some(Report::Batch(summaries)) => {
+                self.viewer.absorb_summaries(summaries);
+                self.outline_behind = true;
+            }
+            Some(Report::Done(tree)) => {
+                self.viewer.finish_scan(*tree);
+                self.changed();
+                if self.snapshot.is_some() {
+                    // Long enough for the preview of what is in hand to arrive.
+                    let tx = self.tx.clone();
+                    ::std::thread::spawn(move || {
+                        ::std::thread::sleep(Duration::from_millis(500));
+                        let _ = tx.send(Msg::Snapshot);
+                    });
+                }
+            }
+            Some(Report::Rescanned(id, outcome)) => {
+                self.viewer.rescan_done(id, outcome);
+                self.changed();
+            }
+            None => {}
         }
     }
 
@@ -982,31 +817,19 @@ impl App {
 
     /// Ask before moving the targets to the Trash, or deleting them for good.
     fn remove(&mut self, permanently: bool) {
-        let files = self.viewer.targets();
-        if files.is_empty() {
-            if self.viewer.scanning {
-                self.viewer
-                    .say("Deleting waits until the scan has finished");
-                self.dirty = true;
-            }
-            return;
-        }
-        if let Some(why) = libduscape::delete::refused(&files) {
-            self.dialog = Dialog::Notice {
-                title: "This cannot be deleted".to_string(),
-                detail: why,
-            };
-            self.dirty = true;
-            return;
-        }
-        let (title, detail) = confirmation(&files, permanently);
-        self.dialog = Dialog::Confirm {
-            files,
-            permanently,
-            title,
-            detail,
-        };
         self.dirty = true;
+        self.dialog = match self.viewer.removable() {
+            Ok(files) if files.is_empty() => return,
+            Ok(files) => Dialog::Confirm {
+                question: deleting::confirmation(&files, permanently),
+                files,
+                permanently,
+            },
+            Err(detail) => Dialog::Notice {
+                title: "This cannot be deleted".to_string(),
+                detail,
+            },
+        };
     }
 
     /// The dialog was answered.
@@ -1080,17 +903,13 @@ impl App {
     /// The item that can be chosen under a point.
     fn popup_item_at(&self, x: f64, y: f64) -> Option<usize> {
         let popup = self.popup.as_ref()?;
-        self.popup_rows
-            .iter()
-            .find(|(rect, _)| rect.contains(x, y))
-            .map(|&(_, index)| index)
-            .filter(|&index| popup.entries[index].chosen().is_some())
+        part_at(&self.popup_rows, x, y).filter(|&index| popup.entries[index].chosen().is_some())
     }
 
     /// A click while the menu is open: an item is chosen; anywhere else closes the menu, and a
     /// right-click there opens it again on what is under it.
     fn popup_click(&mut self, button: Button, x: f64, y: f64, mods: Mods) {
-        let on_menu = self.popup_rows.iter().any(|(rect, _)| rect.contains(x, y));
+        let on_menu = part_at(&self.popup_rows, x, y).is_some();
         if on_menu {
             if button == Button::Left
                 && let Some(index) = self.popup_item_at(x, y)
@@ -1202,21 +1021,9 @@ impl App {
     }
 }
 
-/// What was read for the preview, decoded here on the previewer's thread: a picture becomes
-/// RGBA, shrunk to `PICTURE_SIDE`, so that the window only ever scales something small.
-fn decode(loaded: Loaded) -> (Preview, Option<Rgba>) {
-    match loaded {
-        Loaded::Info(info) => (Preview::Info(info), None),
-        Loaded::Text(lines) => (Preview::Text(lines), None),
-        Loaded::Binary { info, dump } => (Preview::Hex { info, dump }, None),
-        Loaded::Picture { bytes, caption } => match decode_picture(&bytes) {
-            Ok(picture) => (Preview::Picture(caption), Some(picture)),
-            Err(error) => (Preview::Info(format!("{caption}, {error}")), None),
-        },
-    }
-}
-
-fn decode_picture(bytes: &[u8]) -> Result<Rgba, String> {
+/// A picture for the preview as RGBA, decoded on the previewer's thread and shrunk to
+/// `PICTURE_SIDE`, so that the window only ever scales something small.
+fn decode_picture(bytes: Vec<u8>) -> Result<Rgba, String> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(40_000);
     limits.max_image_height = Some(40_000);
@@ -1251,60 +1058,27 @@ fn decode_picture(bytes: &[u8]) -> Result<Rgba, String> {
     })
 }
 
-/// The question a removal asks, and its detail: what, how much, and where.
-fn confirmation(files: &[FileToDelete], permanently: bool) -> (String, String) {
-    let what = match files {
-        [one] => format!(
-            "“{}”",
-            one.path_to_file
-                .last()
-                .map_or_default(|name| name.to_string_lossy().into_owned())
-        ),
-        many => format!("{} items", DisplayCount(many.len() as u64)),
-    };
-    let title = if permanently {
-        format!("Delete {what} immediately?")
-    } else {
-        format!("Move {what} to the Trash?")
-    };
-    let size: u128 = files.iter().map(|file| file.size).sum();
-    let mut detail = match files {
-        [one] => {
-            let contents = match one.num_descendants {
-                Some(count) if one.file_type == libduscape::FileType::Folder => {
-                    format!(", a folder of {}", libduscape::format::items(count))
-                }
-                _ => String::new(),
-            };
-            format!(
-                "{}{contents}\n{}",
-                DisplaySize(size as f64),
-                one.full_path().display()
-            )
-        }
-        many => {
-            let names: Vec<String> = many
-                .iter()
-                .take(5)
-                .filter_map(|file| file.path_to_file.last())
-                .map(|name| name.to_string_lossy().into_owned())
-                .collect();
-            let more = if many.len() > 5 {
-                format!(" and {} more", DisplayCount(many.len() as u64 - 5))
-            } else {
-                String::new()
-            };
-            format!(
-                "{} in all: {}{more}",
-                DisplaySize(size as f64),
-                names.join(", ")
-            )
-        }
-    };
-    if permanently {
-        detail += "\n\nThis can’t be undone.";
-    } else {
-        detail += "\n\nThe Trash frees nothing until it is emptied.";
-    }
-    (title, detail)
+/// The shared key a keysym is, if it is one: the keypad's as the main keys'.
+fn shared_key(keysym: u32) -> Option<Key> {
+    Some(match keysym {
+        keys::LEFT | keys::KP_LEFT => Key::Left,
+        keys::RIGHT | keys::KP_RIGHT => Key::Right,
+        keys::UP | keys::KP_UP => Key::Up,
+        keys::DOWN | keys::KP_DOWN => Key::Down,
+        keys::PAGE_UP | keys::KP_PAGE_UP => Key::PageUp,
+        keys::PAGE_DOWN | keys::KP_PAGE_DOWN => Key::PageDown,
+        keys::HOME | keys::KP_HOME => Key::Home,
+        keys::END | keys::KP_END => Key::End,
+        keys::RETURN | keys::KP_ENTER => Key::Enter,
+        keys::ESCAPE => Key::Escape,
+        keys::BACKSPACE => Key::Backspace,
+        keys::TAB | keys::ISO_LEFT_TAB => Key::Tab,
+        keys::DELETE | keys::KP_DELETE => Key::Delete,
+        keys::F5 => Key::F5,
+        keys::KP_ADD => Key::Char('+'),
+        keys::KP_SUBTRACT => Key::Char('-'),
+        keys::KP_0 => Key::Char('0'),
+        0..0x100 => Key::Char(char::from_u32(keysym)?),
+        _ => return None,
+    })
 }

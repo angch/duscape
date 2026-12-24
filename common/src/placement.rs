@@ -25,39 +25,11 @@ pub fn describe(path: &::std::path::Path) -> Vec<String> {
 mod imp {
     use ::std::fs;
     use ::std::os::unix::fs::MetadataExt;
-    use ::std::os::unix::io::AsRawFd;
+    use ::std::os::unix::io::AsFd;
     use ::std::path::{Path, PathBuf};
 
-    use crate::format::DisplaySize;
-
-    /// `_IOWR('f', 11, struct fiemap)`.
-    const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B_u32 as libc::Ioctl;
-    const FIEMAP_EXTENT_LAST: u32 = 0x1;
-    const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
-    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
-    const PER_CALL: usize = 128;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct Extent {
-        logical: u64,
-        physical: u64,
-        length: u64,
-        reserved64: [u64; 2],
-        flags: u32,
-        reserved: [u32; 3],
-    }
-
-    #[repr(C)]
-    struct Request {
-        start: u64,
-        length: u64,
-        flags: u32,
-        mapped_extents: u32,
-        extent_count: u32,
-        reserved: u32,
-        extents: [Extent; PER_CALL],
-    }
+    use super::words::{extents_in_words, position, size};
+    use crate::os::fiemap::{self, Page};
 
     /// What FIEMAP said, summed up.
     struct Extents {
@@ -86,36 +58,15 @@ mod imp {
         let mut previous_end: Option<(u64, u64)> = None;
         let mut start = 0u64;
         loop {
-            // No `FIEMAP_FLAG_SYNC`: that would write the file's dirty pages out first, and a
-            // preview must not touch the disk. A file being written may show fewer extents.
-            let mut request = Request {
-                start,
-                length: u64::MAX - start,
-                flags: 0,
-                mapped_extents: 0,
-                extent_count: PER_CALL as u32,
-                reserved: 0,
-                extents: [Extent::default(); PER_CALL],
-            };
-            // SAFETY: `request` is a live, correctly shaped `struct fiemap` with room for the
-            // extents it promises, and the file is open for the duration of the call.
-            let result = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP, &raw mut request) };
-            if result != 0 {
-                return None;
-            }
-            let mapped = (request.mapped_extents as usize).min(PER_CALL);
-            if mapped == 0 {
-                break;
-            }
-            let mut saw_last = false;
-            for extent in &request.extents[..mapped] {
+            let page = Page::read(file.as_fd(), start, fiemap::PER_CALL)?;
+            for extent in page.extents() {
                 sum.count += 1;
                 sum.allocated += extent.length;
                 sum.covered += extent.length.min(len.saturating_sub(extent.logical));
-                if extent.flags & FIEMAP_EXTENT_SHARED != 0 {
+                if extent.flags & fiemap::SHARED != 0 {
                     sum.shared += extent.length;
                 }
-                if extent.flags & FIEMAP_EXTENT_DATA_INLINE != 0 {
+                if extent.flags & fiemap::DATA_INLINE != 0 {
                     sum.inline = true;
                 } else {
                     sum.first = sum.first.min(extent.physical);
@@ -132,16 +83,10 @@ mod imp {
                         extent.physical + extent.length,
                     ));
                 }
-                saw_last |= extent.flags & FIEMAP_EXTENT_LAST != 0;
             }
-            if saw_last || mapped < PER_CALL {
+            let Some(next) = page.next() else {
                 break;
-            }
-            let last = &request.extents[mapped - 1];
-            let next = last.logical.saturating_add(last.length);
-            if next <= start {
-                break;
-            }
+            };
             start = next;
         }
         Some(sum)
@@ -210,10 +155,6 @@ mod imp {
         words.join(" · ")
     }
 
-    fn size(bytes: u64) -> String {
-        DisplaySize(bytes as f64).to_string()
-    }
-
     pub fn describe(path: &Path) -> Vec<String> {
         use ::std::fmt::Write as _;
         let mut lines = Vec::new();
@@ -229,12 +170,8 @@ mod imp {
 
         let mut shape = if found.inline {
             "inline in the inode".to_string()
-        } else if found.count == 1 {
-            "1 extent".to_string()
-        } else if found.contiguous {
-            format!("{} extents, contiguous", found.count)
         } else {
-            format!("{} extents, fragmented", found.count)
+            extents_in_words(found.count, found.contiguous)
         };
         let holes = metadata.len().saturating_sub(found.covered);
         if holes > 0 {
@@ -288,14 +225,42 @@ mod imp {
         lines.push(position(found.first, found.last));
         lines
     }
+}
 
-    fn position(first: u64, last: u64) -> String {
+/// The words both platforms' descriptions are made of.
+#[cfg(any(target_os = "linux", windows, test))]
+mod words {
+    use crate::format::DisplaySize;
+
+    pub(super) fn size(bytes: u64) -> String {
+        DisplaySize(bytes as f64).to_string()
+    }
+
+    pub(super) fn extents_in_words(count: usize, contiguous: bool) -> String {
+        match (count, contiguous) {
+            (1, _) => "1 extent".to_string(),
+            (_, true) => format!("{count} extents, contiguous"),
+            (_, false) => format!("{count} extents, fragmented"),
+        }
+    }
+
+    /// Where on the disk the first and last of a file's bytes are.
+    pub(super) fn position(first: u64, last: u64) -> String {
         let (a, b) = (size(first), size(last));
         if a == b {
             format!("at {a} into the disk")
         } else {
             format!("at {a} to {b} into the disk")
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_place_is_said_once_where_both_ends_read_alike() {
+        assert_eq!(position(2048, 2049), "at 2.0K into the disk");
+        assert_eq!(position(2048, 4096), "at 2.0K to 4.0K into the disk");
+        assert_eq!(extents_in_words(1, true), "1 extent");
+        assert_eq!(extents_in_words(2, false), "2 extents, fragmented");
     }
 }
 
@@ -411,10 +376,9 @@ mod runs {
 
 #[cfg(windows)]
 mod imp {
-    use ::std::ffi::{OsString, c_void};
+    use ::std::ffi::c_void;
     use ::std::fs;
     use ::std::mem::size_of;
-    use ::std::os::windows::ffi::{OsStrExt, OsStringExt};
     use ::std::os::windows::fs::MetadataExt;
     use ::std::os::windows::io::AsRawHandle;
     use ::std::path::Path;
@@ -426,8 +390,7 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         BusTypeAta, BusTypeNvme, BusTypeRAID, BusTypeSata, BusTypeSd, BusTypeUsb,
         FILE_ATTRIBUTE_COMPRESSED, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceW,
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+        GetVolumeNameForVolumeMountPointW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
@@ -438,7 +401,8 @@ mod imp {
     };
 
     use super::runs;
-    use crate::format::DisplaySize;
+    use super::words::{extents_in_words, position, size};
+    use crate::os::{until_nul, volume_root, wide};
 
     // `windows-sys` puts `CreateFileW` behind `Win32_Security` (for the security attributes
     // it takes, unused here); declared directly, as `os::windows` does.
@@ -471,10 +435,6 @@ mod imp {
     struct VolumeExtents {
         count: u32,
         extents: [DISK_EXTENT; 8],
-    }
-
-    fn size(bytes: u64) -> String {
-        DisplaySize(bytes as f64).to_string()
     }
 
     /// `DeviceIoControl` on `handle`: `Ok` with the bytes returned, `Err` with the error.
@@ -547,19 +507,6 @@ mod imp {
         Some(runs)
     }
 
-    /// The root of the volume holding `path` (`C:\`, or a mounted folder), NUL-terminated.
-    fn volume_root(path: &Path) -> Option<Vec<u16>> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
-        let mut root = [0u16; 1024];
-        // SAFETY: `wide` is NUL-terminated and `root` is as long as the length passed.
-        if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-            return None;
-        }
-        let len = root.iter().position(|&c| c == 0)?;
-        Some(root[..=len].to_vec())
-    }
-
     fn cluster_size(root: &[u16]) -> Option<u64> {
         let (mut per_cluster, mut per_sector) = (0u32, 0u32);
         // SAFETY: `root` is NUL-terminated, the two outputs are live, and the counts may be null.
@@ -604,10 +551,6 @@ mod imp {
                 CloseHandle(self.0);
             }
         }
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(::std::iter::once(0)).collect()
     }
 
     /// Where the volume at `root` lies: on one disk, at an offset into it, or over several.
@@ -678,7 +621,7 @@ mod imp {
         #[repr(C, align(8))]
         struct Buffer([u8; 1024]);
         let mut words = Vec::new();
-        let Some(device) = Device::open(&wide(&format!("\\\\.\\PhysicalDrive{disk}"))) else {
+        let Some(device) = Device::open(&wide(format!("\\\\.\\PhysicalDrive{disk}"))) else {
             return String::new();
         };
         let query = STORAGE_PROPERTY_QUERY {
@@ -771,12 +714,8 @@ mod imp {
         let resident = found.count == 0;
         let mut shape = if resident {
             "resident in the MFT".to_string()
-        } else if found.count == 1 {
-            "1 extent".to_string()
-        } else if found.contiguous {
-            format!("{} extents, contiguous", found.count)
         } else {
-            format!("{} extents, fragmented", found.count)
+            extents_in_words(found.count, found.contiguous)
         };
         // A compressed file's runs hold fewer bytes than its length too, so it is not called
         // sparse on that account.
@@ -798,9 +737,8 @@ mod imp {
         };
         // Named as a person would: the scan's paths are verbatim (`\\?\E:\`), and the volume's
         // path came out of one, so the panel said "(in \\?\E:)".
-        let mut in_volume = crate::format::without_verbatim_prefix(
-            &OsString::from_wide(&root[..root.len() - 1]).to_string_lossy(),
-        );
+        let mut in_volume =
+            crate::format::without_verbatim_prefix(&until_nul(&root).to_string_lossy());
         if in_volume.len() > 2 && in_volume.ends_with('\\') {
             in_volume.pop();
         }
@@ -822,15 +760,6 @@ mod imp {
             }
         }
         lines
-    }
-
-    fn position(first: u64, last: u64) -> String {
-        let (a, b) = (size(first), size(last));
-        if a == b {
-            format!("at {a} into the disk")
-        } else {
-            format!("at {a} to {b} into the disk")
-        }
     }
 }
 

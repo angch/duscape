@@ -321,9 +321,9 @@ fn a_mouse_press_event_reaches_the_board() {
         row,
         modifiers: KeyModifiers::NONE,
     });
-    crate::input::handle_keypress_normal_mode(&press, &mut app);
+    crate::input::handle_keypress_board(&press, &mut app);
     assert_eq!(selected_name(&app), Some(OsString::from("small")));
-    crate::input::handle_keypress_normal_mode(&press, &mut app);
+    crate::input::handle_keypress_board(&press, &mut app);
     assert_eq!(app.file_tree.get_current_path(), dir.join("small"));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -672,7 +672,7 @@ fn enter_on_a_file_leaves_nothing_to_go_back_to() {
 
     assert!(app.file_tree.current_folder_names.is_empty(), "not entered");
     assert!(
-        app.board.previous_indices_and_zoom_level.is_empty(),
+        app.board.previous_zoom_levels.is_empty(),
         "nothing recorded to go back to"
     );
     let _ = fs::remove_dir_all(&dir);
@@ -895,7 +895,7 @@ fn the_list_starts_with_the_keyboard_on_its_top_entry() {
 fn marked(app: &App<TestBackend>) -> Vec<String> {
     app.marked
         .iter()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|path| path[0].to_string_lossy().into_owned())
         .collect()
 }
 
@@ -1057,7 +1057,7 @@ fn ctrl_click_and_shift_arrow_events_reach_the_app() {
     let (dir, mut app) = app_with_two_folders("modifier_events");
     let _recorder = recording(&mut app, &dir);
     let (column, row) = list_row_of(&app, "loose.txt");
-    crate::input::handle_keypress_normal_mode(
+    crate::input::handle_keypress_board(
         &Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column,
@@ -1067,7 +1067,7 @@ fn ctrl_click_and_shift_arrow_events_reach_the_app() {
         &mut app,
     );
     assert_eq!(marked(&app), vec!["loose.txt"]);
-    crate::input::handle_keypress_normal_mode(
+    crate::input::handle_keypress_board(
         &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
         &mut app,
     );
@@ -1084,7 +1084,7 @@ fn a_shift_click_marks_the_range_from_the_entry_in_hand() {
     let (dir, mut app) = app_with_two_folders("shift_click");
     let _recorder = recording(&mut app, &dir);
     let shift_click = |app: &mut App<TestBackend>, (column, row): (u16, u16)| {
-        crate::input::handle_keypress_normal_mode(
+        crate::input::handle_keypress_board(
             &Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column,
@@ -1115,7 +1115,7 @@ fn press(app: &mut App<TestBackend>, c: char) {
         UiMode::DeleteFiles(files) => {
             crate::input::handle_keypress_delete_file_mode(&evt, app, &files);
         }
-        _ => crate::input::handle_keypress_normal_mode(&evt, app),
+        _ => crate::input::handle_keypress_board(&evt, app),
     }
 }
 
@@ -1676,7 +1676,7 @@ mod rescans {
             app.marked.is_empty(),
             "marks named entries of a folder that is gone"
         );
-        assert!(app.board.previous_indices_and_zoom_level.is_empty());
+        assert!(app.board.previous_zoom_levels.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1967,4 +1967,144 @@ fn a_folder_entered_during_the_scan_is_being_scanned_not_empty() {
         "after the scan: {screen}"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// What is in hand is an entry, not a place on the board: a relayout moves the tiles under it,
+/// and `d` or a Ctrl+click after one must not take whatever came to its place.
+mod kept_in_hand {
+    use super::*;
+
+    fn tree(root: &Path, files: &[(&str, u64, u64)]) -> FileTree {
+        let mut tree = FileTree::new(Folder::new(root), root);
+        for (name, size, apparent) in files {
+            let meta = libduscape::EntryMeta {
+                size: *size,
+                apparent: *apparent,
+                links: 1,
+                ..Default::default()
+            };
+            tree.add_entry(meta, &root.join(name));
+        }
+        tree
+    }
+
+    /// An app on `files`, each a name, its size on disk and its length, sizes on disk shown.
+    fn app_on(name: &str, files: &[(&str, u64, u64)]) -> (App<TestBackend>, PathBuf) {
+        let root = temp_app_dir(name);
+        let (sender, _) = mpsc::sync_channel(1);
+        let backend = TestBackend::new(120, 40);
+        let mut app = App::new(backend, root.clone(), sender, Keybinds::default(), false);
+        app.finish_scan(tree(&root, files));
+        app.start_ui();
+        (app, root)
+    }
+
+    fn targets(app: &App<TestBackend>) -> Vec<OsString> {
+        app.get_files_to_delete()
+            .iter()
+            .map(|file| file.path_to_file[0].clone())
+            .collect()
+    }
+
+    #[test]
+    fn deleting_every_entry_zoomed_empties_the_board() {
+        let dir = temp_app_dir("kept_zoom");
+        for name in ["one", "two"] {
+            fs::write(dir.join(name), vec![b'x'; 1000]).expect("write");
+        }
+        let mut app = app_with_scanned_dir(&dir, 120, 40);
+        app.zoom_in();
+        app.zoom_in();
+        assert_eq!(app.board.tiles.len(), 1, "a zoom leaves one on the board");
+        app.marked.replace([vec!["one".into()], vec!["two".into()]]);
+        let files = app.get_files_to_delete();
+        assert_eq!(files.len(), 2);
+        app.delete_files(&files);
+        assert!(app.board.tiles.is_empty());
+        assert!(app.get_files_to_delete().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_other_size_moves_the_tiles_not_the_selection() {
+        let files = [("long", 100, 900), ("mid", 300, 300), ("full", 500, 500)];
+        let (mut app, root) = app_on("kept_size", &files);
+        let (x, y) = centre_of(&app, "long");
+        app.click(MouseButton::Left, x, y);
+        for _ in 0..2 {
+            app.toggle_size();
+            assert_eq!(targets(&app), ["long"]);
+        }
+        app.zoom_in();
+        assert_eq!(
+            targets(&app),
+            ["long"],
+            "zoomed, its tile has another index"
+        );
+        app.reset_zoom();
+        assert_eq!(targets(&app), ["long"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_sizes_move_the_tiles_not_the_selection() {
+        let (mut app, root) = app_on("kept_scan", &[("a", 100, 100), ("b", 90, 90)]);
+        let (x, y) = centre_of(&app, "a");
+        app.click(MouseButton::Left, x, y);
+        app.finish_scan(tree(&root, &[("a", 100, 100), ("b", 900, 900)]));
+        app.render_and_update_board();
+        assert_eq!(targets(&app), ["a"]);
+        // Gone from the folder, it leaves nothing in hand rather than its neighbour.
+        app.finish_scan(tree(&root, &[("b", 900, 900), ("c", 5, 5)]));
+        app.render_and_update_board();
+        assert_eq!(targets(&app), Vec::<OsString>::new());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Up from a folder, the folder just left is in hand even where the scan has re-sorted what
+    /// is beside it since; and a tree without the folder shown starts at the root with nothing
+    /// picked, whatever it has of the same name there.
+    #[test]
+    fn what_is_in_hand_does_not_follow_to_another_folder() {
+        let deep = [("dir/same", 100, 100), ("dir/small", 1, 1), ("z", 50, 50)];
+        let (mut app, root) = app_on("kept_folder", &deep);
+        let (x, y) = centre_of(&app, "dir");
+        app.click(MouseButton::Left, x, y);
+        app.enter_selected();
+        let resorted = [("dir/same", 100, 100), ("dir/small", 1, 1), ("z", 500, 500)];
+        app.finish_scan(tree(&root, &resorted));
+        app.render_and_update_board();
+        app.go_up();
+        assert_eq!(targets(&app), ["dir"]);
+
+        app.enter_selected();
+        let (x, y) = centre_of(&app, "same");
+        app.click(MouseButton::Left, x, y);
+        assert!(app.cursor_chosen);
+        app.finish_scan(tree(&root, &[("same", 100, 100), ("z", 500, 500)]));
+        app.render_and_update_board();
+        assert!(app.file_tree.current_folder_names.is_empty());
+        assert!(!app.cursor_chosen);
+        assert_eq!(targets(&app), Vec::<OsString>::new());
+        assert!(app.board.previous_zoom_levels.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A selection of the whole of a large folder is marked, weighed and drawn in passes over
+    /// it, not in one for each mark.
+    #[test]
+    fn a_range_over_a_large_folder_is_marked_in_one_pass() {
+        let names: Vec<String> = (0..20_000).map(|index| format!("f{index:05}")).collect();
+        let files: Vec<(&str, u64, u64)> =
+            names.iter().map(|name| (name.as_str(), 10, 10)).collect();
+        let (mut app, root) = app_on("kept_large", &files);
+        let _recorder = recording(&mut app, &root);
+        let now = ::std::time::Instant::now();
+        app.mark_from(OsStr::new("f00000"), Vec::new(), 19_999, now);
+        app.render();
+        assert_eq!(targets(&app).len(), 20_000);
+        assert_eq!(marked(&app)[..2], ["f00000", "f00001"]);
+        assert!(app.preview_caption().starts_with("20,000 marked"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

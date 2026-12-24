@@ -3,7 +3,7 @@ use ::std::ffi::OsString;
 use libduscape::tiles::{FileType, Tile};
 use ratatui::style::{Color, Modifier};
 
-use super::tile_style;
+use super::{draw_tile_text_on_grid, tile_style};
 
 fn sample_tile(file_type: FileType, width: u16) -> Tile {
     Tile {
@@ -234,4 +234,21 @@ fn the_small_files_mark_is_one_cell_wide() {
     assert_eq!(super::SMALL_FILE.width(), 1);
     assert_eq!(super::SMALL_FILE.width_cjk(), 1, "not ambiguous width");
     assert_eq!("□".width_cjk(), 2, "what the check catches");
+}
+
+/// Emoji whose characters' widths add up to half what they take on screen: the line was left
+/// longer than its tile, and centring it subtracted past zero — a panic in a debug build, text
+/// off the screen in a release.
+#[test]
+fn a_name_of_wide_emoji_is_drawn_within_its_tile() {
+    use ::ratatui::buffer::Buffer;
+    use ::ratatui::layout::Rect;
+    let mut tile = sample_tile(FileType::File, 12);
+    tile.name = OsString::from("\u{2764}\u{fe0f}".repeat(8));
+    let mut buf = Buffer::empty(Rect::new(0, 0, 60, 20));
+    draw_tile_text_on_grid(&mut buf, &tile, false, false, true);
+    let outside = (tile.x + tile.width..60)
+        .flat_map(|x| (0..20).map(move |y| (x, y)))
+        .all(|at| buf[at].symbol() == " ");
+    assert!(outside, "{buf:?}");
 }

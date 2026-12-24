@@ -58,6 +58,14 @@ impl Rect {
     }
 }
 
+/// What was drawn under a point, of `parts` as last painted: a breadcrumb, a button, a row.
+pub fn part_at<T: Copy>(parts: &[(Rect, T)], x: f64, y: f64) -> Option<T> {
+    parts
+        .iter()
+        .find(|(rect, _)| rect.contains(x, y))
+        .map(|&(_, part)| part)
+}
+
 /// Where each part of the window is, in points from the top left.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Layout {

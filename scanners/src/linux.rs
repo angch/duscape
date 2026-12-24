@@ -13,20 +13,20 @@
 //! of thousands has its stats shared over helper threads: both for the cold cache, where a stat
 //! of an inode not in core is a disk read (see `docs/scan-performance.md`, "Cold cache").
 
+use ::std::collections::HashMap;
 use ::std::ffi::OsStr;
 use ::std::mem::MaybeUninit;
 use ::std::os::fd::{AsFd, BorrowedFd};
 use ::std::os::unix::ffi::OsStrExt;
 use ::std::path::{Path, PathBuf};
-use ::std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use ::std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use ::std::sync::{Arc, Condvar, Mutex};
-use ::std::thread::JoinHandle;
+use ::std::sync::atomic::Ordering;
+use ::std::sync::{Arc, Mutex};
 
 use ::rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, StatxFlags, openat};
 
 use super::{DirEntries, EntryMeta, ScanOptions};
-use crate::focus::{self, Focus, FocusWatch};
+use crate::focus::Focus;
+use crate::queue::{BatchWalk, Outbox, Place};
 
 pub(crate) mod btrfs;
 mod crossing;
@@ -38,23 +38,30 @@ mod reflink;
 pub(crate) mod stat;
 
 pub use crossing::walk_would_enter;
-use crossing::{loops_back, same_filesystem};
+use crossing::{is_directory, loops_back, same_filesystem};
 pub use environment::environment;
 pub(crate) use mounts::mount_of;
 pub(crate) use stat::statx;
 use stat::{NO_STATX, device_of};
 
 /// One directory waiting to be read.
-struct Job {
+pub(crate) struct Job {
     path: Arc<Path>,
     /// Depth below the scan root, which is depth 0.
     depth: usize,
+    on: Mounted,
+}
+
+/// What a directory's mount says of everything under it, decided once where the walk entered it
+/// and handed down from folder to folder.
+#[derive(Clone)]
+struct Mounted {
     /// The filesystem this directory lives on. An entry inside it reporting a different device is
     /// a mount point, which is the only place the walk has to decide whether to cross.
     device: u64,
-    /// Whether *this* filesystem can share extents between files, decided once when the walk
-    /// entered it. Not a property of the scan root: on btrfs every subvolume and snapshot is its
-    /// own `st_dev`, and they are precisely where the sharing is.
+    /// Whether *this* filesystem can share extents between files. Not a property of the scan
+    /// root: on btrfs every subvolume and snapshot is its own `st_dev`, and they are precisely
+    /// where the sharing is.
     reflinks: bool,
     /// What this filesystem's physical extent offsets are offsets *into*, for telling apart the
     /// same offset on two filesystems. The device, except on btrfs: there every subvolume and
@@ -67,6 +74,29 @@ struct Job {
     /// The block device under this filesystem, open for reading, where the caller may (root):
     /// the directories' blocks are read ahead through it. See [`dirblocks`].
     dirblocks: Option<Arc<dirblocks::Device>>,
+    /// The folders of this mount an earlier one shows already, to be left empty
+    /// ([`mounts::shown_already`]); `None` for nearly every mount.
+    shown_already: Option<Arc<HashMap<PathBuf, PathBuf>>>,
+}
+
+impl Mounted {
+    /// On `device`, a filesystem of `kind`.
+    fn on(device: u64, kind: &filesystem::Kind, shared: &Shared) -> Self {
+        Self {
+            device,
+            reflinks: kind.reflinks,
+            extent_space: kind.extent_space.unwrap_or(device),
+            compressed_sizes: kind.compressed_sizes,
+            dirblocks: kind.ext.then(|| shared.device_for(device)).flatten(),
+            shown_already: None,
+        }
+    }
+}
+
+impl Place for Job {
+    fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl Job {
@@ -76,11 +106,10 @@ impl Job {
         Self {
             path: Arc::clone(&self.path),
             depth: self.depth,
-            device: self.device,
-            reflinks: false,
-            extent_space: self.extent_space,
-            compressed_sizes: self.compressed_sizes,
-            dirblocks: self.dirblocks.clone(),
+            on: Mounted {
+                reflinks: false,
+                ..self.on.clone()
+            },
         }
     }
 }
@@ -91,22 +120,6 @@ const NOT_PROBED: &str = "shared extents not probed under this folder: its snaps
     inside it is counted once each";
 
 struct Shared {
-    /// Directories no worker has claimed. Workers keep most of their own findings on a local
-    /// stack and only publish here when nobody else has anything to do, so this lock is taken a
-    /// few thousand times rather than once per directory.
-    jobs: Mutex<Vec<Job>>,
-    ready: Condvar,
-    /// `jobs.len()`, readable without taking the lock, to decide whether donating is worthwhile.
-    queued: AtomicUsize,
-    /// Directories discovered but not yet finished, wherever they are currently held. The walk is
-    /// over exactly when this reaches zero, which a worker looking at an empty queue cannot tell
-    /// from "the others have not published yet".
-    pending: AtomicUsize,
-    /// Set when the consumer goes away, so workers stop rather than walk the rest of the tree.
-    ///
-    /// Draining the channel on drop is not enough on its own: draining makes every send succeed,
-    /// so the workers happily finish the whole scan while the consumer waits to join them.
-    stop: AtomicBool,
     /// The scan root, for deciding whether a bind mount's source is inside the scan.
     root: Arc<Path>,
     /// How many workers the walk was given: the most helpers one directory's stats are shared
@@ -120,11 +133,9 @@ struct Shared {
     root_space: u64,
     /// Each mount point in the table and the id of what shows there, built from it the first
     /// time a kernel that cannot say (before 5.8) leaves the walk to ask; see [`Shared::mounted_at`].
-    points: ::std::sync::OnceLock<::std::collections::HashMap<PathBuf, u64>>,
+    points: ::std::sync::OnceLock<HashMap<PathBuf, u64>>,
     /// The block devices opened for [`dirblocks`], by `st_dev`; `None` where one could not be.
-    devices: Mutex<::std::collections::HashMap<u64, Option<Arc<dirblocks::Device>>>>,
-    /// The folder the user is in, which the walk reads toward first (`crate::focus`).
-    focus: Focus,
+    devices: Mutex<HashMap<u64, Option<Arc<dirblocks::Device>>>>,
     /// A snapshot folder left out beside an ancestor of the scan root, if there is one: the
     /// root is under a share with snapshots, and nothing in the scan is probed for shared
     /// extents ([`libduscape::nas::snapshots_left_out_above`]).
@@ -148,6 +159,12 @@ impl Shared {
             .copied()
     }
 
+    /// [`mounts::shown_already`] of the mount `id` at `at`, `None` when there is nothing.
+    fn shown_already(&self, id: u64, at: &Path) -> Option<Arc<HashMap<PathBuf, PathBuf>>> {
+        let shown = mounts::shown_already(self.mount_table(), id, at, &self.root);
+        (!shown.is_empty()).then(|| Arc::new(shown))
+    }
+
     /// The block device under `device`, opened the first time it is asked for.
     fn device_for(&self, device: u64) -> Option<Arc<dirblocks::Device>> {
         self.devices
@@ -156,53 +173,6 @@ impl Shared {
             .entry(device)
             .or_insert_with(|| dirblocks::Device::open(device).map(Arc::new))
             .clone()
-    }
-
-    /// Wait for a directory published by another worker, or for the walk to end: one toward
-    /// the focus if there is one, else the last published.
-    fn steal(&self, focus: &mut FocusWatch) -> Option<Job> {
-        let mut jobs = self.jobs.lock().expect("scan queue poisoned");
-        loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            if let Some(job) =
-                focus::take_toward(focus, &mut jobs, |job| &job.path).or_else(|| jobs.pop())
-            {
-                self.queued.store(jobs.len(), Ordering::Relaxed);
-                return Some(job);
-            }
-            if self.pending.load(Ordering::Acquire) == 0 {
-                return None;
-            }
-            jobs = self.ready.wait(jobs).expect("scan queue poisoned");
-        }
-    }
-
-    /// Publish half of a worker's local stack so idle workers have something to take.
-    fn donate(&self, local: &mut Vec<Job>) {
-        let donated = local.len() / 2;
-        let mut jobs = self.jobs.lock().expect("scan queue poisoned");
-        // The oldest half goes: those are the shallowest, and so the most likely to have deep
-        // subtrees of their own to spread around in turn.
-        jobs.extend(local.drain(..donated));
-        self.queued.store(jobs.len(), Ordering::Relaxed);
-        self.ready.notify_all();
-    }
-
-    /// Retire `count` directories that will not be walked after all, waking everyone if that was
-    /// the last outstanding work.
-    fn retire(&self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        if self.pending.fetch_sub(count, Ordering::AcqRel) == count {
-            // Taking the lock before signalling is what makes this safe against a worker that has
-            // just read `pending` as non-zero and is about to wait: it still holds the lock, so
-            // this blocks until it has released it inside `wait`.
-            let _jobs = self.jobs.lock().expect("scan queue poisoned");
-            self.ready.notify_all();
-        }
     }
 }
 
@@ -217,20 +187,25 @@ const WANTED: StatxFlags = StatxFlags::TYPE
     // Free with the rest, and only looked at on a mount root: see `mounts`.
     .union(StatxFlags::MNT_ID);
 
-/// Read one directory, returning its entries and the subdirectories to descend into.
 /// What one entry came to.
 struct Inspected {
     meta: EntryMeta,
-    child: Option<Job>,
+    descent: Descent,
     later: bool,
-    /// A directory not walked because it is one of its own ancestors again: which one.
-    loops_to: Option<PathBuf>,
+}
+
+/// Whether the walk goes into a directory.
+enum Descent {
+    Into(Job),
+    /// Not: a bind mount's duplicate, a snapshot left out, a pseudo or network filesystem, or
+    /// `-x`'s boundary.
+    LeaveOut,
+    /// Not: a mount of this ancestor of its own inside itself.
+    Loop(PathBuf),
 }
 
 /// Whether the walk goes down into the directory `name` of `job`, and the job that walks it:
-/// the one decision the walk makes at a mount point. `(None, Some(ancestor))` is a mount of
-/// a directory inside itself; `(None, None)` a bind mount's duplicate, a snapshot left out,
-/// a pseudo or network filesystem, or `-x`'s boundary.
+/// the one decision the walk makes at a mount point.
 fn descend_into(
     dir: BorrowedFd<'_>,
     name: &::std::ffi::CStr,
@@ -239,74 +214,64 @@ fn descend_into(
     scan_device: u64,
     shared: &Shared,
     stat: &::rustix::fs::Statx,
-) -> (Option<Job>, Option<PathBuf>) {
+) -> Descent {
     let device = device_of(stat);
+    let inode = stat.stx_ino;
     let path = job.path.join(OsStr::from_bytes(name.to_bytes()));
-    // A mount root showing a directory the walk reaches anyway — a bind mount of a folder
-    // inside the scan, or a second mount of a filesystem already in it — is left empty:
-    // same `st_dev`, often, so nothing below would notice the files were seen already.
+    if let Some(there) = job
+        .on
+        .shown_already
+        .as_ref()
+        .and_then(|shown| shown.get(&path))
+        && is_directory(there, device, inode)
+    {
+        return Descent::LeaveOut;
+    }
+    // Everything below a mount point is on one filesystem, already judged, so what follows
+    // costs a `statfs` a mount rather than one a directory.
     let (mount_root, mount_id) = mount_of(stat, || shared.mounted_at(&path));
-    let duplicate = mount_root && {
-        mounts::reached_elsewhere(
-            shared.mount_table(),
-            mount_id,
-            &path,
-            &shared.root,
-            |path| {
-                statx(
-                    rustix::fs::CWD,
-                    path.as_os_str(),
-                    AtFlags::NO_AUTOMOUNT,
-                    StatxFlags::INO,
-                )
-                .is_ok_and(|other| device_of(&other) == device && other.stx_ino == stat.stx_ino)
-            },
-        )
-    };
-    // A different device means this entry is a mount point, and the only point at which
-    // the walk has a decision to make. Everything below it is on one filesystem, already
-    // judged, so the `statfs` costs one call per mount rather than one per directory.
-    let crossing = device != job.device;
-    let (allowed, reflinks, extent_space, compressed_sizes, dirblocks, btrfs) = if crossing {
+    let crossing = device != job.on.device;
+    let mut on = job.on.clone();
+    if crossing {
         let kind = filesystem::classify_with(&path, shared.mount_table());
-        let same_filesystem = same_filesystem(device, &kind, scan_device, shared.root_space);
-        (
-            (!options.one_file_system || same_filesystem) && !kind.pseudo && !kind.network,
-            kind.reflinks,
-            kind.extent_space.unwrap_or(device),
-            kind.compressed_sizes,
-            kind.ext.then(|| shared.device_for(device)).flatten(),
-            kind.btrfs,
-        )
-    } else {
-        (
-            true,
-            job.reflinks,
-            job.extent_space,
-            job.compressed_sizes,
-            job.dirblocks.clone(),
-            false,
-        )
-    };
+        let stays = !options.one_file_system
+            || same_filesystem(device, &kind, scan_device, shared.root_space);
+        let snapshot = btrfs::snapshot_left_out(options.snapshots, kind.btrfs, inode, || {
+            btrfs::subvolume::is_read_only(dir, name)
+        });
+        if !stays || kind.pseudo || kind.network || snapshot {
+            return Descent::LeaveOut;
+        }
+        on = Mounted {
+            shown_already: on.shown_already,
+            ..Mounted::on(device, &kind, shared)
+        };
+    }
+    if mount_root {
+        let table = shared.mount_table();
+        // A mount root showing a directory the walk reaches anyway — a bind mount of a folder
+        // inside the scan, or a second mount of a filesystem already in it — is left empty:
+        // same `st_dev`, often, so nothing below would notice the files were seen already.
+        if mounts::reached_elsewhere(table, mount_id, &path, &shared.root, |there| {
+            is_directory(there, device, inode)
+        }) {
+            return Descent::LeaveOut;
+        }
+        on.shown_already = shared.shown_already(mount_id, &path);
+    }
     // A mount of a directory inside itself, or of one above the scan: walked, it would hold
     // itself again, and again. Only a mount can do this — Linux has no directory hard links —
     // so the ancestors are asked only at a mount root or a crossing, which is rare.
-    let loops_to = (mount_root || crossing)
-        .then(|| loops_back(&path, device, stat.stx_ino))
-        .flatten();
-    let snapshot = btrfs::snapshot_left_out(options.snapshots, btrfs, stat.stx_ino, || {
-        btrfs::subvolume::is_read_only(dir, name)
-    });
-    let child = (allowed && !duplicate && !snapshot && loops_to.is_none()).then(|| Job {
+    if (mount_root || crossing)
+        && let Some(ancestor) = loops_back(&path, device, inode)
+    {
+        return Descent::Loop(ancestor);
+    }
+    Descent::Into(Job {
         path: Arc::from(path.as_path()),
         depth: job.depth + 1,
-        device,
-        reflinks,
-        extent_space,
-        compressed_sizes,
-        dirblocks,
-    });
-    (child, loops_to)
+        on,
+    })
 }
 
 /// One entry of a listing: `statx` and everything decided from it.
@@ -339,7 +304,7 @@ fn inspect(
     // `stx_blocks` on btrfs is the size before compression. Where the extents can be read,
     // what they occupy is the size on disk. A single block cannot be made smaller, so a file
     // of one block (or an inline one) is not asked about.
-    let compressed = match job.compressed_sizes {
+    let compressed = match job.on.compressed_sizes {
         filesystem::Compressed::Never => false,
         filesystem::Compressed::Marked => stat
             .stx_attributes
@@ -358,9 +323,9 @@ fn inspect(
     // or FUSE mount reached part-way through a scan must not be probed: those are excluded by
     // magic number rather than by device, which also lets btrfs subvolumes and a second XFS
     // volume be probed, and they are exactly where the sharing lives.
-    let may_share = job.reflinks && device == job.device && kind == FileType::RegularFile;
+    let may_share = job.on.reflinks && device == job.on.device && kind == FileType::RegularFile;
     let shared_extent = if may_share && allocated >= reflink::PROBE_ABOVE_BYTES {
-        reflink::shared_identity(dir, name, job.extent_space).unwrap_or(0)
+        reflink::shared_identity(dir, name, job.on.extent_space).unwrap_or(0)
     } else {
         0
     };
@@ -372,10 +337,10 @@ fn inspect(
         && stat.stx_size > 2048
         && stat.stx_nlink == 1;
 
-    let (child, loops_to) = if is_dir && descend {
+    let descent = if is_dir && descend {
         descend_into(dir, name, job, options, scan_device, shared, &stat)
     } else {
-        (None, None)
+        Descent::LeaveOut
     };
 
     Ok(Inspected {
@@ -387,9 +352,8 @@ fn inspect(
             is_dir,
             shared_extent,
         },
-        child,
+        descent,
         later,
-        loops_to,
     })
 }
 
@@ -401,6 +365,19 @@ struct Listed {
     len: u32,
 }
 
+/// What a worker keeps from one directory to the next.
+#[derive(Default)]
+struct Kept {
+    prefetch: dirblocks::Prefetcher,
+    /// The listing's two buffers. Grown afresh for every directory, a name at a time from
+    /// nothing, they had every worker in glibc's `realloc` for chunks last freed by another
+    /// thread, and so in that thread's arena behind its lock: 0.4 s for a walk of 0.07, once
+    /// something unrelated (`docs/scan-performance.md`, "The listing's buffers") had put
+    /// chunks of that size in the way.
+    names: Vec<u8>,
+    listed: Vec<Listed>,
+}
+
 /// A directory with at least this many entries has its `statx` calls shared out over helper
 /// threads, `STAT_CHUNK` each, rather than made one after another by the worker that listed it.
 ///
@@ -410,16 +387,19 @@ struct Listed {
 /// microseconds each and the threads are not worth spawning below a few thousand of them.
 const STAT_SHARED_ABOVE: usize = 2048;
 const STAT_CHUNK: usize = 1024;
+/// Bytes of names a worker keeps room for between directories.
+const NAMES_KEPT: usize = 256 * 1024;
 
+/// Read one directory, returning its entries and the subdirectories to descend into.
 fn read_directory(
     job: &Job,
     options: &ScanOptions,
     scan_device: u64,
     shared: &Shared,
-    prefetch: &mut dirblocks::Prefetcher,
+    kept: &mut Kept,
 ) -> (DirEntries, Vec<Job>) {
     let mut directory = DirEntries::new(Arc::clone(&job.path));
-    directory.extent_space = job.extent_space;
+    directory.extent_space = job.on.extent_space;
     let mut children = Vec::new();
 
     let dir = match openat(
@@ -437,18 +417,21 @@ fn read_directory(
 
     // Before this directory's blocks are read: ask where they are, and read the run they are in
     // through the device, so that the next directories' blocks are in core when they are opened.
-    if let Some(device) = &job.dirblocks
+    if let Some(device) = &job.on.dirblocks
         && let Some(at) = reflink::first_extent(dir.as_fd())
     {
-        prefetch.ahead(device, at);
+        kept.prefetch.ahead(device, at);
     }
 
     let descend = options.max_depth.is_none_or(|max| job.depth + 1 < max);
-    let (arena, listed) = list(dir.as_fd(), &mut directory);
+    list(dir.as_fd(), &mut directory, kept);
+    let Kept { names, listed, .. } = &*kept;
+    // Every entry is one of these and its name without its NUL: room for them all at once.
+    directory.reserve(listed.len(), names.len() - listed.len());
 
     let name_of = |l: &Listed| -> &::std::ffi::CStr {
         let start = l.offset as usize;
-        ::std::ffi::CStr::from_bytes_with_nul(&arena[start..start + l.len as usize])
+        ::std::ffi::CStr::from_bytes_with_nul(&names[start..start + l.len as usize])
             .expect("stored with its NUL")
     };
 
@@ -457,7 +440,7 @@ fn read_directory(
     // which are not counted, and on a NAS's kernel the probe is most of the walk. Decided
     // from the names before any file is looked at, so the share's own files are spared too.
     let unprobed_job;
-    let job = if job.reflinks
+    let job = if job.on.reflinks
         && let Some(known) = libduscape::nas::snapshots_left_out_among(
             listed
                 .iter()
@@ -501,11 +484,11 @@ fn read_directory(
 
     let helpers = (listed.len() / STAT_CHUNK).min(shared.threads);
     if listed.len() >= STAT_SHARED_ABOVE && helpers > 1 {
-        for (l, found) in listed.iter().zip(inspect_shared(&listed, helpers, look)) {
+        for (l, found) in listed.iter().zip(inspect_shared(listed, helpers, look)) {
             keep(&mut directory, l, found);
         }
     } else {
-        for l in &listed {
+        for l in listed {
             keep(&mut directory, l, look(l));
         }
     }
@@ -522,11 +505,15 @@ fn read_directory(
 /// disk has far more to gain from a seek order than that. The names are copied into one arena
 /// with their NULs, since `RawDir` reuses its buffer; a listing error is counted in
 /// `directory` and ends the listing.
-fn list(dir: BorrowedFd<'_>, directory: &mut DirEntries) -> (Vec<u8>, Vec<Listed>) {
+fn list(dir: BorrowedFd<'_>, directory: &mut DirEntries, kept: &mut Kept) {
     let mut buffer = [MaybeUninit::<u8>::uninit(); 64 * 1024];
     let mut reader = RawDir::new(dir, &mut buffer);
-    let mut arena: Vec<u8> = Vec::new();
-    let mut listed: Vec<Listed> = Vec::new();
+    let Kept { names, listed, .. } = kept;
+    names.clear();
+    listed.clear();
+    // One directory of a million entries is not to cost every worker its room for good.
+    names.shrink_to(NAMES_KEPT);
+    listed.shrink_to(NAMES_KEPT / 16);
     while let Some(entry) = reader.next() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -551,13 +538,12 @@ fn list(dir: BorrowedFd<'_>, directory: &mut DirEntries) -> (Vec<u8>, Vec<Listed
         let bytes = name.to_bytes_with_nul();
         listed.push(Listed {
             ino: entry.ino(),
-            offset: u32::try_from(arena.len()).expect("a directory's names fit in 4 GiB"),
+            offset: u32::try_from(names.len()).expect("a directory's names fit in 4 GiB"),
             len: u32::try_from(bytes.len()).expect("a name fits in 4 GiB"),
         });
-        arena.extend_from_slice(bytes);
+        names.extend_from_slice(bytes);
     }
     listed.sort_unstable_by_key(|l| l.ino);
-    (arena, listed)
 }
 
 /// What `inspect` found of the entry `name`, put into `directory`: its metadata, the job for
@@ -578,20 +564,19 @@ fn keep(
             return;
         }
     };
-    // A share's snapshots, seen over the network: listed, not entered.
-    let left_out = directory.leave_out(name, found.child.is_some(), snapshots);
-    if !left_out && let Some(child) = found.child {
-        children.push(child);
-    }
-    if let Some(ancestor) = &found.loops_to {
-        directory.note(
+    match found.descent {
+        // A share's snapshots, seen over the network: listed, not entered.
+        Descent::Into(_) if directory.leave_out(name, true, snapshots) => {}
+        Descent::Into(child) => children.push(child),
+        Descent::LeaveOut => {}
+        Descent::Loop(ancestor) => directory.note(
             "loop",
             Some(name),
             format!(
                 "a mount of {} inside itself; not walked again",
                 ancestor.display()
             ),
-        );
+        ),
     }
     if found.later {
         directory
@@ -629,55 +614,31 @@ fn inspect_shared<'a, T: Send>(
 
 pub(crate) use reflink::shared_identity;
 
-/// A walk in progress. Dropping it stops the workers rather than waiting for the tree.
-pub struct LinuxWalk {
-    batches: Receiver<Vec<DirEntries>>,
-    /// The batch currently being handed out one directory at a time.
-    current: ::std::vec::IntoIter<DirEntries>,
-    shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
-}
-
-impl Iterator for LinuxWalk {
-    type Item = DirEntries;
-
-    fn next(&mut self) -> Option<DirEntries> {
-        loop {
-            if let Some(directory) = self.current.next() {
-                return Some(directory);
-            }
-            self.current = self.batches.recv().ok()?.into_iter();
-        }
-    }
-}
-
-impl Drop for LinuxWalk {
-    fn drop(&mut self) {
-        {
-            // Under the lock, for the reason `retire` gives: a worker that has read `pending` as
-            // non-zero and is about to `wait` still holds it, so it cannot miss this. Setting the
-            // flag outside the lock happens to be rescued by the retire-to-zero path, but only by
-            // an argument several steps long, and this removes the need for it.
-            let _jobs = self.shared.jobs.lock().expect("scan queue poisoned");
-            self.shared.stop.store(true, Ordering::Relaxed);
-            self.shared.ready.notify_all();
-        }
-        // Waking them is not enough on its own: the flag alone leaves a blocked sender blocked,
-        // and draining alone lets the workers finish the entire scan.
-        while self.batches.recv().is_ok() {}
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-
 /// Walk `root` with `threads` workers, yielding one [`DirEntries`] per directory.
-pub fn walk_linux(root: &Path, threads: usize, options: ScanOptions, focus: &Focus) -> LinuxWalk {
+pub(crate) fn walk_linux(
+    root: &Path,
+    threads: usize,
+    options: ScanOptions,
+    focus: &Focus,
+) -> BatchWalk<Job> {
+    let root: PathBuf = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    walk_within(&root, &root, threads, options, focus)
+}
+
+/// [`walk_linux`] of `root`, a folder of a scan of `scan_root` whose other part is read another
+/// way (`crate::ext4`): what the rest of the scan reaches is left out here, as it would be had
+/// one walk read it all. Both canonical.
+pub(crate) fn walk_within(
+    scan_root: &Path,
+    root: &Path,
+    threads: usize,
+    options: ScanOptions,
+    focus: &Focus,
+) -> BatchWalk<Job> {
     if ::std::env::var_os("DUSCAPE_NO_STATX").is_some() {
         NO_STATX.store(true, Ordering::Relaxed);
     }
-    let root: PathBuf = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let root: Arc<Path> = Arc::from(root.as_path());
+    let root: Arc<Path> = Arc::from(root);
 
     let scan_device = statx(
         rustix::fs::CWD,
@@ -695,126 +656,50 @@ pub fn walk_linux(root: &Path, threads: usize, options: ScanOptions, focus: &Foc
         None
     };
     let shared = Arc::new(Shared {
-        jobs: Mutex::new(Vec::new()),
-        ready: Condvar::new(),
-        queued: AtomicUsize::new(1),
-        pending: AtomicUsize::new(1),
-        stop: AtomicBool::new(false),
-        root: Arc::clone(&root),
+        root: Arc::from(scan_root),
         threads,
         mounts: ::std::sync::OnceLock::new(),
         root_space: root_kind.extent_space.unwrap_or(scan_device),
         points: ::std::sync::OnceLock::new(),
-        devices: Mutex::new(::std::collections::HashMap::new()),
-        focus: focus.clone(),
+        devices: Mutex::new(HashMap::new()),
         unprobed_above,
     });
-    shared.jobs.lock().expect("scan queue poisoned").push(Job {
+    let first = Job {
         path: Arc::clone(&root),
         depth: 0,
-        device: scan_device,
-        reflinks: root_kind.reflinks && shared.unprobed_above.is_none(),
-        extent_space: root_kind.extent_space.unwrap_or(scan_device),
-        compressed_sizes: root_kind.compressed_sizes,
-        dirblocks: root_kind
-            .ext
-            .then(|| shared.device_for(scan_device))
-            .flatten(),
-    });
-
-    // Bounded so a slow consumer bounds the walk's memory rather than letting it run ahead of the
-    // tree by the whole filesystem.
-    let (sender, batches): (SyncSender<Vec<DirEntries>>, Receiver<Vec<DirEntries>>) =
-        sync_channel(64);
-
-    let donate_below = threads;
-
-    let workers = (0..threads)
-        .map(|_| {
+        on: Mounted {
+            reflinks: root_kind.reflinks && shared.unprobed_above.is_none(),
+            // Asked of a part of a scan alone: the scan's own root is shown by no mount before
+            // it that is inside it.
+            shown_already: (scan_root != &*root)
+                .then(|| mounts::holding(shared.mount_table(), &root))
+                .flatten()
+                .and_then(|mount| shared.shown_already(mount.id, &mount.point)),
+            ..Mounted::on(scan_device, &root_kind, &shared)
+        },
+    };
+    BatchWalk::start(
+        first,
+        threads,
+        || focus.watch_under(&root),
+        move || {
             let shared = Arc::clone(&shared);
-            let sender = sender.clone();
-            ::std::thread::spawn(move || {
-                worker(&shared, &sender, options, scan_device, donate_below);
-            })
-        })
-        .collect();
-
-    LinuxWalk {
-        batches,
-        current: Vec::new().into_iter(),
-        shared,
-        workers,
-    }
-}
-
-/// How many entries a worker accumulates before handing a batch to the consumer.
-///
-/// One directory per channel message costs a lock per directory and wakes the consumer 300,000
-/// times on a whole-disk scan; batching makes the channel disappear from the profile.
-const SEND_BATCH: usize = 4096;
-
-fn worker(
-    shared: &Shared,
-    sender: &SyncSender<Vec<DirEntries>>,
-    options: ScanOptions,
-    scan_device: u64,
-    donate_below: usize,
-) {
-    let mut local: Vec<Job> = Vec::new();
-    let mut outbox: Vec<DirEntries> = Vec::new();
-    let mut outbox_entries = 0usize;
-    let mut prefetch = dirblocks::Prefetcher::default();
-    let mut focus = shared.focus.watch_under(&shared.root);
-
-    // Every job on `local` is counted in `pending`, so any path out of this function has to hand
-    // the whole stack back or the walk never finishes.
-    macro_rules! abandon {
-        () => {{
-            shared.retire(1 + local.len());
-            return;
-        }};
-    }
-
-    while let Some(job) = local.pop().or_else(|| shared.steal(&mut focus)) {
-        let (directory, children) =
-            read_directory(&job, &options, scan_device, shared, &mut prefetch);
-
-        // `max(1)` so that a run of empty directories still flushes. Counting only entries, a
-        // worker walking a wide tree of empty directories would hold every one of them until it
-        // ran out of work, and the consumer would sit idle waiting for a batch that never filled.
-        outbox_entries += directory.len().max(1);
-        outbox.push(directory);
-        if outbox_entries >= SEND_BATCH {
-            outbox_entries = 0;
-            if sender.send(::std::mem::take(&mut outbox)).is_err() {
-                abandon!();
+            let mut kept = Kept::default();
+            move |job: &Job, outbox: &mut Outbox<'_>| {
+                let (directory, mut children) =
+                    read_directory(job, &options, scan_device, &shared, &mut kept);
+                outbox.push(directory);
+                // The children come in inode order and the last is read next, so they go on
+                // reversed: the smallest inode is read next. On ext4 a directory's blocks are
+                // allocated in its inode's block group, so this walks the disk forwards through
+                // each subtree — the directory blocks of a 31k-directory tree fall into 6k
+                // contiguous runs this way against 25k in readdir order, and a single-threaded
+                // cold walk took 6.2s against 7.3s. (Serving the whole queue in inode order,
+                // not just each directory's children, halves the runs again but cost 6% warm in
+                // sorting; see `docs/scan-performance.md`, "Cold cache".)
+                children.reverse();
+                children
             }
-        }
-        if shared.stop.load(Ordering::Relaxed) {
-            abandon!();
-        }
-
-        shared.pending.fetch_add(children.len(), Ordering::Relaxed);
-        // The children come in inode order and the stack is popped from the end, so they go on
-        // reversed: the smallest inode is read next. On ext4 a directory's blocks are allocated in
-        // its inode's block group, so this walks the disk forwards through each subtree — the
-        // directory blocks of a 31k-directory tree fall into 6k contiguous runs this way against
-        // 25k in readdir order, and a single-threaded cold walk took 6.2s against 7.3s. (Serving
-        // the whole queue in inode order, not just each directory's children, halves the runs
-        // again but cost 6% warm in sorting; see `docs/scan-performance.md`, "Cold cache".)
-        let pushed = children.len();
-        local.extend(children.into_iter().rev());
-        // The folder the user is in, and the way down to it, before anything else.
-        focus::arrange(&mut focus, &mut local, pushed, |job| &job.path);
-        // Publish while the queue is thin enough that a worker could be about to go idle, rather
-        // than only when it is empty: by the time it is empty the others are already asleep.
-        if local.len() > 1 && shared.queued.load(Ordering::Relaxed) < donate_below {
-            shared.donate(&mut local);
-        }
-        shared.retire(1);
-    }
-
-    if !outbox.is_empty() {
-        let _ = sender.send(outbox);
-    }
+        },
+    )
 }

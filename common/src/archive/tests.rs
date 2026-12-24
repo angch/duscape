@@ -376,3 +376,31 @@ fn malformed_index_records_are_errors_not_partial_successes() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// An entry nested past `MAX_DEPTH` is left out, and the index says it is not whole; the
+/// entries around it are listed, and what follows it is still checked.
+#[test]
+fn an_entry_nested_past_the_depth_limit_is_left_out_and_said() {
+    let deepest = "d/".repeat(super::MAX_DEPTH - 1) + "f";
+    let deeper = format!("d/{deepest}");
+    let dir = temp("depth");
+    let path = dir.join("deep.zip");
+    let read = |entries: &[(&str, &[u8])]| {
+        ::std::fs::write(&path, super::stored_zip(entries)).expect("write");
+        read_index(&path).expect("read")
+    };
+    let whole = read(&[(&deepest, b"x"), ("after", b"x")]);
+    assert_eq!((whole.members.len(), whole.truncated), (2, false));
+    let cut = read(&[(&deepest, b"x"), (&deeper, b"x"), ("after", b"x")]);
+    assert_eq!(paths(&cut.members), [deepest.as_str(), "after"]);
+    assert!(cut.truncated);
+    let mut bytes = super::stored_zip(&[(&deeper, b"x")]);
+    let end = bytes.len() - 22;
+    bytes.splice(end..end, [0; 4]);
+    let central = bytes
+        .windows(4)
+        .position(|at| at == b"PK\x01\x02")
+        .expect("an index");
+    assert!(super::parse_index(&bytes[central..end + 4], 1, 0, 2).is_err());
+    ::std::fs::remove_dir_all(dir).expect("clean up");
+}

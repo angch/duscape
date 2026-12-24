@@ -16,7 +16,9 @@ Duscape operates under the following threat model:
 - **Untrusted file contents**: Any regular file may contain malformed headers, invalid compression streams, truncated blocks, or malicious exploits targeting image or decompression libraries.
 - **Untrusted directory structures**: Archives may attempt path traversal (Zip Slip), declare cyclic paths, overlap compressed blocks, or declare billions of files to exhaust memory.
 - **Read-only archive inspection**: Duscape **never unpacks archives to the physical disk**. Archives are represented as virtual folders in memory within the model (`FileTree::expand_archive`), and member files are unpacked on-demand into memory buffers solely for previews.
-- **Protected deletions**: Deletions cannot target paths inside archives (`delete::cannot_delete` returns a refusal stating the file is inside an archive).
+- **Protected deletions**: Deletions cannot target paths inside archives (`delete::refused` says the file is inside one), nor a path with a part that is no plain name (`..`, a drive), nor a folder with another filesystem mounted in or at it: a recursive delete would go on into the mount and empty it.
+- **Untrusted names**: a file's name may hold control characters. What is drawn in the terminal or printed by `--issues` goes through `format::printable`, so a name cannot send the terminal an escape sequence or forge a line of a report.
+- **Untrusted filesystems**: as root the ext4 and NTFS readers parse the disk's own structures, which may be a stranger's or damaged. Every length, block number and tree depth is checked before it is used (`ext4_layout.rs`, `ntfs.rs`; proved in `docs/verification.md`), a directory that does not add up is handed to the kernel's walk, and a name with a separator in it is never joined to a path.
 
 ---
 
@@ -82,8 +84,10 @@ Fifield zip bombs overlap compressed data across thousands or millions of direct
 1. **Central Directory Buffer Limit**:
    - `MAX_DIRECTORY` (256 MiB) limits the central directory buffer size. An archive whose central directory claims more than 256 MiB is rejected with `"zip index too large to read"`.
 2. **Member Count Limit**:
-   - `MAX_MEMBERS` (1,000,000) caps the number of members parsed from an archive. Once 1,000,000 entries are seen, `parse_index` breaks, sets `index.truncated = true`, and the viewers display a notice (`"archive listing cut at 1,000,000 entries"`).
-3. **Path Deduplication**:
+   - `MAX_MEMBERS` (1,000,000) caps the number of members parsed from an archive. Once 1,000,000 entries are seen, `parse_index` breaks, sets `index.truncated = true`, and the viewers say the listing is partial.
+3. **Depth Limit**:
+   - `MAX_DEPTH` (256) caps how many folders deep a member may be; a deeper one is left out and the listing marked `truncated`. A name of 64 KiB may otherwise hold 32,000 of them, each a folder in the tree.
+4. **Path Deduplication**:
    - `FileTree::expand_archive` uses a `HashSet<&[String]>` to discard duplicate paths declared within a malformed or adversarial central directory.
 
 ### C. Recursive Zip Bombs (Nested Archives)

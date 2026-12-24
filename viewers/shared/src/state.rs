@@ -17,6 +17,8 @@ use ::std::ffi::OsString;
 use ::std::fmt::Write as _;
 use ::std::mem::ManuallyDrop;
 use ::std::path::{Path, PathBuf};
+use ::std::sync::Arc;
+use ::std::sync::atomic::{AtomicBool, Ordering};
 use ::std::time::{Duration, Instant};
 
 use duscape_scan::Focus as ScanFocus;
@@ -24,13 +26,14 @@ use duscape_scan::rescan::{Rescanner, Rescans};
 use libduscape::model::SizeKind;
 pub use libduscape::model::drop_later;
 use libduscape::tiles::{Board, Expansion, FileMetadata, Inside, NestedTile, Nesting, Plans, Row};
+pub use libduscape::tiles::{Direction, Marks};
 use libduscape::{FileTree, Folder};
 
 use crate::deleting::Deletion;
 
 pub use layout::{
     CELL_H, CELL_W, CHOOSER_BUTTON, EXPANDER, FREE_TOGGLE, LIST_PAD, Layout, PATH_BAR, ROW,
-    ROW_INDENT, Rect, STATUS_BAR,
+    ROW_INDENT, Rect, STATUS_BAR, part_at,
 };
 
 /// Told the screen's pixels per point ([`Viewer::set_pixel_scale`]), the treemap is laid out in
@@ -65,14 +68,6 @@ pub const MESSAGE_TIME: Duration = Duration::from_secs(4);
 pub enum Focus {
     List,
     Treemap,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
 }
 
 /// A jump through the list.
@@ -254,6 +249,9 @@ pub struct Viewer {
     pub scan_id: u64,
     pub entries_scanned: u64,
     pub last_read: Option<PathBuf>,
+    /// Cleared to stop the scan and its rescans: when another folder is scanned, or the window
+    /// closes ([`Viewer::stop_scan`]).
+    pub(crate) running: Arc<AtomicBool>,
     scan_started: Instant,
     pub scan_took: Option<Duration>,
     /// A message for the status bar, and when it was posted.
@@ -339,6 +337,7 @@ impl Viewer {
             scan_id,
             entries_scanned: 0,
             last_read: None,
+            running: Arc::new(AtomicBool::new(true)),
             scan_started: Instant::now(),
             scan_took: None,
             message: None,
@@ -350,6 +349,37 @@ impl Viewer {
             preview_generation: 0,
             preview: Preview::None,
         }
+    }
+
+    /// This viewer on `root` instead, about to be scanned: a new one, with what the user and the
+    /// window had set up, the old scan stopped and its tree freed off this thread. The numbers
+    /// go on from the old ones' — the scan's, the deletes', the previews' — so that no answer
+    /// still on its way from before is taken for one asked now.
+    pub(crate) fn start_over(&mut self, root: &Path) {
+        self.stop_scan();
+        self.cancel_rescans();
+        let mut fresh = Self::new(root, self.tree.shown, self.scan_id + 1);
+        fresh.sidebar = self.sidebar;
+        fresh.tree_view = self.tree_view;
+        fresh.top_inset = self.top_inset;
+        fresh.steady = self.steady;
+        fresh.animation = self.animation;
+        fresh.second_pass = self.second_pass;
+        fresh.clipboard = self.clipboard.take();
+        fresh.deletions = self.deletions;
+        fresh.preview_generation = self.preview_generation;
+        if let Some(scale) = self.pixel_scale {
+            fresh.set_pixel_scale(scale);
+        }
+        let bounds = self.layout.bounds;
+        fresh.resize(bounds.w, bounds.h);
+        let old = ::std::mem::replace(self, fresh);
+        drop_later(ManuallyDrop::into_inner(old.tree));
+    }
+
+    /// Stop the scan and every rescan, as the window closes.
+    pub fn stop_scan(&self) {
+        self.running.store(false, Ordering::Release);
     }
 
     /// The list as a tree and the treemap nested, for a viewer that draws rows with their
@@ -396,7 +426,6 @@ impl Viewer {
 mod layout;
 mod list;
 mod marking;
-mod marks;
 mod navigation;
 mod pointer;
 mod relayout;
@@ -406,13 +435,13 @@ mod scanning;
 mod tests;
 mod tween;
 mod words;
-pub use marks::Marks;
 pub use relayout::{
     Dust, FREE_SPACE_COLOR, PURGEABLE_COLOR, SPECK_SHADE, UNSCANNED_COLOR, darker, depth_shade,
     entry_color, folder_color, lighter, tile_color,
 };
 pub use tween::TWEEN;
-pub use words::{describe, describe_tile};
+pub(crate) use words::last_name;
+pub use words::{describe, summary};
 
 /// The volume whose root is `path`: its free bytes and its used, or `None` when `path` is no
 /// volume's root. Both are asked, the used for the share of it the scan has not found yet.

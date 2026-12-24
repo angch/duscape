@@ -12,7 +12,6 @@
 
 use ::std::cell::{Cell, OnceCell, RefCell};
 use ::std::path::{Path, PathBuf};
-use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicBool, Ordering};
 
 use dispatch2::DispatchQueue;
@@ -36,16 +35,16 @@ use objc2_quick_look_ui::{
 
 use super::appkit;
 use super::draw::{self, Frame, draw};
-use duscape_scan::rescan::{Outcome, Rescanner};
-use duscape_viewer::chooser::{Chooser, Target};
-use duscape_viewer::deleting::{self, DeletionLayout, Ended, REDRAW_EVERY};
+use duscape_viewer::chooser::{Answer, Chooser, Target};
+use duscape_viewer::deleting::{self, Ended, REDRAW_EVERY};
+use duscape_viewer::input::{Asked, Key, Pressed};
 use duscape_viewer::menu::{Action, Entry, Platform};
 use duscape_viewer::preview::{Loaded, Previewer};
-use duscape_viewer::scan;
-use duscape_viewer::state::{Direction, Hit, Jump, Mods, Preview, ROW, Rect, Viewer, drop_later};
+use duscape_viewer::scan::{self, Report};
+use duscape_viewer::state::{Mods, Preview, ROW, Rect, Viewer, part_at};
 use libduscape::format::quote_path_for_shell;
 use libduscape::model::SizeKind;
-use libduscape::{DirSummary, DisplayCount, DisplaySize, FileToDelete, FileTree, ScanOptions};
+use libduscape::{DisplayCount, FileTree, ScanOptions};
 
 pub struct Ivars {
     /// Boxed: the tree holds 128-bit sizes, and an Objective-C object's fields cannot be aligned
@@ -56,10 +55,6 @@ pub struct Ivars {
     /// Where the breadcrumbs were drawn, and the depth each goes up to.
     crumbs: RefCell<Vec<(Rect, usize)>>,
     previewer: OnceCell<Previewer>,
-    /// Cleared to stop the current scan and its rescans, when another folder is scanned.
-    running: RefCell<Arc<AtomicBool>>,
-    /// Counts scans, so that findings of one that has been replaced are dropped.
-    scans: Cell<u64>,
     options: Cell<ScanOptions>,
     /// Scrolling not yet a whole row.
     scrolled: Cell<f64>,
@@ -166,49 +161,16 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             let (x, y) = self.point(event);
             if self.deleting() {
-                let on_cancel = self.with(|viewer| {
-                    viewer.deleting().is_some_and(duscape_viewer::deleting::Deletion::shown)
-                        && DeletionLayout::new(viewer.layout.bounds).cancel.contains(x, y)
-                });
-                if on_cancel == Some(true) {
-                    self.with(|viewer| viewer.cancel_delete());
+                if self.with(|viewer| viewer.press_while_deleting(x, y)) == Some(true) {
                     self.setNeedsDisplay(true);
                 }
                 return;
             }
             if self.ivars().chooser.borrow().is_some() {
-                let row = self
-                    .ivars()
-                    .chooser_rows
-                    .borrow()
-                    .iter()
-                    .find(|(rect, _)| rect.contains(x, y))
-                    .map(|&(_, index)| index);
+                let row = part_at(&self.ivars().chooser_rows.borrow(), x, y);
                 if let Some(index) = row {
                     self.choose_row(index);
                 }
-                return;
-            }
-            if self.with(|viewer| viewer.layout.chooser_button.contains(x, y)) == Some(true) {
-                self.open_chooser();
-                return;
-            }
-            if self.with(|viewer| {
-                viewer.free_toggle().is_some() && viewer.layout.free_toggle.contains(x, y)
-            }) == Some(true)
-            {
-                self.update(duscape_viewer::state::Viewer::toggle_free_space);
-                return;
-            }
-            let crumb = self
-                .ivars()
-                .crumbs
-                .borrow()
-                .iter()
-                .find(|(rect, _)| rect.contains(x, y))
-                .map(|&(_, depth)| depth);
-            if let Some(depth) = crumb {
-                self.update(|viewer| viewer.go_to_depth(depth));
                 return;
             }
             let flags = event.modifierFlags();
@@ -216,30 +178,15 @@ define_class!(
                 toggle: flags.contains(NSEventModifierFlags::Command),
                 range: flags.contains(NSEventModifierFlags::Shift),
             };
-            let double = event.clickCount() == 2 && mods == Mods::default();
-            let clicked = self.update(|viewer| {
-                match viewer.hit(x, y) {
-                    // A folder row's expander opens it in place; the second click of a double
-                    // is not a second toggle.
-                    Hit::Expander(index) => {
-                        if event.clickCount() == 1 {
-                            viewer.toggle_row(index);
-                        }
-                        return None;
-                    }
-                    Hit::SmallFiles => viewer
-                        .say("Entries too small for a tile of their own: they are all in the list"),
-                    _ => {}
-                }
-                viewer.click(x, y, mods)?;
-                // A double click opens a folder — the row in hand, nested or not; a file is
-                // shown in Quick Look.
-                Some(double && !viewer.enter_selected())
+            let second = event.clickCount() == 2;
+            let pressed = self.update(|viewer| {
+                viewer.press(x, y, mods, second, &self.ivars().crumbs.borrow())
             });
-            if clicked.flatten() == Some(true) {
-                self.toggle_quick_look();
-            } else {
-                self.reload_quick_look();
+            match pressed {
+                Some(Pressed::OpenChooser) => self.open_chooser(),
+                // A folder is entered; a file is shown in Quick Look.
+                Some(Pressed::File) => self.toggle_quick_look(),
+                _ => self.reload_quick_look(),
             }
         }
 
@@ -379,7 +326,7 @@ define_class!(
             if panel.runModal() == NSModalResponseOK
                 && let Some(path) = panel.URLs().firstObject().and_then(|url| url.to_file_path())
             {
-                self.start_scan(path);
+                self.start_scan(&path);
             }
         }
 
@@ -596,7 +543,7 @@ define_class!(
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             match dropped_folder(sender) {
                 Some(path) => {
-                    self.start_scan(path);
+                    self.start_scan(&path);
                     true
                 }
                 None => false,
@@ -673,8 +620,6 @@ impl DiskView {
             chooser: RefCell::new(None),
             chooser_rows: RefCell::new(Vec::new()),
             previewer: OnceCell::new(),
-            running: RefCell::new(Arc::new(AtomicBool::new(false))),
-            scans: Cell::new(0),
             options: Cell::new(options),
             scrolled: Cell::new(0.0),
             magnified: Cell::new(0.0),
@@ -750,33 +695,20 @@ impl DiskView {
         self.changed();
     }
 
-    /// The chooser's keys: up and down, Return to scan, Escape back to the scan it was opened
-    /// over. Whether the key was one of its.
-    fn chooser_key(&self, code: u16) -> bool {
+    /// The chooser's keys. Whether the key was one of its: Escape with no scan to go back to is
+    /// not, as the window closes by its button or ⌘W.
+    fn chooser_key(&self, key: Key) -> bool {
         let bounds = self.bounds();
         let bounds = Rect::new(0.0, 0.0, bounds.size.width, bounds.size.height);
-        let mut chosen = None;
-        let mut cancel = false;
-        {
-            let mut slot = self.ivars().chooser.borrow_mut();
-            let Some(chooser) = slot.as_mut() else {
-                return false;
-            };
-            match code {
-                125 => chooser.arrow(true, bounds),
-                126 => chooser.arrow(false, bounds),
-                36 | 76 => chosen = Some(chooser.cursor),
-                53 if chooser.cancellable() => cancel = true,
-                _ => return false,
-            }
-        }
-        if cancel {
-            self.close_chooser();
-            return true;
-        }
-        match chosen {
-            Some(index) => self.choose_row(index),
-            None => self.setNeedsDisplay(true),
+        let answer = match self.ivars().chooser.borrow_mut().as_mut() {
+            Some(chooser) => chooser.key(key, bounds),
+            None => return false,
+        };
+        match answer {
+            Answer::Moved => self.setNeedsDisplay(true),
+            Answer::Row(row) => self.choose_row(row),
+            Answer::Cancel => self.close_chooser(),
+            Answer::Close | Answer::NotAKey => return false,
         }
         true
     }
@@ -791,7 +723,7 @@ impl DiskView {
             .and_then(|chooser| chooser.target(index))
             .cloned();
         match target {
-            Some(Target::Scan(path)) => self.start_scan(path),
+            Some(Target::Scan(path)) => self.start_scan(&path),
             // SAFETY: the view's own action method, which takes an optional sender.
             Some(Target::Dialog) => unsafe {
                 let _: () = msg_send![self, scanFolder: Option::<&objc2::runtime::AnyObject>::None];
@@ -889,58 +821,27 @@ impl DiskView {
             return true;
         }
         if self.ivars().chooser.borrow().is_some() {
-            return self.chooser_key(event.keyCode());
+            return shared_key(event).is_some_and(|key| self.chooser_key(key));
         }
         let flags = event.modifierFlags();
         if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
             return false;
         }
-        let extend = flags.contains(NSEventModifierFlags::Shift);
-        let characters = event
-            .charactersIgnoringModifiers()
-            .map_or_default(|characters| characters.to_string());
-        // Hardware key codes for the keys that type no character of their own.
-        match event.keyCode() {
-            123 => self.update(|viewer| viewer.arrow(Direction::Left, extend)),
-            124 => self.update(|viewer| viewer.arrow(Direction::Right, extend)),
-            125 => self.update(|viewer| viewer.arrow(Direction::Down, extend)),
-            126 => self.update(|viewer| viewer.arrow(Direction::Up, extend)),
-            116 => self.update(|viewer| viewer.jump(Jump::PageUp, extend)),
-            121 => self.update(|viewer| viewer.jump(Jump::PageDown, extend)),
-            115 => self.update(|viewer| viewer.jump(Jump::Home, extend)),
-            119 => self.update(|viewer| viewer.jump(Jump::End, extend)),
-            // Return and keypad Enter.
-            36 | 76 => self.update(|viewer| {
-                viewer.enter_selected();
-            }),
-            // Esc and Backspace.
-            53 | 51 => self.update(|viewer| {
-                viewer.go_up();
-            }),
-            48 => self.update(Viewer::toggle_focus),
-            // Forward delete.
-            117 => {
-                self.remove(false);
-                Some(())
-            }
-            49 => {
-                self.toggle_quick_look();
-                return true;
-            }
-            _ => match characters.as_str() {
-                "a" => self.update(Viewer::toggle_size),
-                "+" | "=" => self.update(Viewer::zoom_in),
-                "-" | "_" => self.update(Viewer::zoom_out),
-                "0" => self.update(Viewer::reset_zoom),
-                "r" => self.update(Viewer::rescan_selected),
-                "R" => self.update(Viewer::rescan_all),
-                "d" => {
-                    self.remove(false);
-                    Some(())
-                }
-                _ => return false,
-            },
-        };
+        // Space.
+        if event.keyCode() == 49 {
+            self.toggle_quick_look();
+            return true;
+        }
+        let shift = flags.contains(NSEventModifierFlags::Shift);
+        let asked = shared_key(event)
+            .and_then(|key| self.with(|viewer| viewer.key(key, shift, false)))
+            .unwrap_or(Asked::NotAKey);
+        match asked {
+            Asked::Done => self.changed(),
+            Asked::Remove { permanently } => self.remove(permanently),
+            // Copying is ⌘C, which is the menu's.
+            Asked::CopyPaths { .. } | Asked::NotAKey => return false,
+        }
         self.reload_quick_look();
         true
     }
@@ -949,46 +850,48 @@ impl DiskView {
 
     /// Scan `root`, in place of whatever the window showed. Not while a delete runs: the
     /// viewer it replaced would take the delete's box and Cancel with it, the delete going on.
-    pub fn start_scan(&self, root: PathBuf) {
+    pub fn start_scan(&self, root: &Path) {
         if self.deleting() {
             self.update(|viewer| viewer.say("A new scan waits for the delete to finish"));
             return;
         }
-        let root = root.canonicalize().unwrap_or(root);
-        // The walk reports a missing root as an empty folder; say what is wrong instead.
-        if !root.is_dir() {
-            self.alert(
-                NSAlertStyle::Warning,
-                &format!("“{}” is not a folder", root.display()),
-                "Choose a folder to scan with File ▸ Scan Folder…, or drop one on the window.",
-                &["OK"],
-            );
-            return;
-        }
-        self.ivars().chooser.replace(None);
-        let running = Arc::new(AtomicBool::new(true));
-        self.ivars()
-            .running
-            .replace(Arc::clone(&running))
-            .store(false, Ordering::Release);
-        let scan_id = self.ivars().scans.get() + 1;
-        self.ivars().scans.set(scan_id);
-        let mut options = self.ivars().options.get();
-
-        let old = self.ivars().viewer.borrow_mut().take();
-        // The size shown, and the side panel, carry over from the folder scanned before.
-        let (kind, sidebar) = match &old {
-            Some(old) => (old.tree.shown, old.sidebar),
-            None if options.show_apparent_size => (SizeKind::Apparent, true),
-            None => (SizeKind::Disk, true),
+        let root = match scan::folder(root) {
+            Ok(root) => root,
+            Err(path) => {
+                self.alert(
+                    NSAlertStyle::Warning,
+                    &format!("“{path}” is not a folder"),
+                    "Choose a folder to scan with File ▸ Scan Folder…, or drop one on the window.",
+                    &["OK"],
+                );
+                return;
+            }
         };
-        options.show_apparent_size = kind == SizeKind::Apparent;
-        if let Some(mut old) = old {
-            old.cancel_rescans();
-            drop_later(::std::mem::ManuallyDrop::into_inner(old.tree));
+        self.ivars().chooser.replace(None);
+        self.ivars().image.replace(None);
+        let options = self.ivars().options.get();
+        if self.ivars().viewer.borrow().is_none() {
+            let viewer = self.new_viewer(&root, options);
+            self.ivars().viewer.replace(Some(Box::new(viewer)));
         }
-        let mut viewer = Viewer::new(&root, kind, scan_id);
-        viewer.sidebar = sidebar;
+        let scale = self.backing_scale();
+        self.update(|viewer| {
+            // The window may have gone to a screen of another scale with no change of size.
+            viewer.set_pixel_scale(scale);
+            viewer.scan(&root, options, |scan_id, report| {
+                on_main(move |view| view.scan_report(scan_id, report));
+            });
+        });
+    }
+
+    /// The window's viewer, on `root`: what is set here stays for every folder scanned after.
+    fn new_viewer(&self, root: &Path, options: ScanOptions) -> Viewer {
+        let kind = if options.show_apparent_size {
+            SizeKind::Apparent
+        } else {
+            SizeKind::Disk
+        };
+        let mut viewer = Viewer::new(root, kind, 0);
         viewer.set_tree_view(true);
         // Tiles slide to each new layout (`DUSCAPE_ANIMATE`, off by default); the steady
         // layout keeps them in their rows as sizes change (`DUSCAPE_NO_STEADY` turns it off,
@@ -997,54 +900,33 @@ impl DiskView {
         viewer.set_steady(::std::env::var_os("DUSCAPE_NO_STEADY").is_none());
         // The treemap in the screen's pixels: every entry big enough to see gets a tile.
         viewer.set_pixel_scale(self.backing_scale());
-        viewer.enable_rescans(Rescanner::new(
-            options,
-            Arc::clone(&running),
-            move |id, outcome| {
-                on_main(move |view| view.rescan_done(scan_id, id, outcome));
-            },
-        ));
         let bounds = self.bounds();
         viewer.resize(bounds.size.width, bounds.size.height);
-        let focus = viewer.scan_focus();
-        self.ivars().viewer.replace(Some(Box::new(viewer)));
-        self.ivars().image.replace(None);
-        scan::spawn(
-            root,
-            options,
-            running,
-            focus,
-            move |summaries| on_main(move |view| view.scan_batch(scan_id, summaries)),
-            move |tree| on_main(move |view| view.scan_done(scan_id, tree)),
-        );
-        self.changed();
+        viewer
     }
 
-    fn scan_batch(&self, scan_id: u64, summaries: Vec<DirSummary>) {
-        let current = self.with(|viewer| {
-            let current = viewer.scan_id == scan_id;
-            if current {
-                viewer.absorb_summaries(summaries);
+    fn scan_report(&self, scan_id: u64, report: Report) {
+        let report = self.with(|viewer| viewer.current(scan_id, report));
+        match report.flatten() {
+            Some(Report::Batch(summaries)) => {
+                self.with(|viewer| viewer.absorb_summaries(summaries));
+                if !self.ivars().outline_behind.replace(true) {
+                    on_main(|view| {
+                        view.ivars().outline_behind.set(false);
+                        view.update(Viewer::catch_up);
+                    });
+                }
             }
-            current
-        });
-        if current == Some(true) && !self.ivars().outline_behind.replace(true) {
-            on_main(|view| {
-                view.ivars().outline_behind.set(false);
-                view.update(Viewer::catch_up);
-            });
+            Some(Report::Done(tree)) => self.scan_done(*tree),
+            Some(Report::Rescanned(id, outcome)) => {
+                self.update(|viewer| viewer.rescan_done(id, outcome));
+                self.reload_quick_look();
+            }
+            None => {}
         }
     }
 
-    fn scan_done(&self, scan_id: u64, tree: Option<FileTree>) {
-        let Some(tree) = tree else {
-            return;
-        };
-        let current = self.with(|viewer| viewer.scan_id == scan_id) == Some(true);
-        if !current {
-            drop_later(tree);
-            return;
-        }
+    fn scan_done(&self, tree: FileTree) {
         self.update(|viewer| viewer.finish_scan(tree));
         if duscape_viewer::passes::paint_times() {
             self.with(|viewer| eprintln!("scan done: {}", viewer.subtitle()));
@@ -1084,40 +966,8 @@ impl DiskView {
         }
     }
 
-    fn rescan_done(&self, scan_id: u64, id: u64, outcome: Outcome) {
-        let current = self.with(|viewer| viewer.scan_id == scan_id) == Some(true);
-        if current {
-            self.update(|viewer| viewer.rescan_done(id, outcome));
-            self.reload_quick_look();
-        } else if let Outcome::Scanned(tree, ..) = outcome {
-            drop_later(tree);
-        }
-    }
-
     fn preview_arrived(&self, generation: u64, loaded: Loaded) {
-        let (preview, image) = match loaded {
-            Loaded::Info(info) => (Preview::Info(info), None),
-            Loaded::Text(lines) => (Preview::Text(lines), None),
-            Loaded::Binary { info, dump } => (Preview::Hex { info, dump }, None),
-            Loaded::Picture { bytes, caption } => {
-                let data = NSData::from_vec(bytes);
-                match NSImage::initWithData(NSImage::alloc(), &data) {
-                    Some(image) if image.size().width > 0.0 => match pixels(&image) {
-                        // Decoding happens when it is drawn, so an enormous picture — a few
-                        // megabytes that expand to gigabytes — is refused before then.
-                        Some((w, h)) if w.max(0).saturating_mul(h.max(0)) > MAX_PICTURE_PIXELS => (
-                            Preview::Info(format!("{caption}, too large to preview")),
-                            None,
-                        ),
-                        _ => (Preview::Picture(caption), Some(image)),
-                    },
-                    _ => (
-                        Preview::Info(format!("{caption}, which this Mac cannot decode")),
-                        None,
-                    ),
-                }
-            }
-        };
+        let (preview, image) = loaded.shown(decode);
         if self.with(|viewer| viewer.preview_ready(generation, preview)) == Some(true) {
             self.ivars().image.replace(image);
             self.setNeedsDisplay(true);
@@ -1273,34 +1123,34 @@ impl DiskView {
 
     /// Move what is marked or in hand to the Trash, or delete it for good, once confirmed.
     fn remove(&self, permanently: bool) {
-        let Some((files, scanning, scan_id)) =
-            self.with(|viewer| (viewer.targets(), viewer.scanning, viewer.scan_id))
+        let Some((files, scan_id)) = self.with(|viewer| (viewer.removable(), viewer.scan_id))
         else {
             return;
         };
-        if files.is_empty() {
-            if scanning {
-                self.update(|viewer| viewer.say("Deleting waits until the scan has finished"));
+        let files = match files {
+            // Nothing in hand, or a scan to wait for, which the status bar says.
+            Ok(files) if files.is_empty() => return self.changed(),
+            Ok(files) => files,
+            Err(why) => {
+                self.alert(
+                    NSAlertStyle::Warning,
+                    "This cannot be deleted",
+                    &why,
+                    &["OK"],
+                );
+                return;
             }
-            return;
-        }
-        if let Some(why) = libduscape::delete::refused(&files) {
-            self.alert(
-                NSAlertStyle::Warning,
-                "This cannot be deleted",
-                &why,
-                &["OK"],
-            );
-            return;
-        }
-        let (question, verb) = confirmation(&files, permanently);
-        let detail = describe_files(&files, permanently);
+        };
+        let question = deleting::confirmation(&files, permanently);
         let style = if permanently {
             NSAlertStyle::Critical
         } else {
             NSAlertStyle::Warning
         };
-        if self.alert(style, &question, &detail, &[verb, "Cancel"]) != NSAlertFirstButtonReturn {
+        let buttons = [question.verb, "Cancel"];
+        if self.alert(style, &question.title, &question.detail, &buttons)
+            != NSAlertFirstButtonReturn
+        {
             return;
         }
 
@@ -1474,72 +1324,54 @@ impl DiskView {
 /// bytes a pixel — the limit `libduscape::preview::decode_picture` sets for the terminal viewer.
 const MAX_PICTURE_PIXELS: isize = (1 << 30) / 4;
 
-/// A picture's size in pixels, from its header: the largest of its representations.
-fn pixels(image: &NSImage) -> Option<(isize, isize)> {
-    image
+/// The picture in `bytes`, or why it is not drawn.
+fn decode(bytes: Vec<u8>) -> Result<Retained<NSImage>, String> {
+    let image = NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(bytes))
+        .filter(|image| image.size().width > 0.0)
+        .ok_or("which this Mac cannot decode")?;
+    // Its size in pixels, from its header: the largest of its representations. Decoding happens
+    // when it is drawn, so an enormous picture — a few megabytes that expand to gigabytes — is
+    // refused before then.
+    let pixels = image
         .representations()
         .iter()
-        .map(|rep| (rep.pixelsWide(), rep.pixelsHigh()))
-        .max_by_key(|&(w, h)| w.max(0).saturating_mul(h.max(0)))
+        .map(|rep| {
+            rep.pixelsWide()
+                .max(0)
+                .saturating_mul(rep.pixelsHigh().max(0))
+        })
+        .max();
+    if pixels.is_some_and(|pixels| pixels > MAX_PICTURE_PIXELS) {
+        return Err("too large to preview".to_string());
+    }
+    Ok(image)
 }
 
-/// The question and the button a removal asks with.
-fn confirmation(files: &[FileToDelete], permanently: bool) -> (String, &'static str) {
-    let what = match files {
-        [one] => format!(
-            "“{}”",
-            one.path_to_file
-                .last()
-                .map_or_default(|name| name.to_string_lossy().into_owned())
-        ),
-        many => format!("{} items", DisplayCount(many.len() as u64)),
-    };
-    if permanently {
-        (format!("Delete {what} immediately?"), "Delete")
-    } else {
-        (format!("Move {what} to the Trash?"), "Move to Trash")
-    }
-}
-
-fn describe_files(files: &[FileToDelete], permanently: bool) -> String {
-    let size: u128 = files.iter().map(|file| file.size).sum();
-    let mut words = match files {
-        [one] => {
-            let contents = match one.num_descendants {
-                Some(count) if one.file_type == libduscape::FileType::Folder => {
-                    format!(", a folder of {}", libduscape::format::items(count))
-                }
-                _ => String::new(),
-            };
-            format!(
-                "{}{contents}\n\n{}",
-                DisplaySize(size as f64),
-                one.full_path().display()
-            )
+/// The shared key an event is: a hardware key code for the keys that type no character of
+/// their own, else the character.
+fn shared_key(event: &NSEvent) -> Option<Key> {
+    Some(match event.keyCode() {
+        123 => Key::Left,
+        124 => Key::Right,
+        125 => Key::Down,
+        126 => Key::Up,
+        116 => Key::PageUp,
+        121 => Key::PageDown,
+        115 => Key::Home,
+        119 => Key::End,
+        // Return and the keypad's Enter.
+        36 | 76 => Key::Enter,
+        53 => Key::Escape,
+        51 => Key::Backspace,
+        48 => Key::Tab,
+        // Forward delete.
+        117 => Key::Delete,
+        96 => Key::F5,
+        _ => {
+            let typed = event.charactersIgnoringModifiers()?.to_string();
+            Key::Char(typed.chars().next()?)
         }
-        many => {
-            let names: Vec<String> = many
-                .iter()
-                .take(5)
-                .filter_map(|file| file.path_to_file.last())
-                .map(|name| name.to_string_lossy().into_owned())
-                .collect();
-            let more = if many.len() > 5 {
-                format!(" and {} more", DisplayCount(many.len() as u64 - 5))
-            } else {
-                String::new()
-            };
-            format!(
-                "{} in all: {}{more}",
-                DisplaySize(size as f64),
-                names.join(", ")
-            )
-        }
-    };
-    if permanently {
-        words += "\n\nThis can’t be undone.";
-    }
-    words
+    })
 }
 
 /// Move `path` to the Trash — a link itself, never what it points to.
@@ -1559,7 +1391,6 @@ fn dropped_folder(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf
     path.is_dir().then_some(path)
 }
 
-/// The menu a right-click (or Control-click) on an entry opens.
 /// What the context menu offers here beyond every viewer's items (`duscape_viewer::menu`).
 const PLATFORM: Platform = Platform {
     reveal: "Show in Finder",

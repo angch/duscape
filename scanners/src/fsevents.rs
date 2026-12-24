@@ -77,6 +77,7 @@ struct Api {
 unsafe extern "C" {
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
     fn dispatch_release(object: *mut c_void);
+    fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
 }
 
 const UTF8: u32 = 0x0800_0100;
@@ -282,8 +283,8 @@ extern "C" fn deliver(
     flags: *const u32,
     ids: *const u64,
 ) {
-    // SAFETY: `info` is the `Sender<Batch>` boxed by `replay`, alive until the stream is
-    // invalidated and released, after which no callback runs.
+    // SAFETY: `info` is the `Sender<Batch>` boxed by `events_while`, which frees it only once
+    // the queue this runs on is drained.
     let sender = unsafe { &*info.cast::<Sender<Batch>>() };
     // SAFETY: `paths` is `count` C strings, as FSEvents documents for a stream made without
     // CF types.
@@ -306,6 +307,9 @@ extern "C" fn deliver(
     };
     let _ = sender.send(batch);
 }
+
+/// What the queue runs last, for [`events_while`] to wait for.
+extern "C" fn nothing(_: *mut c_void) {}
 
 /// `OsStr` from the bytes of a C path: every byte string is a Unix `OsStr`.
 trait FromBytes {
@@ -433,12 +437,16 @@ pub fn events_while(
     } else {
         collect(&receiver, until, give_up, keep_going)
     };
-    // SAFETY: stop, invalidate and release in FSEvents' order; then no callback can run and
-    // the sender is freed; the queue is released last.
+    // SAFETY: stop, invalidate and release in FSEvents' order, after which no callback is
+    // *started*. One may be running still — with a dispatch queue the three return without
+    // waiting for it, and a replay given up part way has batches arriving — so the queue,
+    // which is serial, is waited out before the sender it reads is freed. The queue is
+    // released last.
     unsafe {
         (api.stop)(stream);
         (api.invalidate)(stream);
         (api.release)(stream);
+        dispatch_sync_f(queue, std::ptr::null_mut(), nothing);
         drop(Box::from_raw(sender));
         dispatch_release(queue);
     }

@@ -35,12 +35,17 @@ pub use libduscape::scan::*;
 mod disk_image;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+mod mount;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 
 #[cfg(target_os = "linux")]
 pub mod ext4;
+#[cfg(any(target_os = "linux", test, kani))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ext4_layout;
 
 #[cfg(windows)]
 pub mod windows;
@@ -60,6 +65,7 @@ pub mod fill;
 pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
+mod queue;
 pub mod refine;
 pub mod rescan;
 pub mod snapshots;
@@ -460,9 +466,10 @@ fn macos_scan<'a>(
         Box::new(macos::walk_macos(
             path,
             thread_count(options),
-            options.max_depth.map(|max| max.saturating_sub(depth)),
-            options.one_file_system,
-            options.snapshots,
+            ScanOptions {
+                max_depth: options.max_depth.map(|max| max.saturating_sub(depth)),
+                ..options
+            },
             focus,
         ))
     };
@@ -642,7 +649,7 @@ enum WindowsScan<'a> {
         options: ScanOptions,
         focus: &'a Focus,
     },
-    Kernel(windows::WindowsWalk),
+    Kernel(queue::BatchWalk<windows::Job>),
 }
 
 #[cfg(windows)]
@@ -682,7 +689,7 @@ impl Iterator for WindowsScan<'_> {
 #[cfg(target_os = "linux")]
 enum LinuxScan {
     Device(ext4::Ext4Walk),
-    Kernel(linux::LinuxWalk),
+    Kernel(queue::BatchWalk<linux::Job>),
 }
 
 #[cfg(target_os = "linux")]
@@ -780,12 +787,6 @@ pub fn scan_into_tree(root: impl AsRef<Path>, options: ScanOptions) -> (FileTree
     (tree, failed_to_read)
 }
 
-/// The volume's used bytes, when a scan of `root` with `options` is comparable with them.
-///
-/// It is when `root` is a volume's root, sizes are blocks allocated rather than lengths, and the
-/// scan stayed on that volume. Windows never leaves it, since mounted folders are not followed; on
-/// Unix only `-x` promises that, and a scan of `/` that crossed into `/home` would otherwise be
-/// set against the root filesystem's usage alone.
 /// What the system could free on the volume whose snapshots a scan of `root` shows
 /// ([`snapshots::volume_for`]), asked off the thread that draws: the first answer in a process
 /// costs up to a second (CoreFoundation opened, 0.98 s in a test), the next 8–44 ms.
@@ -825,6 +826,12 @@ fn note_volume(tree: &mut FileTree, root: &Path, options: ScanOptions) {
     tree.on_network = is_network(root);
 }
 
+/// The volume's used bytes, when a scan of `root` with `options` is comparable with them.
+///
+/// It is when `root` is a volume's root, sizes are blocks allocated rather than lengths, and the
+/// scan stayed on that volume. Windows never leaves it, since mounted folders are not followed; on
+/// Unix only `-x` promises that, and a scan of `/` that crossed into `/home` would otherwise be
+/// set against the root filesystem's usage alone.
 fn comparable_volume_used(root: &Path, options: ScanOptions) -> Option<u128> {
     // Blocks either way; `FileTree::outside_scan` hides it while lengths are shown.
     let stays = cfg!(windows) || options.one_file_system;

@@ -5,15 +5,17 @@ use ::unicode_width::UnicodeWidthStr;
 
 use crate::ui::grid::{boundaries, draw_next_symbol};
 use crate::ui::highlight::highlight;
-use libduscape::format::{DisplayCount, DisplaySize, DisplaySizeRounded, truncate_middle};
+use libduscape::format::{
+    DisplayCount, DisplaySize, DisplaySizeRounded, printable, truncate_middle,
+};
 use libduscape::tiles::{FileType, Tile};
 
 fn tile_first_line(tile: &Tile) -> String {
     let max_text_length = tile.width.saturating_sub(2);
-    let name = &tile.name.to_string_lossy();
+    let name = printable(&tile.name.to_string_lossy());
     let descendant_count = &tile.descendants;
     let filename_text = match tile.file_type {
-        FileType::File => format!("{name}"),
+        FileType::File => name,
         FileType::Folder => format!("{name}/"),
     };
     match tile.file_type {
@@ -224,13 +226,12 @@ pub fn draw_tile_text_on_grid(
     focused: bool,
 ) {
     let first_line = tile_first_line(tile);
-    let first_line_length = first_line.width() as u16;
-    let first_line_start_position =
-        (f64::from(tile.width - first_line_length) / 2.0).ceil() as u16 + tile.x;
     let second_line = tile_second_line(tile);
-    let second_line_length = second_line.width();
-    let second_line_start_position =
-        (f64::from(tile.width - second_line_length as u16) / 2.0).ceil() as u16 + tile.x;
+    // Saturating: a line is cut to the tile, but a width the two measured differently would
+    // wrap the subtraction, and draw outside the screen.
+    let centred = |line: &str| tile.x + tile.width.saturating_sub(line.width() as u16).div_ceil(2);
+    let first_line_start_position = centred(&first_line);
+    let second_line_start_position = centred(&second_line);
     let (background_style, first_line_style, second_line_style) =
         tile_style(tile, selected, marked, focused);
 

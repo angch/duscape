@@ -73,6 +73,16 @@ impl<B: Backend> App<B> {
         }
     }
 
+    /// Read again the folders a delete removed only part of.
+    pub(super) fn rescan_partly_deleted(&mut self, files: &[FileToDelete]) {
+        let Some(rescanner) = self.rescanner.as_ref().filter(|_| !files.is_empty()) else {
+            return;
+        };
+        self.rescans
+            .rescan_partly_deleted(rescanner, &self.file_tree, files);
+        self.describe_rescans();
+    }
+
     /// Say in the status line what is being rescanned.
     fn describe_rescans(&mut self) {
         self.ui_effects.rescanning = self.rescans.describe(&self.file_tree.path_in_filesystem);
@@ -129,8 +139,7 @@ impl<B: Backend> App<B> {
         let on_screen = found.iter().any(|found| found.dir.starts_with(&here));
         // Findings elsewhere change only totals above the folder shown, which the title draws.
         if self.file_tree.apply_found(&found) > 0 && on_screen {
-            let selected = self.selected_tile_name();
-            self.rebuild_board_with_selection(selected.as_deref());
+            self.update_board();
         }
         self.render();
     }
@@ -138,7 +147,6 @@ impl<B: Backend> App<B> {
     /// A rescan has finished: put what it found in the tree. One stopped in the meantime is
     /// dropped.
     pub fn rescan_done(&mut self, id: u64, outcome: Outcome) {
-        let selected = self.selected_tile_name();
         let navigated_to = self.file_tree.current_folder_names.clone();
         let Some(finished) = self.rescans.finish(id, outcome, &mut self.file_tree) else {
             return;
@@ -154,7 +162,7 @@ impl<B: Backend> App<B> {
             // The last batch is the fill's end, and the snapshots' folder may come next.
             let idle = left.is_none() && self.start_idle();
             if filled.contains(&here) || idle {
-                self.rebuild_board_with_selection(selected.as_deref());
+                self.update_board();
             }
             self.render();
             return;
@@ -169,29 +177,37 @@ impl<B: Backend> App<B> {
         // The tree is current now: what the saved scan trimmed is put back behind it, or the
         // volume's snapshots read, if nothing else is under way.
         if self.start_idle() || finished.changed {
-            // A whole rescan puts the user back at the root if their folder has gone; what was
-            // chosen there, and the way back up from it, belong to the old place.
-            if self.file_tree.current_folder_names != navigated_to {
-                self.board.previous_indices_and_zoom_level.clear();
-                self.board.reset_zoom_index();
-                self.list_cursor = None;
-                self.cursor_chosen = false;
-                self.clear_marks();
-            }
+            self.follow_tree(&navigated_to);
             // Out of a folder that is no longer there, to the nearest one that is.
             while !self.file_tree.current_folder_exists() && self.file_tree.leave_folder() {
-                self.board.pop_previous_index_and_zoom_level();
-                self.board.reset_zoom_index();
-                self.list_cursor = None;
-                self.cursor_chosen = false;
-                self.clear_marks();
+                self.board.pop_previous_zoom_level();
+                self.forget_view();
             }
             // The file in hand may have changed on disk too.
             self.preview_key = None;
-            self.board.reset_selected_index();
-            self.rebuild_board_with_selection(selected.as_deref());
+            self.update_board();
         }
         self.render();
+    }
+
+    /// Another tree is in the place of the one shown at the folder `was`. One that does not hold
+    /// it puts the user back at the root; what was chosen there, and the way back up from it,
+    /// belong to the old place.
+    fn follow_tree(&mut self, was: &[OsString]) {
+        if self.file_tree.current_folder_names != was {
+            self.board.previous_zoom_levels.clear();
+            self.forget_view();
+        }
+    }
+
+    /// The folder shown is another one now, and what was in hand and marked is kept by name: left
+    /// behind, it would land on whatever has the same names here.
+    fn forget_view(&mut self) {
+        self.board.reset_zoom_index();
+        self.board.reset_selected_index();
+        self.list_cursor = None;
+        self.cursor_chosen = false;
+        self.clear_marks();
     }
 
     /// The folder shown, as the scan and the second pass follow it.
@@ -201,8 +217,14 @@ impl<B: Backend> App<B> {
     }
 
     pub fn start_ui(&mut self) {
-        self.ui_mode = UiMode::Normal;
         self.loaded = true;
+        match &mut self.ui_mode {
+            // A question or an error on screen stays until it is answered: the scan ending
+            // under it is no answer.
+            UiMode::Exiting { app_loaded } => *app_loaded = true,
+            UiMode::ErrorMessage(_) => {}
+            mode => *mode = UiMode::Normal,
+        }
         // The volume's snapshots, named before the first frame with the tree.
         self.start_idle();
         self.render_and_update_board();
@@ -298,8 +320,10 @@ impl<B: Backend> App<B> {
     /// Replace the live view's outline with the finished tree, keeping the user where they are.
     pub fn finish_scan(&mut self, mut tree: FileTree) {
         tree.adopt_navigation_from(&self.file_tree);
+        let was = self.file_tree.current_folder_names.clone();
         let outline = mem::replace(&mut self.file_tree, ManuallyDrop::new(tree));
         drop_later(ManuallyDrop::into_inner(outline));
+        self.follow_tree(&was);
         self.scan_duration = Some(self.scan_start.elapsed());
     }
 }

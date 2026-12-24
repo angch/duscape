@@ -10,8 +10,6 @@
 
 // Compiled and tested on every platform; only the window is Windows-only.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub mod cli;
-#[cfg_attr(not(windows), allow(dead_code))]
 pub mod elevate;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod preview;
@@ -20,7 +18,7 @@ mod resources_tests;
 #[cfg(windows)]
 mod win;
 
-/// The window, from the command line (`cli::Opt`). Returns when it is closed. A mistake in the
+/// The window, from the command line (`duscape_viewer::cli`). Returns when it is closed. A mistake in the
 /// arguments is told in a message box: a window's process may have no console to print to.
 #[cfg(not(windows))]
 pub fn run() {
@@ -28,7 +26,7 @@ pub fn run() {
     std::process::exit(1);
 }
 
-/// The window, from the command line (`cli::Opt`). Returns when it is closed. A mistake in the
+/// The window, from the command line (`duscape_viewer::cli`). Returns when it is closed. A mistake in the
 /// arguments is told in a message box: a window's process may have no console to print to.
 #[cfg(windows)]
 pub fn run() {

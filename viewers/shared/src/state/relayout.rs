@@ -438,7 +438,11 @@ impl Viewer {
     pub fn finish_second_pass(&mut self) {
         if std::mem::take(&mut self.second_pass_owed) {
             self.end_tween();
+            // The tile under the pointer is kept by its index, and the deeper tiles take places
+            // among the ones there were: it is found again by its path.
+            let hovered = self.hover_nested.map(|index| self.nested_path(index));
             self.lay_nesting(true, None, Instant::now());
+            self.hover_nested = hovered.and_then(|path| self.nested_index(&path));
             // Deeper tiles, maybe archives big enough to show what is in them.
             self.want_visible_archives();
         }
@@ -592,10 +596,14 @@ impl Viewer {
     /// The nested tile of the row in hand, if it has one.
     #[must_use]
     pub fn cursor_nested(&self) -> Option<usize> {
-        let cursor = self.cursor.as_ref()?;
+        self.nested_index(self.cursor.as_ref()?)
+    }
+
+    /// The nested tile of the entry at `path` from the listed folder, if it has one.
+    fn nested_index(&self, path: &[OsString]) -> Option<usize> {
         let tiles = &self.board.tiles;
         (0..self.nested.len())
-            .find(|&index| libduscape::tiles::nested_path_is(&self.nested, tiles, index, cursor))
+            .find(|&index| libduscape::tiles::nested_path_is(&self.nested, tiles, index, path))
     }
 
     /// The deepest nested tile under a cell.

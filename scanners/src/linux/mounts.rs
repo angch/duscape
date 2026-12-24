@@ -6,7 +6,10 @@
 //! and `-x` does not help, since it never sees a boundary. `du` gets away with it by remembering
 //! every directory's inode; a mount root is rare enough to afford the question properly instead.
 
+use ::std::collections::HashMap;
 use ::std::path::{Path, PathBuf};
+
+use libduscape::os::mounts::unescape;
 
 /// One line of `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,31 +38,37 @@ impl Mount {
 }
 
 pub fn read() -> Option<Vec<Mount>> {
-    ::std::fs::read_to_string("/proc/self/mountinfo")
+    ::std::fs::read("/proc/self/mountinfo")
         .ok()
         .map(|table| parse(&table))
 }
 
-/// Parse a `mountinfo` table, in its order, which is the order things were mounted.
-pub fn parse(table: &str) -> Vec<Mount> {
+/// Parse a `mountinfo` table, in its order, which is the order things were mounted. As bytes: a
+/// mount point need not be UTF-8, and read as text one such line lost the whole table, and with
+/// it every duplicate and network mount the walk was to know.
+pub fn parse(table: &[u8]) -> Vec<Mount> {
+    let number = |field: &[u8]| ::std::str::from_utf8(field).ok()?.parse::<u64>().ok();
+    let text =
+        |field: Option<&[u8]>| String::from_utf8_lossy(field.unwrap_or_default()).into_owned();
     table
-        .lines()
+        .split(|&byte| byte == b'\n')
         .filter_map(|line| {
-            let mut fields = line.split(' ');
-            let id = fields.next()?.parse().ok()?;
+            let mut fields = line.split(|&byte| byte == b' ');
+            let id = number(fields.next()?)?;
             let _parent = fields.next()?;
-            let (major, minor) = fields.next()?.split_once(':')?;
-            let device = ::rustix::fs::makedev(major.parse().ok()?, minor.parse().ok()?);
-            let root = unescape(fields.next()?);
-            let point = unescape(fields.next()?);
+            let mut device = fields.next()?.split(|&byte| byte == b':');
+            let major = u32::try_from(number(device.next()?)?).ok()?;
+            let minor = u32::try_from(number(device.next()?)?).ok()?;
+            let root = PathBuf::from(unescape(fields.next()?));
+            let point = PathBuf::from(unescape(fields.next()?));
             // Optional fields end at a lone `-`: then the type, the source, the options.
-            let mut after = fields.skip_while(|field| *field != "-").skip(1);
-            let fstype = after.next().unwrap_or_default().to_string();
+            let mut after = fields.skip_while(|field| *field != b"-").skip(1);
+            let fstype = text(after.next());
             let _source = after.next();
-            let options = after.next().unwrap_or_default().to_string();
+            let options = text(after.next());
             Some(Mount {
                 id,
-                device,
+                device: ::rustix::fs::makedev(major, minor),
                 root,
                 point,
                 fstype,
@@ -71,36 +80,11 @@ pub fn parse(table: &str) -> Vec<Mount> {
 
 /// Every mount point in `table` and the id of the mount that shows there: the last one
 /// mounted at it, as the table lists them in the order they were mounted.
-pub fn points(table: &[Mount]) -> ::std::collections::HashMap<PathBuf, u64> {
+pub fn points(table: &[Mount]) -> HashMap<PathBuf, u64> {
     table
         .iter()
         .map(|mount| (mount.point.clone(), mount.id))
         .collect()
-}
-
-/// `mountinfo` writes space, tab, newline and backslash in paths as `\040`, `\011`, `\012`
-/// and `\134`.
-fn unescape(field: &str) -> PathBuf {
-    use ::std::os::unix::ffi::OsStringExt;
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'\\'
-            && index + 3 < bytes.len()
-            && bytes[index + 1..index + 4]
-                .iter()
-                .all(|b| (b'0'..=b'7').contains(b))
-        {
-            let octal = &bytes[index + 1..index + 4];
-            out.push((octal[0] - b'0') * 64 + (octal[1] - b'0') * 8 + (octal[2] - b'0'));
-            index += 4;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    PathBuf::from(::std::ffi::OsString::from_vec(out))
 }
 
 /// Whether mount `id`, reached at `at`, shows a directory the walk of `scan_root` reaches by
@@ -138,6 +122,43 @@ pub fn reached_elsewhere(
             && !there.starts_with(at)
             && same_directory(&there)
     })
+}
+
+/// The other way round from [`reached_elsewhere`]: the folders of what mount `id`, entered at
+/// `at`, shows that an *earlier* mount inside the scan shows already, each with where that one
+/// is. A btrfs subvolume mounted at `/home` and the whole filesystem at `/mnt/pool` after it:
+/// `/mnt/pool/@home` is `/home` again, though neither mount is all of the other, and only the
+/// folder itself, met on the way down, can be left out. Empty for nearly every mount.
+pub fn shown_already(
+    table: &[Mount],
+    id: u64,
+    at: &Path,
+    scan_root: &Path,
+) -> HashMap<PathBuf, PathBuf> {
+    let Some(position) = table.iter().position(|mount| mount.id == id) else {
+        return HashMap::new();
+    };
+    let this = &table[position];
+    table[..position]
+        .iter()
+        .filter(|earlier| {
+            earlier.device == this.device
+                && earlier.point.starts_with(scan_root)
+                && !earlier.point.starts_with(at)
+        })
+        .filter_map(|earlier| {
+            let within = earlier.root.strip_prefix(&this.root).ok()?;
+            (!within.as_os_str().is_empty()).then(|| (at.join(within), earlier.point.clone()))
+        })
+        .collect()
+}
+
+/// The mount `path` is on, by the table: the last one mounted at its nearest mount point.
+pub fn holding<'a>(table: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+    table
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .max_by_key(|mount| mount.point.as_os_str().len())
 }
 
 /// Whether a directory is a mount root, and the id of the mount shown there: `statx`'s own

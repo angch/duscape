@@ -145,7 +145,6 @@ struct InfoHandle(*mut core::ffi::c_void);
 
 impl InfoHandle {
     fn open(path: &::std::path::Path) -> Option<Self> {
-        use ::std::os::windows::ffi::OsStrExt;
         const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_WRITE: u32 = 2;
         const FILE_SHARE_DELETE: u32 = 4;
@@ -153,8 +152,7 @@ impl InfoHandle {
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
+        let wide = wide(path);
         // SAFETY: `wide` is NUL-terminated and outlives the call.
         let handle = unsafe {
             CreateFileW(
@@ -250,41 +248,48 @@ pub fn volume_free(path: &::std::path::Path) -> Option<u64> {
 /// The volume whose root is `path`: its bytes in all and its bytes free, or `None` when `path`
 /// is not a volume root.
 fn volume_space(path: &::std::path::Path) -> Option<(u64, u64)> {
-    use ::std::os::windows::ffi::{OsStrExt, OsStringExt};
-
-    #[link(name = "kernel32")]
-    #[allow(non_snake_case)]
-    unsafe extern "system" {
-        fn GetVolumePathNameW(
-            lpszFileName: *const u16,
-            lpszVolumePathName: *mut u16,
-            cchBufferLength: u32,
-        ) -> i32;
-        fn GetDiskFreeSpaceExW(
-            lpDirectoryName: *const u16,
-            lpFreeBytesAvailableToCaller: *mut u64,
-            lpTotalNumberOfBytes: *mut u64,
-            lpTotalNumberOfFreeBytes: *mut u64,
-        ) -> i32;
-    }
-
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    let mut root = [0u16; 1024];
-    // SAFETY: `wide` is NUL-terminated and `root` is as long as the length passed.
-    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-        return None;
-    }
-    let len = root.iter().position(|&c| c == 0).unwrap_or(root.len());
-    let root_path = ::std::path::PathBuf::from(::std::ffi::OsString::from_wide(&root[..len]));
+    let root = volume_root(path)?;
+    let root_path = ::std::path::PathBuf::from(until_nul(&root));
     let same = |a: &::std::path::Path| a.canonicalize().ok();
     if same(&root_path)? != same(path)? {
         return None;
     }
+    free_and_total(&root).map(|(free, total)| (total, free))
+}
 
+/// `text` as the wide calls take it: UTF-16, NUL-terminated.
+pub(crate) fn wide(text: impl AsRef<::std::ffi::OsStr>) -> Vec<u16> {
+    use ::std::os::windows::ffi::OsStrExt;
+    text.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+/// What a wide call wrote into a buffer: up to its NUL, or all of it.
+pub(crate) fn until_nul(wide: &[u16]) -> ::std::ffi::OsString {
+    use ::std::os::windows::ffi::OsStringExt;
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    ::std::ffi::OsString::from_wide(&wide[..len])
+}
+
+/// The root of the volume holding `path` (`C:\`, or a mounted folder), NUL-terminated.
+pub(crate) fn volume_root(path: &::std::path::Path) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let wide = wide(path);
+    let mut root = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `root` is as long as the length passed.
+    let found = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+    let end = root.iter().position(|&c| c == 0)?;
+    root.truncate(end + 1);
+    (found != 0).then_some(root)
+}
+
+/// Free bytes and bytes in all at `root`, NUL-terminated: a drive's root, a mounted folder or
+/// a share. `None` for a drive with nothing in it.
+pub(crate) fn free_and_total(root: &[u16]) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    debug_assert_eq!(root.last(), Some(&0));
     let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
-    // SAFETY: `root` is NUL-terminated at `len`, and the three outputs are live `u64`s.
-    let ok = unsafe {
+    // SAFETY: `root` is NUL-terminated and the three outputs are live `u64`s.
+    let sized = unsafe {
         GetDiskFreeSpaceExW(
             root.as_ptr(),
             &raw mut available,
@@ -292,7 +297,7 @@ fn volume_space(path: &::std::path::Path) -> Option<(u64, u64)> {
             &raw mut free,
         )
     };
-    (ok != 0).then_some((total, free))
+    (sized != 0 && total > 0).then_some((free, total))
 }
 
 /// Turn on `SeBackupPrivilege`, if this process holds it, and report whether it did.

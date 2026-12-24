@@ -51,91 +51,59 @@ const END: u32 = 0xFFFF_FFFF;
 /// a hole, and how many clusters it covers.
 pub type Run = (Option<u64>, u64);
 
-/// A run list (NTFS "mapping pairs") decoded.
+/// A run list (NTFS "mapping pairs"), decoded a run at a time and nothing allocated: every
+/// attribute of every record is gone through when a whole table is read.
 ///
 /// Each run is a header byte whose low nibble is the size of the run's length and whose high
 /// nibble is the size of its starting cluster — a signed number relative to the previous run's
-/// start, so a file can be laid out backwards. A run with no starting cluster is a hole.
-#[must_use]
-pub fn decode_runs(runs: &[u8]) -> Vec<Run> {
-    let mut decoded = Vec::new();
-    let mut at = 0;
-    let mut lcn = 0i64;
-    while let Some(&header) = runs.get(at) {
-        if header == 0 {
-            break;
-        }
+/// start, so a file can be laid out backwards. A run with no starting cluster is a hole. The
+/// list ends at a zero header, or at the first run that makes no sense: a number wider than
+/// eight bytes, one past the end, a cluster below zero.
+#[derive(Clone)]
+pub(crate) struct Runs<'a> {
+    left: &'a [u8],
+    lcn: i64,
+}
+
+impl<'a> Runs<'a> {
+    pub fn new(list: &'a [u8]) -> Self {
+        Self { left: list, lcn: 0 }
+    }
+}
+
+impl Iterator for Runs<'_> {
+    type Item = Run;
+
+    fn next(&mut self) -> Option<Run> {
+        let (&header, rest) = ::std::mem::take(&mut self.left).split_first()?;
         let length_size = usize::from(header & 0x0F);
         let offset_size = usize::from(header >> 4);
-        if length_size > 8 || offset_size > 8 {
-            break;
+        if header == 0 || length_size > 8 || offset_size > 8 {
+            return None;
         }
-        let Some(length_bytes) = runs.get(at + 1..at + 1 + length_size) else {
-            break;
-        };
-        let Some(offset_bytes) = runs.get(at + 1 + length_size..at + 1 + length_size + offset_size)
-        else {
-            break;
-        };
-        let length = length_bytes
+        let (length, rest) = rest.split_at_checked(length_size)?;
+        let (offset, rest) = rest.split_at_checked(offset_size)?;
+        let length = length
             .iter()
             .rev()
             .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
-        if offset_size == 0 {
-            decoded.push((None, length));
+        let start = if offset.is_empty() {
+            None
         } else {
-            lcn = lcn.saturating_add(run_offset(offset_bytes));
-            if lcn < 0 {
-                break;
-            }
-            decoded.push((Some(lcn as u64), length));
-        }
-        at += 1 + length_size + offset_size;
+            self.lcn = self.lcn.saturating_add(run_offset(offset));
+            Some(u64::try_from(self.lcn).ok()?)
+        };
+        self.left = rest;
+        Some((start, length))
     }
-    decoded
 }
 
 /// Clusters with disk space behind them in a run list: every run that is not a hole, summed
 /// saturating.
 pub(crate) fn occupied_clusters(runs: &[u8]) -> u64 {
-    // The same walk as `decode_runs`, without allocating: this runs once per attribute of
-    // every record when a whole table is read. The offset is decoded all the same, so that
-    // a run list that goes below cluster zero ends here where `decode_runs` ends — the two
-    // agree on every byte string (`proofs::the_two_walks_of_a_run_list_agree`); until
-    // 2026-12-11 this one counted on past such a run.
-    let mut clusters = 0u64;
-    let mut at = 0;
-    let mut lcn = 0i64;
-    while let Some(&header) = runs.get(at) {
-        if header == 0 {
-            break;
-        }
-        let length_size = usize::from(header & 0x0F);
-        let offset_size = usize::from(header >> 4);
-        if length_size > 8 || offset_size > 8 {
-            break;
-        }
-        let Some(length_bytes) = runs.get(at + 1..at + 1 + length_size) else {
-            break;
-        };
-        let Some(offset_bytes) = runs.get(at + 1 + length_size..at + 1 + length_size + offset_size)
-        else {
-            break;
-        };
-        if offset_size > 0 {
-            lcn = lcn.saturating_add(run_offset(offset_bytes));
-            if lcn < 0 {
-                break;
-            }
-            let length = length_bytes
-                .iter()
-                .rev()
-                .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
-            clusters = clusters.saturating_add(length);
-        }
-        at += 1 + length_size + offset_size;
-    }
-    clusters
+    Runs::new(runs)
+        .filter(|(start, _)| start.is_some())
+        .fold(0, |sum: u64, (_, length)| sum.saturating_add(length))
 }
 
 /// A run's starting cluster relative to the last run's: `bytes` little-endian, signed in its
@@ -191,6 +159,78 @@ pub(crate) fn apply_fixups(record: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+/// One attribute of a file record, header and all.
+pub(crate) struct Attribute<'r> {
+    pub kind: u32,
+    /// At least the 0x18 bytes of the shortest header.
+    bytes: &'r [u8],
+}
+
+impl<'r> Attribute<'r> {
+    /// Whether it is one of the file's named streams or indexes (`:Zone.Identifier`, `$I30`).
+    pub fn is_named(&self) -> bool {
+        self.bytes[9] != 0
+    }
+
+    pub fn flags(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[0x0C], self.bytes[0x0D]])
+    }
+
+    pub fn is_resident(&self) -> bool {
+        self.bytes[8] == 0
+    }
+
+    /// A resident attribute's value, if it is inside it.
+    pub fn value(&self) -> Option<&'r [u8]> {
+        let length = u32_at(self.bytes, 0x10)? as usize;
+        let offset = usize::from(u16_at(self.bytes, 0x14)?);
+        self.bytes.get(offset..)?.get(..length)
+    }
+
+    /// What a non-resident attribute says of itself; `None` for one too short to say it.
+    pub fn mapping(&self) -> Option<Mapping<'r>> {
+        if self.bytes.len() < 0x40 {
+            return None;
+        }
+        Some(Mapping {
+            lowest_vcn: u64_at(self.bytes, 0x10)?,
+            allocated: u64_at(self.bytes, 0x28)?,
+            length: u64_at(self.bytes, 0x30)?,
+            compressed: u64_at(self.bytes, 0x40),
+            runs: self.bytes.get(usize::from(u16_at(self.bytes, 0x20)?)..),
+        })
+    }
+}
+
+/// A non-resident attribute, or the piece of one a record holds.
+pub(crate) struct Mapping<'r> {
+    /// The cluster of the attribute this piece starts at; its sizes are said where it is zero.
+    pub lowest_vcn: u64,
+    pub allocated: u64,
+    pub length: u64,
+    /// What a compressed or sparse one occupies, where it is long enough to say.
+    pub compressed: Option<u64>,
+    /// Its run list; `None` where it would start past the attribute's end.
+    pub runs: Option<&'r [u8]>,
+}
+
+/// The attributes of a file record whose fixups are undone, up to the first that does not fit.
+pub(crate) fn attributes(record: &[u8]) -> Option<impl Iterator<Item = Attribute<'_>>> {
+    let used = (u32_at(record, 0x18)? as usize).min(record.len());
+    let first = usize::from(u16_at(record, 0x14)?);
+    let mut left = record[..used].get(first..).unwrap_or(&[]);
+    Some(::std::iter::from_fn(move || {
+        let kind = u32_at(left, 0)?;
+        let length = u32_at(left, 4)? as usize;
+        if kind == END || length < 0x18 {
+            return None;
+        }
+        let (bytes, rest) = left.split_at_checked(length)?;
+        left = rest;
+        Some(Attribute { kind, bytes })
+    }))
+}
+
 /// Read one file record, as `FSCTL_GET_NTFS_FILE_RECORD` returns it.
 ///
 /// `None` for anything that is not an in-use `FILE` record, or that runs off its own end.
@@ -205,40 +245,24 @@ pub fn parse_record(record: &[u8]) -> Option<Record> {
     if flags & 0x0001 == 0 {
         return None;
     }
-    let used = (u32_at(&record, 0x18)? as usize).min(record.len());
     let own_number = u64::from(u32_at(&record, 0x2C)?);
 
     let mut parsed = Record::default();
-    let mut at = usize::from(u16_at(&record, 0x14)?);
-    while at + 8 <= used {
-        let kind = u32_at(&record, at)?;
-        if kind == END {
-            break;
-        }
-        let length = u32_at(&record, at + 4)? as usize;
-        // Checked: on a 32-bit target `at + length` can wrap, and the slice below would panic.
-        if length < 0x18 || at.checked_add(length).is_none_or(|end| end > used) {
-            break;
-        }
-        let attribute = &record[at..at + length];
-        let resident = attribute[8] == 0;
-        if resident {
-            if kind == ATTRIBUTE_LIST {
-                let value_length = u32_at(attribute, 0x10)? as usize;
-                let value_offset = usize::from(u16_at(attribute, 0x14)?);
-                let list = attribute.get(value_offset..value_offset + value_length)?;
-                read_attribute_list(list, own_number, &mut parsed.extensions);
+    for attribute in attributes(&record)? {
+        if attribute.is_resident() {
+            if attribute.kind == ATTRIBUTE_LIST {
+                read_attribute_list(attribute.value()?, own_number, &mut parsed.extensions);
             }
-        } else if length >= 0x40 {
+        } else if let Some(mapping) = attribute.mapping() {
             // Every piece of a fragmented attribute carries the runs it maps, so each piece is
             // counted, wherever it lives, and none is counted twice.
-            let runs_at = usize::from(u16_at(attribute, 0x20)?);
-            parsed.clusters += occupied_clusters(attribute.get(runs_at..)?);
-            if kind == ATTRIBUTE_LIST {
+            parsed.clusters = parsed
+                .clusters
+                .saturating_add(occupied_clusters(mapping.runs?));
+            if attribute.kind == ATTRIBUTE_LIST {
                 parsed.incomplete = true;
             }
         }
-        at += length;
     }
     Some(parsed)
 }
@@ -268,37 +292,127 @@ mod tests;
 
 /// Proofs run by the Kani model checker (`make verify`): over every byte string of the
 /// length given, not a sample. What an NTFS volume hands the parser is untrusted
-/// (`docs/security.md`), so the property is that no input makes it panic, and that the two
-/// walks of a run list say the same.
+/// (`docs/security.md`), so the property is that no input makes it panic; a record is taken
+/// in its parts, since whole (1 KiB, at least 112 bytes to reach a run list) none finished.
 #[cfg(kani)]
 mod proofs {
-    use super::{apply_fixups, decode_runs, occupied_clusters, parse_record};
+    use super::{Runs, attributes, read_attribute_list, run_offset};
 
-    /// `occupied_clusters`, the fast walk, counts exactly the runs `decode_runs` decodes with
-    /// a cluster, and neither panics: every run list of up to 6 bytes (one to three runs, a
-    /// run's offset up to five bytes wide, so the sign extension is covered).
+    /// Every run list of up to 6 bytes (one to three runs, a run's offset up to five bytes
+    /// wide): no run is made of nothing, so the walk ends, and none starts below zero.
     #[kani::proof]
-    #[kani::unwind(9)]
-    fn the_two_walks_of_a_run_list_agree() {
-        let runs: [u8; 6] = kani::any();
-        let decoded = decode_runs(&runs);
-        let counted = decoded
-            .iter()
-            .filter(|(lcn, _)| lcn.is_some())
-            .fold(0u64, |sum, &(_, length)| sum.saturating_add(length));
-        assert_eq!(occupied_clusters(&runs), counted);
+    #[kani::unwind(8)]
+    fn a_run_list_ends_and_never_panics() {
+        let list: [u8; 6] = kani::any();
+        let mut runs = Runs::new(&list);
+        let mut left = list.len();
+        while let Some((start, _)) = runs.next() {
+            assert!(runs.left.len() < left);
+            left = runs.left.len();
+            assert!(start.is_none_or(|start| i64::try_from(start).is_ok()));
+        }
+        assert!(runs.next().is_none(), "ended is ended");
     }
 
-    /// No file record of up to 40 bytes, fixups included, makes the parser panic. A record in
-    /// use that starts with `FILE` is assumed, so the proof reaches the attribute walk rather
-    /// than the first early return. 40 bytes hold the header and one short attribute, or an
-    /// attribute list of a few entries; the unwind is the list's entries at one byte each.
+    /// A run's offset is its bytes sign-extended, at every width.
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn no_record_makes_the_parser_panic() {
-        let mut record: [u8; 40] = kani::any();
-        kani::assume(&record[0..4] == b"FILE");
-        let _ = apply_fixups(&mut record);
-        let _ = parse_record(&record);
+    #[kani::unwind(9)]
+    fn a_run_offset_is_sign_extended() {
+        let bytes: [u8; 8] = kani::any();
+        let width: usize = kani::any();
+        kani::assume((1..=8).contains(&width));
+        let shift = 64 - 8 * width as u32;
+        assert_eq!(
+            run_offset(&bytes[..width]),
+            i64::from_le_bytes(bytes) << shift >> shift
+        );
+    }
+
+    /// No record makes the attribute walk panic or run on, and what every attribute says of
+    /// itself can be asked of it. 40 bytes of attributes after a short header: one attribute
+    /// with room for a value, or a last one cut short.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn no_attribute_makes_the_parser_panic() {
+        let mut record = [0u8; 72];
+        let header: [u8; 8] = kani::any();
+        record[0x14..0x1C].copy_from_slice(&header);
+        let body: [u8; 40] = kani::any();
+        record[32..].copy_from_slice(&body);
+        kani::assume(record[0x14] >= 32);
+        let Some(walk) = attributes(&record) else {
+            return;
+        };
+        for attribute in walk {
+            let _ = (attribute.is_named(), attribute.flags());
+            if attribute.is_resident() {
+                let _ = attribute.value();
+            }
+        }
+    }
+
+    /// No non-resident attribute makes what it says of itself panic, at every length from one
+    /// too short to say it to one with room for eight bytes of runs.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn no_mapping_makes_the_parser_panic() {
+        let bytes: [u8; 0x50] = kani::any();
+        let length: usize = kani::any();
+        kani::assume((0x18..=0x50).contains(&length));
+        let attribute = super::Attribute {
+            kind: 0x80,
+            bytes: &bytes[..length],
+        };
+        let mapping = attribute.mapping();
+        assert_eq!(mapping.is_some(), length >= 0x40);
+        if let Some(mapping) = mapping {
+            assert_eq!(mapping.compressed.is_some(), length >= 0x48);
+        }
+    }
+
+    /// No attribute list makes its walk panic or run on. One entry and a step past it: with
+    /// room for two, the list of extensions made it too large to finish.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn no_attribute_list_makes_the_parser_panic() {
+        let list: [u8; 0x1B] = kani::any();
+        // An entry of no length ends the walk; one of one byte would start a second.
+        kani::assume(list[4] >= 2 || list[5] == 0 && list[4] == 0);
+        let mut extensions = Vec::with_capacity(4);
+        read_attribute_list(&list, kani::any(), &mut extensions);
+        assert!(extensions.len() <= 1);
+    }
+}
+
+/// Sampled, not proved: a symbolic index over two sectors did not finish in five minutes.
+#[cfg(test)]
+mod properties {
+    use super::apply_fixups;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// No update sequence makes undoing it panic, wherever it says its array is, and only
+        /// the sectors' last two bytes are ever changed.
+        #[test]
+        fn undoing_the_fixups_touches_the_sectors_ends_alone(
+            array in prop_oneof![0..64u16, 1000..1040u16, any::<u16>()],
+            count in prop_oneof![0..5u16, any::<u16>()],
+            fill in any::<u8>(),
+            length in prop_oneof![Just(1024usize), 0..1100usize],
+        ) {
+            // Every byte alike, so the sectors' check values match whatever the array is, and
+            // the walk goes on to the end.
+            let mut record = vec![fill; length];
+            if let Some(header) = record.get_mut(..8) {
+                header[..4].copy_from_slice(b"FILE");
+                header[4..6].copy_from_slice(&array.to_le_bytes());
+                header[6..].copy_from_slice(&count.to_le_bytes());
+            }
+            let before = record.clone();
+            let _ = apply_fixups(&mut record);
+            for (at, (now, then)) in record.iter().zip(&before).enumerate() {
+                prop_assert!(now == then || at % 512 >= 510, "byte {at}");
+            }
+        }
     }
 }

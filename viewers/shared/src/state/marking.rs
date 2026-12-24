@@ -4,6 +4,7 @@
 use ::std::ffi::{OsStr, OsString};
 use libduscape::DisplayCount;
 use libduscape::format::copied_path;
+use libduscape::tiles::swept;
 
 use super::*;
 
@@ -140,14 +141,7 @@ impl Viewer {
         let from = anchor
             .and_then(|anchor| rows.iter().position(|row| row.path.as_slice() == anchor))
             .unwrap_or(to);
-        let swept: Vec<Vec<OsString>> = if from <= to {
-            (from..=to).map(|row| rows[row].path.clone()).collect()
-        } else {
-            (to..=from)
-                .rev()
-                .map(|row| rows[row].path.clone())
-                .collect()
-        };
+        let swept = swept(from, to).map(|row| rows[row].path.clone());
         // Each once, by the set: `contains` on the list was quadratic in a range to the end.
         self.marked.replace(base.into_iter().chain(swept));
         // Marks from the run's start that have since gone (a delete, a rescan, a folder

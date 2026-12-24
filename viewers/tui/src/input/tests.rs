@@ -5,8 +5,8 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::controls::{
-    handle_keypress_delete_file_mode, handle_keypress_exiting_mode, handle_keypress_loading_mode,
-    handle_keypress_normal_mode, handle_keypress_screen_too_small, is_key_release, is_mouse_noise,
+    handle_keypress_board, handle_keypress_delete_file_mode, handle_keypress_error_message,
+    handle_keypress_exiting_mode, handle_keypress_screen_too_small, is_key_release, is_mouse_noise,
 };
 use crate::app::{App, UiMode};
 use crate::config::Keybinds;
@@ -32,7 +32,7 @@ fn test_app(width: u16, height: u16) -> App<TestBackend> {
 fn loading_mode_q_prompts_exit() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Loading;
-    handle_keypress_loading_mode(&key_char('q'), &mut app);
+    handle_keypress_board(&key_char('q'), &mut app);
     assert!(matches!(app.ui_mode, UiMode::Exiting { .. }));
 }
 
@@ -41,7 +41,7 @@ fn normal_mode_d_opens_delete_flow() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Normal;
     app.loaded = true;
-    handle_keypress_normal_mode(&key_char('d'), &mut app);
+    handle_keypress_board(&key_char('d'), &mut app);
     // Without a selected tile, mode stays normal.
     assert!(matches!(app.ui_mode, UiMode::Normal));
 }
@@ -68,6 +68,7 @@ fn exiting_mode_y_quits() {
 #[test]
 fn delete_mode_n_returns_to_normal() {
     let mut app = test_app(80, 24);
+    app.loaded = true; // Nothing is offered for deletion before the scan is done.
     let file = libduscape::FileToDelete {
         path_in_filesystem: PathBuf::from("/tmp"),
         path_to_file: vec!["file".into()],
@@ -128,4 +129,43 @@ fn mouse_movement_is_not_passed_on() {
         assert!(is_mouse_noise(&mouse(kind)), "{kind:?}");
     }
     assert!(!is_mouse_noise(&key_char('q')), "keys are not mouse noise");
+}
+
+/// An error said during the scan (deleting one of NTFS's own files) is dismissed back to the
+/// scan: in normal mode, delete and rescan would work on the outline.
+#[test]
+fn an_error_dismissed_during_the_scan_goes_back_to_loading() {
+    let mut app = test_app(80, 24);
+    app.ui_mode = UiMode::ErrorMessage("no".into());
+    handle_keypress_error_message(&key_char('q'), &mut app);
+    assert!(matches!(app.ui_mode, UiMode::Loading));
+
+    app.loaded = true;
+    app.ui_mode = UiMode::ErrorMessage("no".into());
+    handle_keypress_error_message(&key_char('q'), &mut app);
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+}
+
+/// The scan ending while a modal is up leaves the modal: the quit question must not vanish as
+/// it is being answered, its `y` then landing on the board. A warning that deleting waits for
+/// the scan has nothing left to say.
+#[test]
+fn the_scan_ending_keeps_a_question_or_an_error_on_screen() {
+    let mut app = test_app(80, 24);
+    app.ui_mode = UiMode::Loading;
+    handle_keypress_board(&key_char('q'), &mut app);
+    app.start_ui();
+    assert!(matches!(app.ui_mode, UiMode::Exiting { app_loaded: true }));
+    handle_keypress_exiting_mode(&key_char('n'), &mut app);
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+
+    let mut app = test_app(80, 24);
+    app.ui_mode = UiMode::ErrorMessage("no".into());
+    app.start_ui();
+    assert!(matches!(app.ui_mode, UiMode::ErrorMessage(_)));
+
+    let mut app = test_app(80, 24);
+    app.ui_mode = UiMode::Loading;
+    app.start_ui();
+    assert!(matches!(app.ui_mode, UiMode::Normal));
 }

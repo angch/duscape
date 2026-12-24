@@ -60,7 +60,9 @@ Scenarios:
 - **`mounts`**: an ext4 root with XFS nested in it, `proc` (must be skipped), `tmpfs` (counted, as
   `du` counts it), checked with and without `-x`; then a bind mount of a folder inside the scan,
   and the whole layout again without `statx`, where the mount table has to say which directories
-  are mount points (the kernel says so itself only from 5.8).
+  are mount points (the kernel says so itself only from 5.8); then a folder of an XFS volume
+  bind-mounted in the scan and, after it, the whole volume, whose copy of the folder is counted
+  once.
 - **`network`**: a loopback NFSv4 server (kernel `nfsd`, exporting a tmpfs) and an `rclone mount
   :memory:` (`fuse.rclone`, remote by subtype, no network needed), both mounted inside an ext4
   root. Neither may be walked into; an NFS mount named as the root must still scan. The container

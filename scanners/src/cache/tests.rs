@@ -414,6 +414,116 @@ fn a_hard_linked_file_grown_through_another_name_is_patched_everywhere() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `mv App App.old && mv App.new App`: the log names the parent alone, and by name nothing
+/// happened to `App`. Its saved contents are another folder's now.
+#[cfg(unix)]
+#[test]
+fn a_folder_swapped_for_another_of_its_name_is_walked_again() {
+    let dir = temp_dir("swapped");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let cache = dir.join("cache");
+    let saved = save(&root, &cache);
+    fs::rename(root.join("a"), root.join("t")).unwrap();
+    fs::rename(root.join("b"), root.join("a")).unwrap();
+    fs::rename(root.join("t"), root.join("b")).unwrap();
+    let changes = Changes {
+        listed: vec![PathBuf::new()],
+        ..Changes::default()
+    };
+    let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+    let replayed: Vec<DirEntries> = scan.collect();
+    assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A folder that could not be read when the scan was saved is read once it can be, though
+/// nothing in it changed and the log names nothing.
+#[test]
+fn a_folder_unreadable_when_saved_is_asked_for_again() {
+    let dir = temp_dir("unread");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let cache = dir.join("cache");
+    let then = walk_std(&root)
+        .into_iter()
+        .filter(|listing| !listing.path.starts_with(root.join("a/deep")))
+        .chain(::std::iter::once({
+            let mut unread = DirEntries::new(Arc::from(root.join("a/deep").as_path()));
+            unread.fail("open", None, "not permitted");
+            unread
+        }));
+    let _: Vec<_> = Recorder::new(then, &cache, key(&root), stamp()).collect();
+    settle(|| cache.join(key(&root).file_name()).exists());
+    let saved = Saved::open(&cache, &key(&root)).unwrap();
+    let nothing = Changes::default();
+    let scan = CachedScan::new(saved, &root, &nothing, &lister, 2, walker(), "note".into());
+    let replayed: Vec<DirEntries> = scan.collect();
+    assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+    assert!(replayed.iter().all(|listing| listing.failed == 0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_users_saved_scan_is_not_this_ones() {
+    let mine = key(Path::new("/x"));
+    let theirs = Key {
+        user: mine.user + 1,
+        ..mine.clone()
+    };
+    assert_ne!(mine.file_name(), theirs.file_name());
+    let (read, _, _) = decode_clear(&encode_clear(&theirs, &stamp())).unwrap();
+    assert_eq!(read, theirs);
+}
+
+/// A window can start a folder again while the last recording of it is still ending: each has
+/// a part file of its own, so the old one stopping takes nothing from the new.
+#[test]
+fn two_recordings_of_one_folder_do_not_share_a_file() {
+    let dir = temp_dir("two");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let cache = dir.join("cache");
+    let record = || Recorder::new(walk_std(&root).into_iter(), &cache, key(&root), stamp());
+    let mut stopped = record();
+    let _ = stopped.next();
+    let whole = record();
+    drop(stopped);
+    assert_eq!(whole.count(), 7);
+    settle(|| Saved::open(&cache, &key(&root)).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An inode number names a file on one volume alone.
+#[cfg(unix)]
+#[test]
+fn a_link_on_another_volume_is_not_patched() {
+    let dir = temp_dir("volumes");
+    let listing = |links| {
+        let mut listing = DirEntries::new(Arc::from(dir.as_path()));
+        let meta = EntryMeta {
+            size: 4096 * links,
+            apparent: 4096 * links,
+            inode: 77,
+            links,
+            ..EntryMeta::default()
+        };
+        listing.push(OsStr::new("file"), meta);
+        listing
+    };
+    let mut linked = Linked::default();
+    linked.note(&listing(2));
+    let links = |patched: DirEntries| patched.iter().next().unwrap().1.links;
+    assert_eq!(links(linked.patch(listing(1))), 2, "the same volume");
+    let elsewhere = linked.0.remove(&77).unwrap().into_values().next().unwrap();
+    let other_device = device_of(&dir) + 1;
+    linked
+        .0
+        .insert(77, HashMap::from([(other_device, elsewhere)]));
+    assert_eq!(links(linked.patch(listing(1))), 1, "another volume");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn too_much_named_is_too_stale() {
     let header = Header {

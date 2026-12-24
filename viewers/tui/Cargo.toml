@@ -27,7 +27,7 @@ gui = ["dep:duscape-linux", "dep:duscape-windows", "dep:duscape-mac"]
 
 [dependencies]
 clap = { workspace = true }
-libduscape = { workspace = true }
+libduscape = { workspace = true, features = ["cli"] }
 duscape-scan = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

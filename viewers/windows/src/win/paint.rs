@@ -12,6 +12,7 @@ use ::std::ptr::{null, null_mut};
 
 use duscape_viewer::chooser::Chooser;
 use duscape_viewer::deleting::{Deletion, DeletionLayout};
+use duscape_viewer::labels::{self, Crumb};
 use duscape_viewer::passes::LabelBudget;
 use duscape_viewer::state::{
     EXPANDER, Focus, LIST_PAD, Layout, Preview, ROW, ROW_INDENT, Rect, TILE_LABEL, describe,
@@ -574,14 +575,8 @@ pub fn paint(
         if let Some(info) = layout.info {
             draw_preview(&canvas, window, info);
         }
-        // The free-space toggle at the bar's right, at a volume's root, and the bar short of it.
-        let toggle = window.viewer.free_toggle();
-        let mut bar = layout.path_bar;
-        if toggle.is_some() {
-            bar.w = (layout.free_toggle.x - bar.x).max(0.0);
-        }
-        let crumbs = draw_path_bar(&canvas, window, bar);
-        if let Some((label, on)) = toggle {
+        let crumbs = draw_path_bar(&canvas, window, viewer.crumb_bar());
+        if let Some((label, on)) = viewer.free_toggle() {
             draw_free_toggle(&canvas, window, layout.free_toggle, label, on);
         }
         draw_chooser_button(&canvas, layout.chooser_button);
@@ -620,7 +615,14 @@ fn draw_treemap(canvas: &Canvas, window: &Window, layout: &Layout) {
             && let Some(_label) = canvas.labels.allows()
         {
             let ink = if marked { INK } else { rgb(240, 240, 240) };
-            draw_tile_label(canvas, fonts, rect, pad, tile, ink, fonts.label_bold);
+            draw_tile_label(
+                canvas,
+                (fonts.label_bold, fonts.label),
+                rect,
+                pad,
+                tile,
+                ink,
+            );
         }
         // (`hover` is never a name while a nested tile is hovered: `hover_at` sees to that.)
         if hover == Some(tile.name.as_os_str()) && board.get_selected_index() != Some(index) {
@@ -804,7 +806,7 @@ fn draw_nested(canvas: &Canvas, window: &Window, layout: &Layout) {
             && let Some(_label) = canvas.labels.allows()
         {
             let ink = if marked { INK } else { rgb(235, 235, 235) };
-            draw_tile_label(canvas, fonts, rect, pad, t, ink, fonts.label);
+            draw_tile_label(canvas, (fonts.label, fonts.label), rect, pad, t, ink);
         }
         if viewer.hover_nested == Some(index) {
             canvas.frame(rect, rgb(200, 200, 200), 1);
@@ -812,53 +814,28 @@ fn draw_nested(canvas: &Canvas, window: &Window, layout: &Layout) {
     }
 }
 
-/// A tile's label, in `ink`, `pad` in from the sides, in the `LABEL_LINE` at its top. A folder's is
-/// one line, its name (with its `\`) at the left and its size at the right, since its entries
-/// take the rest of the tile; a file's name has the whole top line, and its size goes at the
-/// bottom right when the tile has a second line, since the name is the longer and the one to
-/// read. Beside a name, a size is left out where the name would keep too little room.
-#[allow(clippy::too_many_arguments)]
+/// A tile's label, in `ink`, `pad` in from the sides, in the `LABEL_LINE` at its top, laid out by
+/// [`labels::tile_label`]; `fonts` are the name's and the size's.
 fn draw_tile_label(
     canvas: &Canvas,
-    fonts: &Fonts,
+    (name_font, size_font): (HFONT, HFONT),
     rect: Rect,
     pad: f64,
     tile: &Tile,
     ink: COLORREF,
-    font: HFONT,
 ) {
-    /// The least the name may keep beside the size, in points.
-    const NAME_ROOM: f64 = 24.0;
-    let is_dir = tile.file_type == FileType::Folder;
-    let name = tile.name.to_string_lossy();
-    let label = if is_dir {
-        format!("{name}\\")
-    } else {
-        name.into_owned()
-    };
     let line = Rect::new(
         rect.x + pad,
         rect.y + LABEL_TOP,
         rect.w - 2.0 * pad,
         LABEL_LINE,
     );
-    let size = DisplaySize(tile.size as f64).to_string();
-    let below = !is_dir && rect.h >= LABEL_TOP + 2.0 * LABEL_LINE + pad;
-    if below {
-        canvas.text(line, &label, ink, font, false);
-        let size_line = Rect::new(line.x, rect.bottom() - pad - LABEL_LINE, line.w, LABEL_LINE);
-        canvas.text(size_line, &size, ink, fonts.label, true);
-        return;
-    }
-    // Measured only where it may go beside the name.
-    let size_width = canvas.width(&size, fonts.label);
-    if line.w - size_width - LIST_PAD >= NAME_ROOM {
-        let name_rect = Rect::new(line.x, line.y, line.w - size_width - LIST_PAD, line.h);
-        canvas.text(name_rect, &label, ink, font, false);
-        let size_rect = Rect::new(line.right() - size_width, line.y, size_width, line.h);
-        canvas.text(size_rect, &size, ink, fonts.label, true);
-    } else {
-        canvas.text(line, &label, ink, font, false);
+    let below = (rect.h >= LABEL_TOP + 2.0 * LABEL_LINE + pad)
+        .then(|| Rect::new(line.x, rect.bottom() - pad - LABEL_LINE, line.w, LABEL_LINE));
+    let label = labels::tile_label(tile, line, below, |size| canvas.width(size, size_font));
+    canvas.text(label.name.1, &label.name.0, ink, name_font, false);
+    if let Some((size, rect)) = label.size {
+        canvas.text(rect, &size, ink, size_font, true);
     }
 }
 
@@ -954,9 +931,9 @@ fn draw_preview(canvas: &Canvas, window: &Window, info: Rect) {
         Preview::Text(text) => text.iter().map(String::as_str).collect(),
         Preview::Hex { info, dump } => {
             // Its description first, one paragraph wrapped to the panel, then the dump.
-            let words = duscape_viewer::preview::paragraph(info);
-            let described =
-                duscape_viewer::preview::wrap(&words, body.w, |line| canvas.width(line, fonts.ui));
+            let described = duscape_viewer::preview::description(info, body.w, |line| {
+                canvas.width(line, fonts.ui)
+            });
             let mut top = body.y;
             for line in &described {
                 if top + LINE > body.bottom() {
@@ -1070,9 +1047,6 @@ fn draw_picture(canvas: &Canvas, picture: &crate::preview::Picture, body: Rect) 
     }
 }
 
-/// The breadcrumbs: the scan's root, then each folder down to the one shown, which is drawn
-/// bold; every one before it is a way back up. When they do not fit, the ones nearest the root
-/// after it give way to "…". On the right, the folder's size and the whole scan's.
 /// The button at the path bar's left that opens the chooser: a drive, drawn small.
 fn draw_chooser_button(canvas: &Canvas, button: Rect) {
     canvas.fill(button, BAR);
@@ -1110,99 +1084,39 @@ fn draw_free_toggle(canvas: &Canvas, window: &Window, rect: Rect, label: &str, o
     canvas.text(words, label, DIM, window.fonts.ui, false);
 }
 
+/// The breadcrumbs, fitted by `Viewer::breadcrumbs`, and at their right the folder's size and the
+/// whole scan's.
 fn draw_path_bar(canvas: &Canvas, window: &Window, bar: Rect) -> Vec<(Rect, usize)> {
     let viewer = &window.viewer;
     let fonts = &window.fonts;
     canvas.fill(bar, BAR);
-    let pad = 12.0;
     let subtitle = viewer.subtitle();
     let subtitle_w = canvas.width(&subtitle, fonts.ui) + 2.0;
     canvas.text(
-        Rect::new(bar.right() - pad - subtitle_w, bar.y, subtitle_w, bar.h),
+        Rect::new(bar.right() - 12.0 - subtitle_w, bar.y, subtitle_w, bar.h),
         &subtitle,
         DIM,
         fonts.ui,
         true,
     );
-
-    let mut names: Vec<String> = vec![without_verbatim_prefix(&viewer.root().to_string_lossy())];
-    names.extend(
-        viewer
-            .tree
-            .current_folder_names
-            .iter()
-            .map(|name| name.to_string_lossy().into_owned()),
-    );
-    let separator = "  ›  ";
-    let separator_w = canvas.width(separator, fonts.ui);
-    let ellipsis_w = canvas.width("…", fonts.ui);
-    let last = names.len() - 1;
-    let widths: Vec<f64> = names
-        .iter()
-        .enumerate()
-        .map(|(depth, name)| {
-            let font = if depth == last { fonts.bold } else { fonts.ui };
-            canvas.width(name, font) + 1.0
-        })
-        .collect();
-    let room = (bar.w - subtitle_w - 3.0 * pad).max(0.0);
-    let total = |skip: usize| {
-        let shown = widths[0] + widths[1 + skip..].iter().sum::<f64>();
-        let crumbs = names.len() - skip;
-        shown
-            + separator_w * (crumbs - 1 + usize::from(skip > 0)) as f64
-            + if skip > 0 { ellipsis_w } else { 0.0 }
+    let font = |crumb| match crumb {
+        Crumb::Shown => fonts.bold,
+        _ => fonts.ui,
     };
-    // Crumbs after the root hidden to fit, never the one shown.
-    let mut skip = 0;
-    while skip + 2 < names.len() && total(skip) > room {
-        skip += 1;
-    }
-    let mut x = bar.x + pad;
-    let mut crumbs = Vec::new();
-    for (depth, name) in names.iter().enumerate() {
-        if depth > 0 && depth <= skip {
-            if depth == 1 {
-                canvas.text(
-                    Rect::new(x, bar.y, separator_w, bar.h),
-                    separator,
-                    DIM,
-                    fonts.ui,
-                    false,
-                );
-                x += separator_w;
-                canvas.text(
-                    Rect::new(x, bar.y, ellipsis_w + 2.0, bar.h),
-                    "…",
-                    TEXT,
-                    fonts.ui,
-                    false,
-                );
-                x += ellipsis_w;
-            }
-            continue;
-        }
-        if depth > 0 {
-            canvas.text(
-                Rect::new(x, bar.y, separator_w, bar.h),
-                separator,
-                DIM,
-                fonts.ui,
-                false,
-            );
-            x += separator_w;
-        }
-        let w = widths[depth].min((bar.x + pad + room - x).max(0.0));
-        let rect = Rect::new(x, bar.y, w, bar.h);
-        if depth == last {
-            canvas.text(rect, name, TEXT, fonts.bold, false);
+    let root = without_verbatim_prefix(&viewer.root().to_string_lossy());
+    let crumbs = viewer.breadcrumbs(bar, subtitle_w, root, |crumb, text| {
+        canvas.width(text, font(crumb))
+    });
+    for (crumb, text, x, w) in &crumbs.pieces {
+        let color = if *crumb == Crumb::Separator {
+            DIM
         } else {
-            canvas.text(rect, name, TEXT, fonts.ui, false);
-            crumbs.push((Rect::new(x - 3.0, bar.y, w + 6.0, bar.h), depth));
-        }
-        x += w;
+            TEXT
+        };
+        let rect = Rect::new(*x, bar.y, *w, bar.h);
+        canvas.text(rect, text, color, font(*crumb), false);
     }
-    crumbs
+    crumbs.clicks
 }
 
 /// The status bar: what the pointer or the keyboard is on (or a message), and on the right what

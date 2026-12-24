@@ -10,6 +10,9 @@
 use ::std::ffi::OsString;
 use ::std::path::{Component, Path, Prefix};
 
+use libduscape::ScanOptions;
+use libduscape::scan::args::flags;
+
 /// The flag that stops the asking, which the elevated process is started with.
 pub const NO_ELEVATE: &str = "--no-elevate";
 /// The flag that makes `duscape` the window rather than the terminal viewer.
@@ -61,20 +64,20 @@ pub fn is_local_disk(root: &Path) -> bool {
     }
 }
 
-/// The arguments the elevated process is started with: [`NO_ELEVATE`] and [`GUI`], then this
-/// process's (`args`, without the program's name), then the folder if it was chosen in the
-/// dialog rather than given (`picked`), so the new process does not ask for it again. [`GUI`]
-/// because `duscape`, which is the terminal viewer as well, may be the program started: the
-/// elevated process is the window whatever it would have guessed.
+/// The arguments the elevated process is started with: [`NO_ELEVATE`] and [`GUI`], then
+/// `options` as flags, then the folder. [`GUI`] because `duscape`, which is the terminal viewer
+/// as well, may be the program started: the elevated process is the window whatever it would
+/// have guessed.
+///
+/// Not this process's own arguments with the folder added: a volume chosen in the window beside
+/// a folder given at the start were two folders, which the command line's parser refuses, and
+/// the elevated process ended in an error box.
 #[must_use]
-pub fn relaunch_args(args: impl Iterator<Item = OsString>, picked: Option<&Path>) -> Vec<OsString> {
-    let mut out = vec![OsString::from(NO_ELEVATE), OsString::from(GUI)];
-    // Once: a flag given twice is a mistake to the command line's parser.
-    out.extend(args.skip(1).filter(|arg| arg != GUI));
-    if let Some(folder) = picked {
-        out.push(folder.as_os_str().to_owned());
-    }
-    out
+pub fn relaunch_args(options: ScanOptions, folder: &Path) -> Vec<OsString> {
+    let mut args = vec![OsString::from(NO_ELEVATE), OsString::from(GUI)];
+    args.extend(flags(options));
+    args.push(folder.as_os_str().to_owned());
+    args
 }
 
 /// `args` as one command line, quoted the way `CommandLineToArgvW` reads it back: an argument
@@ -147,8 +150,8 @@ pub fn relaunch(args: &[OsString]) -> Result<(), Refused> {
     let verb = wide("runas");
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let parameters = wide(&command_line(args));
-    // The new process starts in this one's directory, so a folder given relative to it — the
-    // arguments are passed on as given — names the same place.
+    // The new process starts in this one's directory, where an elevated one would start in
+    // System32.
     let directory: Vec<u16> = ::std::env::current_dir().map_or_else(
         |_| vec![0],
         |dir| dir.as_os_str().encode_wide().chain(Some(0)).collect(),
@@ -182,7 +185,9 @@ mod tests {
     use ::std::ffi::OsString;
     use ::std::path::Path;
 
-    use super::{GUI, NO_ELEVATE, command_line, relaunch_args, wanted};
+    use duscape_viewer::cli::Opt;
+
+    use super::{command_line, relaunch_args, wanted};
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
@@ -247,23 +252,28 @@ mod tests {
         }
     }
 
+    /// A volume chosen in the window started on another folder, with options whose values are
+    /// numbers a folder may be named too: the elevated process must read one folder, the same
+    /// options, and never ask in turn.
     #[test]
-    fn the_elevated_process_gets_the_same_arguments_and_never_asks_again() {
-        let mine = args(&["duscape-windows.exe", "-a", "--max-depth", "3"]);
-        assert_eq!(
-            relaunch_args(mine.clone().into_iter(), None),
-            args(&[NO_ELEVATE, GUI, "-a", "--max-depth", "3"])
-        );
-        // Chosen in the dialog, the folder is passed on so it is not asked for again.
-        assert_eq!(
-            relaunch_args(mine.into_iter(), Some(Path::new(r"C:\"))),
-            args(&[NO_ELEVATE, GUI, "-a", "--max-depth", "3", r"C:\"])
-        );
-        // `duscape --gui`: the window's flag once, not twice.
-        assert_eq!(
-            relaunch_args(args(&["duscape.exe", GUI, "-a"]).into_iter(), None),
-            args(&[NO_ELEVATE, GUI, "-a"])
-        );
+    fn the_elevated_process_scans_the_folder_chosen_with_the_same_options() {
+        let parse = |args: Vec<OsString>| {
+            Opt::parse_as("duscape-windows", "", args).expect("one folder and known flags")
+        };
+        let mine = parse(args(&[
+            "duscape-windows.exe",
+            "-a",
+            "--max-depth",
+            "3",
+            "--snapshots",
+            "3",
+        ]));
+        let mut line = args(&["duscape-windows.exe"]);
+        line.extend(relaunch_args(mine.scan.options(), Path::new(r"C:\")));
+        let elevated = parse(line);
+        assert_eq!(elevated.folder.as_deref(), Some(Path::new(r"C:\")));
+        assert_eq!(elevated.scan, mine.scan);
+        assert!(elevated.no_elevate && elevated.gui);
     }
 
     #[test]

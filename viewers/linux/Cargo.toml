@@ -34,3 +34,7 @@ wayland-cursor = "0.31.14"
 # Handle-relative, exclusive trash operations (also regression-tested on macOS).
 rustix.workspace = true
 libc.workspace = true
+
+# The trash code's tests run on macOS too, and it encodes paths with the shared crate.
+[target.'cfg(unix)'.dev-dependencies]
+libduscape = { workspace = true }

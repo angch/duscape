@@ -4,8 +4,8 @@ use ::ratatui::backend::Backend;
 use ratatui::crossterm::event::Event as BackEvent;
 
 use crate::input::{
-    handle_keypress_delete_file_mode, handle_keypress_error_message, handle_keypress_exiting_mode,
-    handle_keypress_loading_mode, handle_keypress_normal_mode, handle_keypress_screen_too_small,
+    handle_keypress_board, handle_keypress_delete_file_mode, handle_keypress_error_message,
+    handle_keypress_exiting_mode, handle_keypress_screen_too_small,
     handle_keypress_warning_message,
 };
 use libduscape::{DirSummary, FileTree};
@@ -97,11 +97,8 @@ where
             Instruction::Keypress(evt) => {
                 app.note_input();
                 match &app.ui_mode {
-                    UiMode::Loading => {
-                        handle_keypress_loading_mode(&evt, app);
-                    }
-                    UiMode::Normal => {
-                        handle_keypress_normal_mode(&evt, app);
+                    UiMode::Loading | UiMode::Normal => {
+                        handle_keypress_board(&evt, app);
                     }
                     UiMode::ScreenTooSmall => {
                         handle_keypress_screen_too_small(&evt, app);

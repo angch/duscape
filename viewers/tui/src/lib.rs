@@ -91,7 +91,7 @@ pub fn run() {
 /// config file is the terminal viewer's (its keys are a terminal's), so only the flags count.
 fn run_window(opts: &Opt) {
     let folder = opts.folder.clone();
-    let options = opts.scan_options(false);
+    let options = opts.scan.options();
     #[cfg(all(feature = "gui", any(target_os = "linux", target_os = "freebsd")))]
     duscape_linux::run_with(folder, options);
     #[cfg(all(feature = "gui", windows))]
@@ -172,7 +172,8 @@ fn try_main() -> Result<(), Error> {
         path: config_path,
         source,
     })?;
-    let scan_options = opts.scan_options(duscape_config.base.apparent_size);
+    let mut scan_options = opts.scan.options();
+    scan_options.show_apparent_size |= duscape_config.base.apparent_size;
 
     if opts.issues {
         issues::run(&opts.resolve_folder()?, scan_options);
@@ -504,6 +505,7 @@ fn print_licenses() {
 }
 
 fn clear_cache() {
+    use libduscape::format::{printable, shown_path};
     let Some(dir) = duscape_scan::cache::directory() else {
         println!("No cache directory: nothing saved.");
         return;
@@ -511,12 +513,16 @@ fn clear_cache() {
     let removed = duscape_scan::cache::clear(&dir);
     let bytes: u64 = removed.iter().map(|removed| removed.bytes).sum();
     for removed in &removed {
-        println!("removed {} ({})", removed.path.display(), removed.why);
+        println!(
+            "removed {} ({})",
+            printable(&shown_path(&removed.path)),
+            removed.why
+        );
     }
     println!(
         "{} saved scans removed from {}, {} freed",
         removed.len(),
-        dir.display(),
+        printable(&shown_path(&dir)),
         libduscape::DisplaySize(bytes as f64)
     );
 }

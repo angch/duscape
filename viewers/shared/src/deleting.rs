@@ -10,9 +10,9 @@ use ::std::sync::atomic::{AtomicUsize, Ordering};
 use ::std::time::{Duration, Instant};
 
 use libduscape::delete::Tally;
-use libduscape::{DisplayCount, FileToDelete};
+use libduscape::{DisplayCount, DisplaySize, FileToDelete, FileType};
 
-use crate::state::Rect;
+use crate::state::{Rect, last_name};
 
 /// How long a delete runs before its box is shown: one that ends sooner is over before the box
 /// would be read, and a box flashing up for every small delete would be noise.
@@ -46,6 +46,60 @@ impl Failure {
     #[must_use]
     pub fn message(&self) -> String {
         format!("{}\n\n{}", self.title, self.detail)
+    }
+}
+
+/// The question asked before a removal, on a window with a title and buttons of its own words
+/// (macOS, Linux; the Windows message box asks [`crate::state::Viewer::delete_prompt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub title: String,
+    /// What goes, how much, and where; and what cannot be undone, or frees nothing.
+    pub detail: String,
+    /// The button that does it.
+    pub verb: &'static str,
+}
+
+/// What to ask before `files` go: to the Trash, or `permanently`.
+#[must_use]
+pub fn confirmation(files: &[FileToDelete], permanently: bool) -> Question {
+    const NAMED: usize = 5;
+    let size = DisplaySize(files.iter().map(|file| file.size).sum::<u128>() as f64);
+    let (what, detail) = if let [one] = files {
+        let contents = match one.num_descendants {
+            Some(count) if one.file_type == FileType::Folder => {
+                format!(", a folder of {}", libduscape::format::items(count))
+            }
+            _ => String::new(),
+        };
+        let path = libduscape::format::shown_path(&one.full_path());
+        (
+            format!("“{}”", last_name(one)),
+            format!("{size}{contents}\n{path}"),
+        )
+    } else {
+        let names: Vec<String> = files.iter().take(NAMED).map(last_name).collect();
+        let more = match files.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {} more", DisplayCount(more as u64)),
+        };
+        (
+            format!("{} items", DisplayCount(files.len() as u64)),
+            format!("{size} in all: {}{more}", names.join(", ")),
+        )
+    };
+    if permanently {
+        Question {
+            title: format!("Delete {what} immediately?"),
+            detail: format!("{detail}\n\nThis can’t be undone."),
+            verb: "Delete",
+        }
+    } else {
+        Question {
+            title: format!("Move {what} to the Trash?"),
+            detail: format!("{detail}\n\nThe Trash frees nothing until it is emptied."),
+            verb: "Move to Trash",
+        }
     }
 }
 
@@ -285,6 +339,43 @@ impl DeletionLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(name: &str, descendants: Option<u64>) -> FileToDelete {
+        FileToDelete {
+            path_in_filesystem: "/data".into(),
+            path_to_file: vec![name.into()],
+            file_type: if descendants.is_some() {
+                FileType::Folder
+            } else {
+                FileType::File
+            },
+            num_descendants: descendants,
+            size: 1024,
+            sizes: libduscape::model::Sizes::new(1024, 1024),
+        }
+    }
+
+    #[test]
+    fn the_question_says_what_goes_how_much_and_whether_it_comes_back() {
+        let one = confirmation(&[file("cache", Some(3))], false);
+        assert_eq!(one.title, "Move “cache” to the Trash?");
+        assert_eq!(one.verb, "Move to Trash");
+        assert!(
+            one.detail.starts_with("1.0K, a folder of 3 items\n"),
+            "{}",
+            one.detail
+        );
+        assert!(one.detail.contains("cache") && one.detail.contains("until it is emptied"));
+
+        let files: Vec<_> = (0..7).map(|n| file(&format!("f{n}"), None)).collect();
+        let many = confirmation(&files, true);
+        assert_eq!(many.title, "Delete 7 items immediately?");
+        assert_eq!(many.verb, "Delete");
+        assert_eq!(
+            many.detail,
+            "7.0K in all: f0, f1, f2, f3, f4 and 2 more\n\nThis can’t be undone."
+        );
+    }
 
     #[test]
     fn the_box_fits_in_a_narrow_window_and_its_parts_in_it() {

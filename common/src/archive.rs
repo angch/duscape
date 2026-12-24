@@ -30,6 +30,12 @@ pub const EXTENSIONS: [&str; 17] = [
 const MAX_DIRECTORY: u64 = 256 * 1024 * 1024;
 /// At most this many entries of one archive are listed; the rest are left out of its folder.
 pub const MAX_MEMBERS: usize = 1_000_000;
+/// An entry with more names than this in its path is left out, and [`Index::truncated`] says so.
+/// A name in a zip may be 65,535 bytes, so 32,767 folders one in the other, and each entry's
+/// path is walked from the archive's folder: 500 entries 2,000 deep took 9.7 s to expand on the
+/// window's thread (2026-12-23). No archive meant to be unpacked comes near it: Linux takes no
+/// path over 4096 bytes, which is 256 names of 15.
+pub const MAX_DEPTH: usize = 256;
 
 const END: u32 = 0x0605_4b50;
 const ZIP64_LOCATOR: u32 = 0x0706_4b50;
@@ -105,7 +111,8 @@ impl Member {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
     pub members: Vec<Member>,
-    /// More than [`MAX_MEMBERS`]: only the first are listed.
+    /// Not all of it is listed: only the first [`MAX_MEMBERS`] entries, and none deeper than
+    /// [`MAX_DEPTH`].
     pub truncated: bool,
 }
 
@@ -197,11 +204,7 @@ fn parse_index(bytes: &[u8], entries: u64, shift: u64, limit: usize) -> io::Resu
     let mut index = Index::default();
     let mut at = 0usize;
     let mut seen = 0u64;
-    while seen < entries {
-        if seen >= limit as u64 {
-            index.truncated = true;
-            break;
-        }
+    while seen < entries.min(limit as u64) {
         if bytes.get(at..at + 46).is_none() || u32_at(bytes, at) != Some(CENTRAL) {
             return Err(invalid("missing or malformed zip index entry"));
         }
@@ -223,8 +226,9 @@ fn parse_index(bytes: &[u8], entries: u64, shift: u64, limit: usize) -> io::Resu
         zip64_sizes(extra, &mut uncompressed, &mut compressed, &mut header)?;
         let text = name_text(name, flags & 0x0800 != 0);
         let is_dir = text.ends_with('/') || text.ends_with('\\');
-        if let Some(path) = member_path(&text) {
-            index.members.push(Member {
+        match member_path(&text) {
+            Some(path) if path.len() > MAX_DEPTH => index.truncated = true,
+            Some(path) => index.members.push(Member {
                 path,
                 compressed,
                 uncompressed,
@@ -232,14 +236,17 @@ fn parse_index(bytes: &[u8], entries: u64, shift: u64, limit: usize) -> io::Resu
                 encrypted: flags & 1 != 0,
                 is_dir,
                 header: header.saturating_add(shift),
-            });
+            }),
+            None => {}
         }
         at = name_at + name_len + extra_len + comment_len;
         seen += 1;
     }
     // An optional central-directory digital signature may follow the declared entries.
     // Anything else means the entry count or record lengths disagree with the directory.
-    if !index.truncated && at != bytes.len() {
+    if seen < entries {
+        index.truncated = true;
+    } else if at != bytes.len() {
         let signature = u32_at(bytes, at) == Some(0x0505_4b50)
             && u16_at(bytes, at + 4).is_some_and(|len| at + 6 + usize::from(len) == bytes.len());
         if !signature {

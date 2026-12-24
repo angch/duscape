@@ -431,6 +431,19 @@ mounts() {
   check "mounts: the same, without statx" \
     "$(inode_oracle disk "$m/data" "${loops[@]}")" "$(DUSCAPE_NO_STATX=1 duscape_total "$m/data")"
   umount "$m/data/up" "$m/data/inner/self"
+  # A folder of a filesystem mounted first and the whole of it after: neither mount is all of
+  # the other, and the folder is in both. As btrfs is often mounted, a subvolume and the pool.
+  local wide=$mnt/mounts-wide dev
+  dev=$(findmnt -no SOURCE "$m/nested")
+  as_user mkdir -p "$m/nested/in/deep"
+  as_user bash -c "$(declare -f random_file); random_file '$m/nested/in/deep/file' 5000000"
+  mkdir -p "$wide" "$m/narrow" && mount "$dev" "$wide" && umount "$m/nested"
+  mount --bind "$wide/in" "$m/narrow" && mount "$dev" "$m/nested"
+  check "mounts: a folder of a filesystem, and then all of it" \
+    "$(inode_oracle disk "$m" "${prune[@]}")" "$(duscape_total "$m")"
+  check "mounts: the same, without statx" \
+    "$(inode_oracle disk "$m" "${prune[@]}")" "$(DUSCAPE_NO_STATX=1 duscape_total "$m")"
+  umount "$m/narrow" "$wide"
   unmount "$m"
 }
 

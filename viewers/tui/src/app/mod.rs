@@ -1,5 +1,6 @@
 use ::ratatui::backend::Backend;
 use ::ratatui::layout::Rect;
+use ::std::collections::HashMap;
 use ::std::ffi::{OsStr, OsString};
 use ::std::fmt::Write as _;
 use ::std::mem::ManuallyDrop;
@@ -10,9 +11,10 @@ use ::std::time::{Duration, Instant};
 use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicBool, Ordering};
 
+use libduscape::delete::Tally;
 use libduscape::format::{DisplayCount, copied_path};
 use libduscape::model::SizeKind;
-use libduscape::tiles::Board;
+use libduscape::tiles::{Board, Direction, FileMetadata, Marks, swept};
 use libduscape::{FileOrFolder, FileToDelete, FileTree, Folder};
 use ratatui::crossterm::event::MouseButton;
 
@@ -94,9 +96,10 @@ where
     /// position would then point at another entry. Kept by name for the same reason as clicks.
     /// `None` is the top of the list, which is highlighted until the cursor is moved.
     list_cursor: Option<OsString>,
-    /// A multi-selection, by name, in the order its entries were added: made with Ctrl+click and
-    /// Shift+Up/Down, and copied to the clipboard as it changes.
-    marked: Vec<OsString>,
+    /// A multi-selection, in the order its entries were added: made with Ctrl+click and
+    /// Shift+Up/Down, and copied to the clipboard as it changes. Each mark is a path of one name,
+    /// an entry of the folder shown.
+    marked: Marks,
     /// Whether the entry in hand was chosen — by a plain click, arrow or jump — rather than put
     /// there by the app (the top row of a folder just entered, the neighbour of what was just
     /// deleted). Only a chosen entry is swept into a selection begun with Ctrl+click, so a
@@ -104,7 +107,7 @@ where
     cursor_chosen: bool,
     /// A Shift+Up/Down range in progress: where it started, and what was marked before it.
     /// Reversing direction shrinks the range back towards the anchor, leaving the rest alone.
-    mark_range: Option<(OsString, Vec<OsString>)>,
+    mark_range: Option<(OsString, Vec<Vec<OsString>>)>,
     /// The thread that reads files for the preview, once started; without one nothing is read.
     previewer: Option<Previewer>,
     /// How pictures are shown, and what draws them when the terminal does.
@@ -197,7 +200,7 @@ where
             last_click: None,
             focus: Focus::List,
             list_cursor: None,
-            marked: Vec::new(),
+            marked: Marks::default(),
             cursor_chosen: false,
             mark_range: None,
             previewer: None,
@@ -270,9 +273,7 @@ where
         self.file_tree.shown = kind;
         self.show_apparent_size = kind == SizeKind::Apparent;
         self.board.show(kind);
-        let selected = self.selected_tile_name();
-        self.rebuild_board_with_selection(selected.as_deref());
-        self.render();
+        self.render_and_update_board();
     }
     /// A preview has been read. Kept only if it answers the latest request.
     pub fn preview_ready(&mut self, generation: u64, preview: Preview) {
@@ -326,10 +327,13 @@ where
     /// The line above the preview: what is in hand, and how big.
     fn preview_caption(&self) -> String {
         if self.marked.len() > 1 {
+            // One pass over the listing, as this is asked for every frame.
             let size: u128 = self
-                .get_files_to_delete()
+                .board
+                .listing()
                 .iter()
-                .map(|file| file.size)
+                .filter(|entry| self.marked.contains_name(&entry.name))
+                .map(|entry| entry.size)
                 .sum();
             return format!(
                 "{} marked · {}",
@@ -385,26 +389,15 @@ where
         handle_instructions(self, receiver);
         self.display.clear();
     }
-    fn selected_tile_name(&self) -> Option<OsString> {
-        self.board
-            .currently_selected()
-            .map(|tile| tile.name.clone())
-    }
-
-    fn rebuild_board_with_selection(&mut self, selected: Option<&OsStr>) {
+    /// Lay the board out for what the tree holds now; the entry in hand stays in hand.
+    fn update_board(&mut self) {
+        // Wherever the user has gone, the walk and the second pass go there next.
+        self.scan_focus.set(Some(self.file_tree.get_current_path()));
         self.board.change_files(self.file_tree.get_current_folder());
-        if let Some(index) =
-            selected.and_then(|name| self.board.tiles.iter().position(|tile| tile.name == name))
-        {
-            self.board.set_selected_index(&index);
-        }
     }
 
     pub fn render_and_update_board(&mut self) {
-        // Wherever the user has gone, the walk and the second pass go there next.
-        self.scan_focus.set(Some(self.file_tree.get_current_path()));
-        let current_folder = self.file_tree.get_current_folder();
-        self.board.change_files(current_folder);
+        self.update_board();
         self.render();
     }
     pub fn increment_loading_progress_indicator(&mut self) {
@@ -435,7 +428,7 @@ where
             list_focused: self.focus() == Focus::List,
             highlighted: self.highlighted_listing_index(),
             selected: self.selected_entry(),
-            marked: self.marked.clone(),
+            marked: &self.marked,
             preview: self.preview.clone(),
             caption: self.preview_caption(),
         };
@@ -525,7 +518,7 @@ where
         match self.focus() {
             // Right from the list goes back to the treemap it sits beside.
             Focus::List => self.focus_treemap(),
-            Focus::Treemap => self.board.move_selected_right(),
+            Focus::Treemap => self.board.move_selected(Direction::Right),
         }
         self.render();
     }
@@ -537,7 +530,7 @@ where
                 // Left off the treemap's left edge would clear the selection; with the list
                 // there, it moves into the list instead.
                 let before = self.board.get_selected_index();
-                self.board.move_selected_left();
+                self.board.move_selected(Direction::Left);
                 if let (Some(index), None) = (before, self.board.get_selected_index())
                     && self.side_panel_visible()
                 {
@@ -553,7 +546,7 @@ where
         self.cursor_chosen = true;
         match self.focus() {
             Focus::List => self.move_list_cursor(1),
-            Focus::Treemap => self.board.move_selected_down(),
+            Focus::Treemap => self.board.move_selected(Direction::Down),
         }
         self.render();
     }
@@ -562,7 +555,7 @@ where
         self.cursor_chosen = true;
         match self.focus() {
             Focus::List => self.move_list_cursor(-1),
-            Focus::Treemap => self.board.move_selected_up(),
+            Focus::Treemap => self.board.move_selected(Direction::Up),
         }
         self.render();
     }
@@ -598,7 +591,7 @@ where
         };
         if self.mark_range.is_none() {
             let anchor = self.board.listing()[start].name.clone();
-            self.mark_range = Some((anchor, self.marked.clone()));
+            self.mark_range = Some((anchor, self.marked.as_slice().to_vec()));
         }
         let Some((anchor, base)) = self.mark_range.clone() else {
             return;
@@ -613,29 +606,14 @@ where
     /// Mark every entry of the listing from `anchor` to the listing's `to`, on top of `base`,
     /// the marks there were when the run began — so reversing it shrinks the range back towards
     /// the anchor — and copy them.
-    fn mark_from(&mut self, anchor: &OsStr, base: Vec<OsString>, to: usize, now: Instant) {
+    fn mark_from(&mut self, anchor: &OsStr, base: Vec<Vec<OsString>>, to: usize, now: Instant) {
         let listing = self.board.listing();
         let Some(from) = listing.iter().position(|entry| entry.name == anchor) else {
             return;
         };
         // From the anchor towards the cursor, so the copy lists them in the order swept.
-        let range: Vec<OsString> = if from <= to {
-            (from..=to)
-                .map(|index| listing[index].name.clone())
-                .collect()
-        } else {
-            (to..=from)
-                .rev()
-                .map(|index| listing[index].name.clone())
-                .collect()
-        };
-        let mut marked = base;
-        for name in range {
-            if !marked.contains(&name) {
-                marked.push(name);
-            }
-        }
-        self.marked = marked;
+        let range = swept(from, to).map(|index| vec![listing[index].name.clone()]);
+        self.marked.replace(base.into_iter().chain(range));
         self.copy_marked(now);
     }
     /// Shift+click: mark every entry from the one in hand to the one under the pointer, in the
@@ -665,7 +643,7 @@ where
                     .map(|tile| tile.name.clone()),
             };
             let anchor = in_hand.unwrap_or_else(|| name.clone());
-            self.mark_range = Some((anchor, self.marked.clone()));
+            self.mark_range = Some((anchor, self.marked.as_slice().to_vec()));
         }
         let Some((anchor, base)) = self.mark_range.clone() else {
             return;
@@ -703,14 +681,11 @@ where
                     .map(|tile| tile.name.clone()),
             };
             if let Some(chosen) = chosen.filter(|chosen| *chosen != name) {
-                self.marked.push(chosen);
+                self.marked.push(vec![chosen]);
             }
         }
-        match self.marked.iter().position(|marked| *marked == name) {
-            Some(index) => {
-                self.marked.remove(index);
-            }
-            None => self.marked.push(name.clone()),
+        if !self.marked.remove(::std::slice::from_ref(&name)) {
+            self.marked.push(vec![name.clone()]);
         }
         self.mark_range = None;
         self.last_click = None;
@@ -738,7 +713,7 @@ where
         let paths: Vec<String> = self
             .marked
             .iter()
-            .map(|name| self.shell_path(name, false).1)
+            .map(|path| self.shell_path(&path[0], false).1)
             .collect();
         let count = paths.len();
         let noun = if count == 1 { "path" } else { "paths" };
@@ -805,14 +780,10 @@ where
     }
     /// Select the tile of the list's entry, or nothing if it has none.
     fn sync_board_to_list(&mut self) {
-        let tile = self.list_position().and_then(|index| {
-            let name = &self.board.listing()[index].name;
-            self.board.tiles.iter().position(|tile| &tile.name == name)
-        });
-        match tile {
-            Some(tile) => self.board.set_selected_index(&tile),
-            None => self.board.reset_selected_index(),
-        }
+        let name = self
+            .list_position()
+            .map(|index| self.board.listing()[index].name.clone());
+        self.board.select_named(name.as_deref());
     }
     /// Where the list's highlighted entry now sits in the listing, if it has been moved.
     fn list_cursor_index(&self) -> Option<usize> {
@@ -837,10 +808,7 @@ where
             return;
         };
         let name = entry.name.clone();
-        match self.board.tiles.iter().position(|tile| tile.name == name) {
-            Some(tile) => self.board.set_selected_index(&tile),
-            None => self.board.reset_selected_index(),
-        }
+        self.board.select_named(Some(&name));
         self.list_cursor = Some(name);
     }
     /// Move the list's highlight by `delta` rows, stopping at either end. With nothing
@@ -986,7 +954,7 @@ where
     fn enter_named(&mut self, name: &OsStr) {
         if let Some(FileOrFolder::Folder(_)) = self.file_tree.item_in_current_folder(name) {
             self.clear_marks();
-            self.board.record_current_index_and_zoom_level();
+            self.board.record_zoom_level();
             self.file_tree.enter_folder(name);
             self.board.reset_zoom_index();
             self.board.reset_selected_index();
@@ -1005,69 +973,57 @@ where
         self.cursor_chosen = false;
         let left = self.file_tree.current_folder_names.last().cloned();
         let succeeded = self.file_tree.leave_folder();
-        if let Some((index, zoom_level)) = self.board.pop_previous_index_and_zoom_level() {
-            if let Some(index) = index {
-                self.board.set_selected_index(&index);
-            }
+        if let Some(zoom_level) = self.board.pop_previous_zoom_level() {
             self.board.set_zoom_index(zoom_level);
         }
-        self.render_and_update_board();
-        // Back in the parent, the list's highlight is on the folder just left.
+        self.update_board();
+        // Back in the parent, what is in hand is the folder just left, in either panel.
         if let Some(left) = left {
-            self.list_cursor = None;
-            if let Some(index) = self
-                .board
-                .listing()
-                .iter()
-                .position(|entry| entry.name == left)
-                && self.focus() == Focus::List
-            {
-                self.set_list_cursor(index);
-                self.render();
-            }
+            self.board.select_named(Some(&left));
+            self.list_cursor = (self.focus() == Focus::List).then_some(left);
         }
+        self.render();
         if !succeeded {
             let _ = self.event_sender.try_send(Event::PathError);
         }
     }
     /// The entry in hand, whichever panel it is in: the list's highlighted entry — which may
     /// have no tile — or the treemap's selected tile.
-    pub fn selected_entry(&self) -> Option<libduscape::tiles::FileMetadata> {
+    pub fn selected_entry(&self) -> Option<FileMetadata> {
         match self.focus() {
             Focus::List => self
                 .list_position()
                 .map(|index| self.board.listing()[index].clone()),
-            Focus::Treemap => {
-                self.board
-                    .currently_selected()
-                    .map(|tile| libduscape::tiles::FileMetadata {
-                        name: tile.name.clone(),
-                        size: tile.size,
-                        descendants: tile.descendants,
-                        percentage: tile.percentage,
-                        file_type: tile.file_type,
-                    })
-            }
+            Focus::Treemap => self
+                .board
+                .currently_selected()
+                .map(libduscape::tiles::Tile::entry),
         }
     }
     /// Describe the entry `entry` of the current folder for deletion.
-    fn file_to_delete(&self, entry: libduscape::tiles::FileMetadata) -> FileToDelete {
-        FileToDelete::in_current_folder(&self.file_tree, entry)
+    fn file_to_delete(&self, entry: &FileMetadata) -> FileToDelete {
+        FileToDelete::in_current_tree(&self.file_tree, ::std::slice::from_ref(&entry.name), entry)
     }
     /// What `d` would delete: every marked entry, in the order marked, or else the one in hand.
     pub fn get_files_to_delete(&self) -> Vec<FileToDelete> {
         if self.marked.is_empty() {
             return self
                 .selected_entry()
-                .map(|entry| self.file_to_delete(entry))
+                .map(|entry| self.file_to_delete(&entry))
                 .into_iter()
                 .collect();
         }
-        let listing = self.board.listing();
+        // By a map of the listing: a search of it a mark was marks × entries.
+        let listing: HashMap<&OsStr, &FileMetadata> = self
+            .board
+            .listing()
+            .iter()
+            .map(|entry| (entry.name.as_os_str(), entry))
+            .collect();
         self.marked
             .iter()
-            .filter_map(|name| listing.iter().find(|entry| &entry.name == name))
-            .map(|entry| self.file_to_delete(entry.clone()))
+            .filter_map(|path| listing.get(path[0].as_os_str()))
+            .map(|entry| self.file_to_delete(entry))
             .collect()
     }
     fn refuse_metafile(&mut self, files: &[FileToDelete]) -> bool {
@@ -1088,8 +1044,10 @@ where
         self.ui_mode = UiMode::DeleteFiles(files);
         self.render();
     }
-    pub fn normal_mode(&mut self) {
-        self.ui_mode = UiMode::Normal;
+    /// Out of a modal, back to the board: the scan's if it is still running, where deleting
+    /// and rescanning wait, and an error may have been said (deleting NTFS's own files).
+    pub fn close_modal(&mut self) {
+        self.reset_ui_mode();
         self.render_and_update_board();
     }
     /// Delete `files`, going on past any that fail, then say which did. Only what was actually
@@ -1101,16 +1059,24 @@ where
 
         let at = self.list_cursor_index();
         let mut failures = Vec::new();
+        let mut partly = Vec::new();
         for file in files {
-            match libduscape::delete::remove(file) {
+            let tally = Tally::default();
+            match libduscape::delete::remove_counting(file, &tally) {
                 Ok(()) => self.remove_file_from_ui(file),
-                Err(error) => failures.push((file, error)),
+                Err(error) => {
+                    if tally.removed() > 0 {
+                        partly.push(file.clone());
+                    }
+                    failures.push((file, error));
+                }
             }
         }
         let deleted = files.len() - failures.len();
         if deleted > 0 {
             self.restart_rescans_under(files);
         }
+        self.rescan_partly_deleted(&partly);
         self.clear_marks();
         self.cursor_chosen = false;
         self.ui_mode = match failures.as_slice() {

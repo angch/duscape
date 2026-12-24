@@ -136,8 +136,9 @@ fn is_plain_powershell(c: char) -> bool {
 /// Quote a path for PowerShell.
 ///
 /// Plain paths are returned as they are; anything else is single-quoted, the one PowerShell quote
-/// in which `$`, `` ` `` and `%` are not special. A `'` inside is doubled — and so are `‘` and `’`,
-/// which PowerShell also accepts as single quotes. Windows forbids control characters in names;
+/// in which `$`, `` ` `` and `%` are not special. A `'` inside is doubled — and so are `‘`, `’`, `‚`
+/// and `‛` (U+2018 to U+201B), each of which PowerShell also takes for a single quote: undoubled,
+/// a file named `x‚; calc; #` ended the string and ran the rest when pasted. Windows forbids control characters in names;
 /// any that arrive anyway are written as `` `u{…} `` inside a double-quoted string, the only
 /// PowerShell form that can express them.
 pub fn quote_powershell(text: &str) -> String {
@@ -168,7 +169,7 @@ pub fn quote_powershell(text: &str) -> String {
     }
     let mut quoted = String::from("'");
     for c in text.chars() {
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}') {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
             quoted.push(c);
         }
         quoted.push(c);
@@ -267,4 +268,20 @@ pub fn copied_path(full: &Path, working_dir: Option<&Path>, absolute: bool) -> (
         None => (PathKind::Absolute, full.to_path_buf()),
     };
     (kind, quote_path_for_shell(&path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_powershell;
+
+    /// The four typographic single quotes are all PowerShell's (`CharTraits.IsSingleQuote`).
+    #[test]
+    fn powershell_doubles_every_quote_it_would_close_on() {
+        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            assert_eq!(
+                quote_powershell(&format!("x{quote}; calc; #.txt")),
+                format!("'x{quote}{quote}; calc; #.txt'"),
+            );
+        }
+    }
 }

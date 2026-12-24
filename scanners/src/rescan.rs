@@ -1,7 +1,7 @@
 //! Scanning part of the tree again, on a thread of its own, while the old figures stay on screen.
 
-use ::std::collections::HashSet;
-use ::std::ffi::OsString;
+use ::std::collections::{HashMap, HashSet};
+use ::std::ffi::{OsStr, OsString};
 use ::std::path::{Path, PathBuf};
 use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicBool, Ordering};
@@ -260,6 +260,14 @@ pub struct Rescans {
     /// that will not list keeps its sum unlisted, and a fill started whenever any were left
     /// would start again for ever.
     fill_owed: bool,
+    /// What was deleted while a catch-up or a fill was under way, from the root: either may have
+    /// read the folder before the delete, and what it hands over would put the entry back,
+    /// counted as present and as freed. Taken out of what lands ([`Self::forget_deleted`]); by
+    /// folder, since a fill's batch is of folders and a delete can be of thousands of files.
+    deleted: HashMap<PathBuf, Vec<OsString>>,
+    /// Folders whose rescan a catch-up under way stood in for, rescanned once it has landed
+    /// ([`Self::start_idle`]): it may have read them before whatever the rescan was for.
+    after_catch_up: Vec<Vec<OsString>>,
     /// The archive pass, while the tree has archives unread: kept beside the rescans, not
     /// among them — it covers no folder, stands in no rescan's way, and is no "rescanning" for
     /// a status line; it waits for the viewer to say what is on screen ([`Self::want_archives`]).
@@ -353,11 +361,17 @@ impl Rescans {
         }
         // A fill adds what the tree lacks, folder by folder, and covers nothing: it neither
         // stands in a rescan's way (it runs for minutes on a whole disk) nor is stopped by one.
-        if self
+        if let Some(covering) = self
             .under_way
             .iter()
-            .any(|rescan| rescan.kind != Kind::Fill && relative.starts_with(&rescan.relative))
+            .find(|rescan| rescan.kind != Kind::Fill && relative.starts_with(&rescan.relative))
         {
+            if covering.kind == Kind::CatchUp
+                && !relative.is_empty()
+                && !self.after_catch_up.contains(&relative)
+            {
+                self.after_catch_up.push(relative);
+            }
             return false;
         }
         self.under_way.retain(|rescan| {
@@ -367,9 +381,7 @@ impl Rescans {
             }
             !covered
         });
-        self.next_id += 1;
-        let id = self.next_id;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (id, cancel) = self.begin(Kind::Walk, relative.clone());
         let path = relative
             .iter()
             .fold(tree.path_in_filesystem.clone(), |path, name| {
@@ -380,20 +392,32 @@ impl Rescans {
             tree.path_in_filesystem.clone(),
             path,
             relative.len(),
-            Arc::clone(&cancel),
+            cancel,
             if relative.is_empty() {
                 Job::Whole
             } else {
                 Job::Folder
             },
         );
-        self.under_way.push(Rescan {
-            id,
-            relative,
-            cancel,
-            kind: Kind::Walk,
-        });
         true
+    }
+
+    /// A rescan of `relative` under way: its id, and what stops it.
+    fn begin(&mut self, kind: Kind, relative: Vec<OsString>) -> (u64, Arc<AtomicBool>) {
+        self.next_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.under_way.push(Rescan {
+            id: self.next_id,
+            relative,
+            cancel: Arc::clone(&cancel),
+            kind,
+        });
+        (self.next_id, cancel)
+    }
+
+    /// Whether one of `kind` is under way.
+    fn is_under_way(&self, kind: Kind) -> bool {
+        self.under_way.iter().any(|rescan| rescan.kind == kind)
     }
 
     /// Bring the saved scan `tree` was read from up to date, behind it: a rescan of everything
@@ -411,23 +435,15 @@ impl Rescans {
             rescan.cancel.store(true, Ordering::Release);
             false
         });
-        self.next_id += 1;
-        let id = self.next_id;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (id, cancel) = self.begin(Kind::CatchUp, Vec::new());
         rescanner.spawn(
             id,
             tree.path_in_filesystem.clone(),
             tree.path_in_filesystem.clone(),
             0,
-            Arc::clone(&cancel),
+            cancel,
             Job::CatchUp,
         );
-        self.under_way.push(Rescan {
-            id,
-            relative: Vec::new(),
-            cancel,
-            kind: Kind::CatchUp,
-        });
         true
     }
 
@@ -436,33 +452,15 @@ impl Rescans {
     /// coming back as [`Outcome::Filled`]. Nothing to fill, or a fill under way already, and
     /// none is started. Whether one was.
     pub fn start_fill(&mut self, rescanner: &Rescanner, tree: &FileTree, focus: Focus) -> bool {
-        if self
-            .under_way
-            .iter()
-            .any(|rescan| rescan.kind == Kind::Fill)
-        {
+        if self.is_under_way(Kind::Fill) {
             return false;
         }
         let folders = tree.unfilled_folders();
         if folders.is_empty() {
             return false;
         }
-        self.next_id += 1;
-        let id = self.next_id;
-        let cancel = Arc::new(AtomicBool::new(false));
-        rescanner.spawn_fill(
-            id,
-            tree.path_in_filesystem.clone(),
-            folders,
-            focus,
-            Arc::clone(&cancel),
-        );
-        self.under_way.push(Rescan {
-            id,
-            relative: Vec::new(),
-            cancel,
-            kind: Kind::Fill,
-        });
+        let (id, cancel) = self.begin(Kind::Fill, Vec::new());
+        rescanner.spawn_fill(id, tree.path_in_filesystem.clone(), folders, focus, cancel);
         true
     }
 
@@ -481,15 +479,16 @@ impl Rescans {
         if replacing || tree.from_saved_scan {
             return false;
         }
+        for relative in ::std::mem::take(&mut self.after_catch_up) {
+            self.start(rescanner, tree, relative);
+        }
         self.start_archives(rescanner, tree);
         if ::std::mem::take(&mut self.fill_owed) && self.start_fill(rescanner, tree, focus) {
             return false;
         }
         if tree.snapshots.is_some()
-            || self
-                .under_way
-                .iter()
-                .any(|rescan| matches!(rescan.kind, Kind::Fill | Kind::Snapshots))
+            || self.is_under_way(Kind::Fill)
+            || self.is_under_way(Kind::Snapshots)
         {
             return false;
         }
@@ -504,27 +503,15 @@ impl Rescans {
         let readable = crate::snapshots::can_read();
         let changed = tree.note_snapshots(&names, false);
         if let (true, true, Some(volume)) = (changed, readable, volume) {
-            self.next_id += 1;
-            let id = self.next_id;
-            let cancel = Arc::new(AtomicBool::new(false));
-            rescanner.spawn_snapshots(
-                id,
-                tree.path_in_filesystem.clone(),
-                volume,
-                names,
-                Arc::clone(&cancel),
-            );
-            self.under_way.push(Rescan {
-                id,
-                relative: vec![OsString::from(libduscape::snapshots::FOLDER)],
-                cancel,
-                kind: Kind::Snapshots,
-            });
+            let folder = vec![OsString::from(libduscape::snapshots::FOLDER)];
+            let (id, cancel) = self.begin(Kind::Snapshots, folder);
+            rescanner.spawn_snapshots(id, tree.path_in_filesystem.clone(), volume, names, cancel);
         }
         changed
     }
 
-    /// Start again every rescan whose folder holds one of `deleted`. Returns whether any was.
+    /// Start again every rescan whose folder holds one of `deleted`, and remember them for a
+    /// catch-up or a fill, which are too long to start again. Returns whether any was started.
     pub fn restart_under(
         &mut self,
         rescanner: &Rescanner,
@@ -536,10 +523,20 @@ impl Rescans {
                 .iter()
                 .any(|file| path.starts_with(file.path_to_file.iter().collect::<PathBuf>()))
         });
+        if self.is_under_way(Kind::CatchUp) || self.is_under_way(Kind::Fill) {
+            for file in deleted {
+                if let Some((name, folder)) = file.path_to_file.split_last() {
+                    self.deleted
+                        .entry(folder.iter().collect())
+                        .or_default()
+                        .push(name.clone());
+                }
+            }
+        }
         let mut restart = Vec::new();
         self.under_way.retain(|rescan| {
-            // A fill only adds what the tree lacks; a folder emptied since is listed as it is.
-            // A catch-up's replay includes the deletion.
+            // A catch-up's replay ends at the log's id when it began, and a fill's listing may
+            // be waiting in its batch: `deleted` is for both.
             if rescan.kind != Kind::Walk {
                 return true;
             }
@@ -557,6 +554,54 @@ impl Rescans {
             self.start(rescanner, tree, relative);
         }
         restarted
+    }
+
+    /// Rescan `files`, folders a delete removed only part of: the tree's copies are no longer
+    /// what is on disk. A rescan under way may have read them before the delete, so it is
+    /// started again first, or it would stand in for theirs ([`Self::start`]).
+    pub fn rescan_partly_deleted(
+        &mut self,
+        rescanner: &Rescanner,
+        tree: &FileTree,
+        files: &[FileToDelete],
+    ) {
+        self.restart_under(rescanner, tree, files);
+        for file in files {
+            self.start(rescanner, tree, file.path_to_file.clone());
+        }
+    }
+
+    /// Take what was deleted since a catch-up or a fill began out of `tree`, which either has
+    /// just put something in: from the folders of `filled` alone, or from everywhere. Only what
+    /// is not on disk: a name made again since is there.
+    fn forget_deleted(&mut self, tree: &mut FileTree, filled: Option<&[PathBuf]>) {
+        if self.deleted.is_empty() {
+            return;
+        }
+        let root = tree.path_in_filesystem.clone();
+        let folders: Vec<PathBuf> = match filled {
+            Some(filled) => filled
+                .iter()
+                .filter_map(|folder| folder.strip_prefix(&root).ok())
+                .map(Path::to_path_buf)
+                .collect(),
+            None => self.deleted.keys().cloned().collect(),
+        };
+        for folder in folders {
+            for name in self.deleted.get(&folder).into_iter().flatten() {
+                let gone = ::std::fs::symlink_metadata(root.join(&folder).join(name))
+                    .is_err_and(|error| error.kind() == ::std::io::ErrorKind::NotFound);
+                if gone {
+                    let mut relative: Vec<OsString> =
+                        folder.iter().map(OsStr::to_os_string).collect();
+                    relative.push(name.clone());
+                    tree.remove_path(&relative);
+                }
+            }
+        }
+        if !self.is_under_way(Kind::CatchUp) && !self.is_under_way(Kind::Fill) {
+            self.deleted.clear();
+        }
     }
 
     /// Take the archives noted in `tree` as unread, and start the pass that reads them as the
@@ -609,7 +654,8 @@ impl Rescans {
         !self.unread_archives.is_empty()
     }
 
-    /// Persistent status while the tree contains archive listings cut at the entry limit.
+    /// Persistent status while the tree contains archive listings cut at the limit on
+    /// entries (`archive::MAX_MEMBERS`) or on how deep they go (`archive::MAX_DEPTH`).
     #[must_use]
     pub fn archive_notice(&self) -> Option<String> {
         let count = self.partial_archives.len();
@@ -619,7 +665,7 @@ impl Rescans {
             } else {
                 "archive listings are"
             };
-            format!("{count} {noun} partial: entry limit reached")
+            format!("{count} {noun} partial: over the limit on entries or depth")
         })
     }
 
@@ -644,6 +690,8 @@ impl Rescans {
     /// dropped when they report.
     pub fn cancel_all(&mut self) {
         self.stop_archives();
+        self.deleted.clear();
+        self.after_catch_up.clear();
         for rescan in self.under_way.drain(..) {
             rescan.cancel.store(true, Ordering::Release);
         }
@@ -727,10 +775,11 @@ impl Rescans {
                     done.push(path);
                 }
             }
-            finished.filled = Some((done, left));
             if left.is_none() {
                 self.under_way.remove(index);
             }
+            self.forget_deleted(tree, Some(&done));
+            finished.filled = Some((done, left));
             return Some(finished);
         }
         let rescan = self.under_way.remove(index);
@@ -743,10 +792,21 @@ impl Rescans {
                 if rescan.relative.is_empty() {
                     // The archives noted were the old tree's; the new one has its own.
                     self.stop_archives();
+                    // A fill was putting back what the old tree lacked, and this one lacks
+                    // nothing or has a fill of its own to come: left running it would read
+                    // the whole disk for listings `FileTree::fill` ignores.
+                    self.under_way.retain(|other| {
+                        let fill = other.kind == Kind::Fill;
+                        if fill {
+                            other.cancel.store(true, Ordering::Release);
+                        }
+                        !fill
+                    });
                 }
                 finished.old = tree.graft(&rescan.relative, *rescanned);
                 finished.changed = finished.old.is_some();
                 if rescan.relative.is_empty() {
+                    self.forget_deleted(tree, None);
                     finished.whole = Some((duration, small));
                 } else if finished.changed {
                     finished.refined_folder = Some(
@@ -940,5 +1000,224 @@ mod archive_tests {
         assert!(rescans.archive_notice().unwrap().contains("partial"));
         rescans.stop_archives();
         assert!(rescans.archive_notice().is_none());
+    }
+}
+
+/// What lands from a pass that read the disk before a delete, or beside another pass.
+#[cfg(test)]
+mod landing_tests {
+    use super::*;
+    use libduscape::scan::EntryMeta;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+
+    /// A folder with `folder/gone` and `folder/kept` in it, and a rescanner that reports here.
+    struct Fixture {
+        root: PathBuf,
+        rescanner: Rescanner,
+        landed: Receiver<(u64, Outcome)>,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = ::std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fixture(name: &str) -> Fixture {
+        let root = ::std::env::temp_dir().join(format!("duscape-{name}-{}", ::std::process::id()));
+        let _ = ::std::fs::remove_dir_all(&root);
+        ::std::fs::create_dir_all(root.join("folder")).expect("a fixture");
+        let root = root.canonicalize().expect("just made");
+        for file in ["gone", "kept"] {
+            ::std::fs::write(root.join("folder").join(file), [1; 5000]).expect("a fixture");
+        }
+        let (sender, landed) = channel();
+        let sender = ::std::sync::Mutex::new(sender);
+        let rescanner = Rescanner::new(
+            ScanOptions::default(),
+            Arc::new(AtomicBool::new(true)),
+            move |id, outcome| {
+                let _ = sender.lock().expect("the sender").send((id, outcome));
+            },
+        );
+        Fixture {
+            root,
+            rescanner,
+            landed,
+        }
+    }
+
+    impl Fixture {
+        /// The tree as a pass that read the folder before the delete has it.
+        fn tree(&self) -> FileTree {
+            let mut tree = FileTree::new(Folder::new(&self.root), self.root.clone());
+            for file in ["gone", "kept"] {
+                let meta = EntryMeta {
+                    size: 8192,
+                    apparent: 5000,
+                    ..Default::default()
+                };
+                tree.add_entry(meta, &self.root.join("folder").join(file));
+            }
+            tree
+        }
+
+        /// `folder/gone` deleted, from the disk and from `tree`.
+        fn delete(&self, tree: &mut FileTree) -> FileToDelete {
+            let file = target(tree, &["folder", "gone"]);
+            ::std::fs::remove_file(self.root.join("folder/gone")).expect("there");
+            assert!(tree.remove_path(&file.path_to_file));
+            file
+        }
+
+        fn next(&self) -> (u64, Outcome) {
+            self.landed
+                .recv_timeout(Duration::from_secs(20))
+                .expect("a rescan reports")
+        }
+    }
+
+    fn target(tree: &FileTree, path: &[&str]) -> FileToDelete {
+        let path: Vec<OsString> = path.iter().map(OsString::from).collect();
+        let entry = libduscape::tiles::FileMetadata {
+            name: path.last().expect("a name").clone(),
+            size: 0,
+            descendants: None,
+            percentage: 0.0,
+            file_type: libduscape::tiles::FileType::File,
+        };
+        FileToDelete::in_current_tree(tree, &path, &entry)
+    }
+
+    fn has(tree: &FileTree, path: &str) -> bool {
+        let path: Vec<OsString> = path.split('/').map(OsString::from).collect();
+        tree.get_current_folder().path(&path).is_some()
+    }
+
+    fn whole(tree: FileTree) -> Outcome {
+        Outcome::Scanned(Box::new(tree), Duration::ZERO, SmallFiles::default())
+    }
+
+    #[test]
+    fn a_catch_up_does_not_put_back_what_was_deleted_under_it() {
+        let fixture = fixture("deleted-under-catch-up");
+        let mut tree = fixture.tree();
+        let mut rescans = Rescans::default();
+        let (id, _) = rescans.begin(Kind::CatchUp, Vec::new());
+        let read_before = fixture.tree();
+        let file = fixture.delete(&mut tree);
+        rescans.restart_under(&fixture.rescanner, &tree, &[file]);
+        rescans.finish(id, whole(read_before), &mut tree);
+        assert!(has(&tree, "folder/kept") && !has(&tree, "folder/gone"));
+        assert!(rescans.deleted.is_empty(), "nothing left to forget");
+    }
+
+    /// A fill can have listed a folder before a delete and held it in a batch until after.
+    /// Exercise both a continuing batch and the final batch, which removes the pass first.
+    #[test]
+    fn a_fill_does_not_put_back_what_was_deleted_under_it() {
+        for left in [Some(1), None] {
+            let fixture = fixture(if left.is_some() {
+                "fill-batch"
+            } else {
+                "fill-last"
+            });
+            let mut tree = FileTree::new(Folder::new(&fixture.root), &fixture.root);
+            let path = fixture.root.join("folder");
+            let meta = EntryMeta {
+                size: 8192,
+                apparent: 5000,
+                links: 1,
+                ..Default::default()
+            };
+            let mut saved = DirEntries::new(Arc::from(path.as_path()));
+            saved.push(OsStr::new("gone"), meta);
+            saved.unlisted.add(&meta); // `kept` was trimmed from the saved scan.
+            tree.add_dir_entries(saved);
+            let mut listed = DirEntries::new(Arc::from(path.as_path()));
+            for name in ["gone", "kept"] {
+                listed.push(OsStr::new(name), meta);
+            }
+            let mut rescans = Rescans::default();
+            let (id, _) = rescans.begin(Kind::Fill, Vec::new());
+            let file = fixture.delete(&mut tree);
+            rescans.restart_under(&fixture.rescanner, &tree, &[file]);
+            let finished = rescans
+                .finish(id, Outcome::Filled(vec![(path, listed)], left), &mut tree)
+                .expect("the fill is under way");
+            assert!(finished.changed);
+            assert!(has(&tree, "folder/kept") && !has(&tree, "folder/gone"));
+            assert_eq!(tree.get_total_size(), 8192);
+            assert_eq!(rescans.deleted.is_empty(), left.is_none());
+        }
+    }
+
+    /// Made again since, it is on the disk, and stays.
+    #[test]
+    fn a_file_deleted_and_made_again_is_kept() {
+        let fixture = fixture("deleted-and-made-again");
+        let mut tree = fixture.tree();
+        let mut rescans = Rescans::default();
+        let (id, _) = rescans.begin(Kind::CatchUp, Vec::new());
+        let file = fixture.delete(&mut tree);
+        rescans.restart_under(&fixture.rescanner, &tree, &[file]);
+        ::std::fs::write(fixture.root.join("folder/gone"), [2; 100]).expect("made again");
+        rescans.finish(id, whole(fixture.tree()), &mut tree);
+        assert!(has(&tree, "folder/gone"));
+    }
+
+    #[test]
+    fn a_rescan_asked_for_under_a_catch_up_follows_it() {
+        let fixture = fixture("rescan-after-catch-up");
+        let mut tree = fixture.tree();
+        let mut rescans = Rescans::default();
+        let (id, _) = rescans.begin(Kind::CatchUp, Vec::new());
+        let folder = vec![OsString::from("folder")];
+        for _ in 0..2 {
+            assert!(!rescans.start(&fixture.rescanner, &tree, folder.clone()));
+        }
+        // Not seen by the catch-up, whose log ended before it was written.
+        ::std::fs::write(fixture.root.join("folder/new"), [3; 9000]).expect("a new file");
+        rescans.finish(id, whole(fixture.tree()), &mut tree);
+        rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+        while rescans.iter().any(|(_, relative)| relative == folder) {
+            let (id, outcome) = fixture.next();
+            rescans.finish(id, outcome, &mut tree);
+        }
+        assert!(has(&tree, "folder/new"));
+    }
+
+    #[test]
+    fn a_whole_tree_landing_ends_the_fill_of_the_one_before() {
+        let fixture = fixture("fill-of-the-old-tree");
+        let mut tree = fixture.tree();
+        let mut rescans = Rescans::default();
+        let (_, fill) = rescans.begin(Kind::Fill, Vec::new());
+        let (id, _) = rescans.begin(Kind::Walk, Vec::new());
+        rescans.finish(id, whole(fixture.tree()), &mut tree);
+        assert!(fill.load(Ordering::Acquire) && rescans.is_empty());
+    }
+
+    /// A rescan of the root that has read the folder already does not stand in for the one a
+    /// partial delete wants.
+    #[test]
+    fn a_folder_deleted_in_part_is_read_again_whatever_is_under_way() {
+        let fixture = fixture("deleted-in-part");
+        let mut tree = fixture.tree();
+        let mut rescans = Rescans::default();
+        let (stale, stopped) = rescans.begin(Kind::Walk, Vec::new());
+        let folder = target(&tree, &["folder"]);
+        ::std::fs::remove_file(fixture.root.join("folder/gone")).expect("there");
+        rescans.rescan_partly_deleted(&fixture.rescanner, &tree, &[folder]);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(
+            rescans
+                .finish(stale, whole(fixture.tree()), &mut tree)
+                .is_none()
+        );
+        let (id, outcome) = fixture.next();
+        rescans.finish(id, outcome, &mut tree);
+        assert!(has(&tree, "folder/kept") && !has(&tree, "folder/gone"));
     }
 }

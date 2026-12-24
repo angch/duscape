@@ -37,7 +37,7 @@ fn scaled(bytes: f64, decimals: usize) -> String {
 }
 
 /// Commas every three digits of the whole part of `number`, a decimal part left as it is.
-fn group_thousands(number: &str) -> String {
+pub(super) fn group_thousands(number: &str) -> String {
     let (whole, rest) = number
         .find('.')
         .map_or((number, ""), |dot| number.split_at(dot));

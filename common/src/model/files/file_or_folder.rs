@@ -1,4 +1,3 @@
-use ::std::collections::VecDeque;
 use ::std::ffi::{OsStr, OsString};
 use ::std::path::Path;
 
@@ -253,31 +252,18 @@ impl Folder {
         extra_descendants: u64,
     ) {
         let contained_count = entries.len() as u64 + extra_descendants;
-        let (folder, _) = self.resolve_dir(dir_path, size_at_depth, contained_count);
-        folder.place_entries(names, entries);
-    }
-
-    /// The first half of [`Self::add_dir_entries`]: find or make the folder at `dir_path`, adding
-    /// `size_at_depth` and `contained_count` to it and to every folder on the way. Returns the
-    /// folder and how many folders were stepped through (the path's depth).
-    pub fn resolve_dir<'a>(
-        &mut self,
-        dir_path: impl Iterator<Item = &'a OsStr>,
-        size_at_depth: &[Sizes],
-        contained_count: u64,
-    ) -> (&mut Self, u64) {
-        let size_at = |depth: usize| size_at_depth.get(depth).copied().unwrap_or(Sizes::ZERO);
-        let mut steps = 0;
-        let mut folder = self;
-        folder.sizes += size_at(0);
-        folder.num_descendants += contained_count;
-        for (depth, name) in dir_path.enumerate() {
-            folder = folder.contents.folder_or_insert(name);
-            folder.sizes += size_at(depth + 1);
+        let mut sizes = size_at_depth.iter().copied();
+        let mut count = |folder: &mut Self| {
+            folder.sizes += sizes.next().unwrap_or(Sizes::ZERO);
             folder.num_descendants += contained_count;
-            steps += 1;
+        };
+        let mut folder = self;
+        count(folder);
+        for name in dir_path {
+            folder = folder.contents.folder_or_insert(name);
+            count(folder);
         }
-        (folder, steps)
+        folder.place_entries(names, entries);
     }
 
     /// Find or make the folder at `dir_path`, telling the ledger about every folder on the way
@@ -460,32 +446,6 @@ impl Folder {
             .merge_from(other.contents, self.dir, ledger, remap);
     }
 
-    /// Take `sizes` back from this folder and from the first `down_to` folders along `path`.
-    ///
-    /// This is the second half of deferred shared-block accounting: a file whose blocks had
-    /// already been counted by some folder was nonetheless added in full to every ancestor during
-    /// a parallel build, and the ancestors from the root down to the one that already held it
-    /// have to give that back. Saturating for the same reason `delete_path` is.
-    pub fn subtract_along<'a>(
-        &mut self,
-        mut path: impl Iterator<Item = &'a OsStr>,
-        down_to: usize,
-        sizes: Sizes,
-    ) {
-        let mut folder = self;
-        folder.sizes = folder.sizes.saturating_sub(sizes);
-        for _ in 0..down_to {
-            let Some(name) = path.next() else {
-                return;
-            };
-            folder = match folder.contents.get_mut(name) {
-                Some(FileOrFolder::Folder(next)) => next,
-                _ => return,
-            };
-            folder.sizes = folder.sizes.saturating_sub(sizes);
-        }
-    }
-
     pub fn add_folder(&mut self, path: &Path) {
         self.add_entry(
             EntryMeta {
@@ -507,91 +467,69 @@ impl Folder {
             path.components().map(std::path::Component::as_os_str),
         );
     }
-    /// The folder `names` below this one, to change; `None` where the path is not all folders.
-    pub fn folder_at_mut_path(&mut self, names: &[OsString]) -> Option<&mut Self> {
+    /// The folder `names` below this one — itself, for no names — or `None` where the path is
+    /// not all folders.
+    #[must_use]
+    pub fn folder_at(&self, names: &[OsString]) -> Option<&Self> {
+        names
+            .iter()
+            .try_fold(self, |folder, name| match folder.contents.get(name)? {
+                FileOrFolder::Folder(next) => Some(&**next),
+                FileOrFolder::File(_) => None,
+            })
+    }
+
+    /// [`Self::folder_at`], to change.
+    pub fn folder_at_mut(&mut self, names: &[OsString]) -> Option<&mut Self> {
+        self.change_along(names, |_| {})
+    }
+
+    /// [`Self::folder_at_mut`], making `change` to this folder and to each one on the way, the
+    /// one returned included: what an entry added or taken away does to its ancestors. A path
+    /// that ends early leaves the folders above it changed, so look before where it may.
+    pub fn change_along(
+        &mut self,
+        names: &[OsString],
+        mut change: impl FnMut(&mut Self),
+    ) -> Option<&mut Self> {
         let mut folder = self;
+        change(folder);
         for name in names {
             folder = match folder.contents.get_mut(name)? {
                 FileOrFolder::Folder(next) => next,
                 FileOrFolder::File(_) => return None,
             };
+            change(folder);
         }
         Some(folder)
     }
 
-    pub fn path(&self, mut folder_names: Vec<OsString>) -> Option<&FileOrFolder> {
-        let next_folder_name = folder_names.remove(0);
-        let next_in_path = &self.contents.get(&next_folder_name)?;
-        if folder_names.is_empty() {
-            Some(next_in_path)
-        } else if let FileOrFolder::Folder(next_folder) = next_in_path {
-            next_folder.path(folder_names)
-        } else {
-            Some(next_in_path)
-        }
-    }
-    /// How much an item contributed to each of its ancestors' `num_descendants`.
-    ///
-    /// A folder counts its own contents plus itself: every ancestor was incremented once for the
-    /// folder's entry and once for each entry inside it.
-    fn delete_path_removed_descendants(item: &FileOrFolder) -> u64 {
-        match item {
-            FileOrFolder::Folder(folder) => folder.num_descendants + 1,
-            FileOrFolder::File(_) => 1,
-        }
+    /// The entry `names` below this folder, or `None` where there is none (or no names).
+    pub fn path(&self, names: impl AsRef<[OsString]>) -> Option<&FileOrFolder> {
+        let (last, parents) = names.as_ref().split_last()?;
+        self.folder_at(parents)?.contents.get(last)
     }
 
-    pub fn delete_path(&mut self, folder_names: &[OsString]) {
-        // TODO: there are some needless allocations here, this is not terrible since
-        // the deletion itself takes an order of magnitude longer, but it can be nice
-        // to reduce them
-        let mut folders_to_traverse: VecDeque<OsString> = VecDeque::from(folder_names.to_owned());
-        if folder_names.len() == 1 {
-            let name = folder_names
-                .last()
-                .expect("could not find last item in path");
-            let removed_size = &self
-                .contents
-                .get(name)
-                .expect("could not find folder")
-                .sizes();
-            let removed_descendents = Self::delete_path_removed_descendants(
-                self.contents.get(name).expect("could not find folder"),
-            );
-            // Saturating because a hard-linked file's size was charged to this folder only once
-            // however many links it has here, so removing each link would otherwise underflow.
-            self.sizes = self.sizes.saturating_sub(*removed_size);
-            self.num_descendants = self.num_descendants.saturating_sub(removed_descendents);
-            self.contents.remove(name);
-        } else {
-            let (removed_size, removed_descendents) = {
-                let item_to_remove = self
-                    .path(Vec::from(folders_to_traverse.clone()))
-                    .expect("could not find item to delete");
-                let removed_size = item_to_remove.sizes();
-                (
-                    removed_size,
-                    Self::delete_path_removed_descendants(item_to_remove),
-                )
-            };
-            let next_name = folders_to_traverse
-                .pop_front()
-                .expect("could not find next path folder");
-            let next_item = &mut self
-                .contents
-                .get_mut(&next_name)
-                .expect("could not find folder in path");
-            match next_item {
-                FileOrFolder::Folder(folder) => {
-                    self.sizes = self.sizes.saturating_sub(removed_size);
-                    self.num_descendants = self.num_descendants.saturating_sub(removed_descendents);
-                    folder.delete_path(&Vec::from(folders_to_traverse));
-                }
-                FileOrFolder::File(_) => {
-                    panic!("got a file in the middle of a path");
-                }
-            }
-        }
+    /// Take the entry at `names` out, and its size and count back from every folder above it.
+    /// Returns its sizes, or `None`, changing nothing, where there is no such entry: it can have
+    /// gone from the tree while a person was asked about it.
+    pub fn delete_path(&mut self, names: &[OsString]) -> Option<Sizes> {
+        let (last, parents) = names.split_last()?;
+        let removed = self.folder_at_mut(parents)?.contents.remove(last)?;
+        let sizes = removed.sizes();
+        // A folder counts its own contents plus itself: every ancestor was incremented once for
+        // the folder's entry and once for each entry inside it.
+        let count = match &removed {
+            FileOrFolder::Folder(folder) => folder.num_descendants + 1,
+            FileOrFolder::File(_) => 1,
+        };
+        self.change_along(parents, |folder| {
+            // Saturating because a hard-linked file's size was charged to a folder only once
+            // however many links it has there, so removing each link would otherwise underflow.
+            folder.sizes = folder.sizes.saturating_sub(sizes);
+            folder.num_descendants = folder.num_descendants.saturating_sub(count);
+        });
+        Some(sizes)
     }
 }
 

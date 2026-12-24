@@ -9,7 +9,7 @@
 #[cfg(target_os = "macos")]
 mod mac;
 
-/// The window, from the command line: `[-a] [FOLDER]`. Returns when the app quits. AppKit runs
+/// The window, from the command line (`duscape_viewer::cli`). Returns when the app quits. AppKit runs
 /// on the main thread, so this is called from it.
 #[cfg(not(target_os = "macos"))]
 pub fn run() {
@@ -17,7 +17,7 @@ pub fn run() {
     std::process::exit(1);
 }
 
-/// The window, from the command line: `[-a] [FOLDER]`. Returns when the app quits. AppKit runs
+/// The window, from the command line (`duscape_viewer::cli`). Returns when the app quits. AppKit runs
 /// on the main thread, so this is called from it.
 #[cfg(target_os = "macos")]
 pub fn run() {

@@ -119,6 +119,32 @@ fn deleting_a_nested_folder_updates_every_ancestor() {
     }
 }
 
+/// An entry gone from the tree while a person was asked about it, or a path through a file, is
+/// not the end of the program: nothing is there to take out, and nothing changes.
+#[test]
+fn deleting_what_is_not_there_changes_nothing() {
+    let mut root = Folder::default();
+    root.add_file(Path::new("a/file"), 8);
+    for gone in [
+        vec![],
+        vec!["b"],
+        vec!["a", "b"],
+        vec!["b", "c"],
+        vec!["a", "file", "deeper"],
+    ] {
+        let names: Vec<OsString> = gone.iter().map(OsString::from).collect();
+        assert!(root.path(&names).is_none(), "{gone:?}");
+        assert_eq!(root.delete_path(&names), None, "{gone:?}");
+        assert_eq!((root.sizes.disk, root.num_descendants), (8, 1), "{gone:?}");
+    }
+    let names = ["a", "file"].map(OsString::from);
+    assert_eq!(
+        root.delete_path(&names),
+        Some(crate::model::Sizes::new(8, 8))
+    );
+    assert_eq!((root.sizes.disk, root.num_descendants), (0, 0));
+}
+
 mod hard_links {
     use ::std::path::{Path, PathBuf};
 
@@ -934,7 +960,7 @@ fn folder_at<'a>(tree: &'a FileTree, path: &[&str]) -> &'a Folder {
     }
     match tree
         .get_current_folder()
-        .path(path.iter().map(OsString::from).collect())
+        .path(path.iter().map(OsString::from).collect::<Vec<_>>())
     {
         Some(FileOrFolder::Folder(folder)) => folder,
         _ => panic!("no folder at {path:?}"),
@@ -1282,4 +1308,126 @@ fn an_archive_naming_a_file_and_a_folder_alike_is_shown() {
     ));
     // a/b, c/d, e and f: four entries.
     assert_eq!(tree.get_total_descendants(), descendants + 4);
+}
+
+/// Property tests (docs/verification.md) of what the tree makes of names and links that no
+/// filesystem fixture covers in every order.
+mod properties {
+    use ::proptest::prelude::*;
+    use ::std::collections::{BTreeMap, HashMap, HashSet};
+    use ::std::ffi::{OsStr, OsString};
+    use ::std::path::{Path, PathBuf};
+    use ::std::sync::Arc;
+
+    use super::folder_at;
+    use crate::archive::Member;
+    use crate::model::{FileOrFolder, FileTree, Folder};
+    use crate::scan::{DirEntries, EntryMeta};
+
+    /// A path of one to four names from three, so that paths meet, nest and repeat.
+    fn path() -> impl Strategy<Value = Vec<&'static str>> {
+        prop::collection::vec(prop::sample::select(vec!["a", "b", "c"]), 1..5)
+    }
+
+    /// Every entry below `folder` by its path: a file's size, `None` for a folder.
+    fn entries(folder: &Folder, at: &Path, out: &mut BTreeMap<PathBuf, Option<u128>>) {
+        for (name, entry) in folder.contents.iter() {
+            let path = at.join(name);
+            match entry {
+                FileOrFolder::File(file) => {
+                    out.insert(path, Some(file.sizes().disk));
+                }
+                FileOrFolder::Folder(folder) => {
+                    entries(folder, &path, out);
+                    out.insert(path, None);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// An archive's tree is what its index says, by the plain statement of the rule: every
+        /// prefix of a path is a folder, a file is there unless its path is a folder's, the
+        /// first of a name wins, and what is counted is what the index lists and is shown.
+        #[test]
+        fn an_archive_is_expanded_as_its_index_lists_it(
+            listed in prop::collection::vec((path(), 1u64..100, any::<bool>()), 0..24),
+        ) {
+            let mut folders: HashSet<PathBuf> = HashSet::new();
+            for (path, _, is_dir) in &listed {
+                let depth = path.len() - usize::from(!is_dir);
+                folders.extend((1..=depth).map(|len| path[..len].iter().collect::<PathBuf>()));
+            }
+            let mut expected: BTreeMap<PathBuf, Option<u128>> =
+                folders.iter().map(|folder| (folder.clone(), None)).collect();
+            let mut counted: HashSet<PathBuf> = HashSet::new();
+            for (path, size, is_dir) in &listed {
+                let path: PathBuf = path.iter().collect();
+                if *is_dir || !folders.contains(&path) {
+                    counted.insert(path.clone());
+                    expected.entry(path).or_insert(Some(u128::from(*size)));
+                }
+            }
+
+            let root = PathBuf::from("/nonexistent/archive_property");
+            let mut tree = FileTree::new(Folder::new(&root), &root);
+            let file = EntryMeta { size: 500, apparent: 500, ..EntryMeta::default() };
+            tree.add_entry(file, &root.join("in").join("x.zip"));
+            let before = tree.get_total_descendants();
+            let members: Vec<Member> = listed
+                .iter()
+                .map(|(path, size, is_dir)| Member::for_test(path, *size, *is_dir))
+                .collect();
+            prop_assert!(tree.expand_archive(&Path::new("in").join("x.zip"), &members));
+            let mut got = BTreeMap::new();
+            entries(folder_at(&tree, &["in", "x.zip"]), Path::new(""), &mut got);
+            prop_assert_eq!(got, expected);
+            prop_assert_eq!(tree.get_total_descendants(), before + counted.len() as u64);
+            prop_assert_eq!(tree.get_total_size(), 500);
+        }
+
+        /// A folder's size is the space of the distinct files with a name below it: the whole of
+        /// what the hard-link ledger is for, against sets of inodes, one a folder, that know
+        /// nothing of depths, chains or the switch to an index at 32 folders.
+        #[test]
+        fn a_folder_holds_each_linked_file_once(
+            links in prop::collection::vec((path(), 0u64..6), 0..300),
+            deferred in any::<bool>(),
+        ) {
+            let root = PathBuf::from("/nonexistent/links_property");
+            let mut tree = if deferred {
+                FileTree::deferring_shared_blocks(Folder::new(&root), root.clone())
+            } else {
+                FileTree::new(Folder::new(&root), &root)
+            };
+            let mut under: HashMap<PathBuf, HashSet<u64>> = HashMap::new();
+            for (index, (dir, inode)) in links.iter().enumerate() {
+                let dir: PathBuf = dir.iter().collect();
+                let mut listing = DirEntries::new(Arc::from(root.join(&dir).as_path()));
+                // Each file a size of its own and a power of two, so that no wrong set of files
+                // adds up to the right size.
+                let meta = EntryMeta {
+                    size: 1 << inode,
+                    apparent: 1 << inode,
+                    inode: *inode,
+                    links: 200,
+                    ..EntryMeta::default()
+                };
+                listing.push(OsStr::new(&format!("file{index}")), meta);
+                tree.add_dir_entries(listing);
+                for above in dir.ancestors() {
+                    under.entry(above.to_path_buf()).or_default().insert(*inode);
+                }
+            }
+            tree.replay_deferred();
+            for (folder, inodes) in under {
+                let names: Vec<OsString> = folder.iter().map(OsStr::to_os_string).collect();
+                let size = tree.get_current_folder().folder_at(&names).map(|f| f.sizes.disk);
+                let expected: u128 = inodes.iter().map(|inode| 1u128 << inode).sum();
+                prop_assert_eq!(size, Some(expected), "{}", folder.display());
+            }
+        }
+    }
 }

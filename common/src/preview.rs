@@ -11,9 +11,22 @@ use ::std::fmt::Write as _;
 use ::std::fs::File;
 use ::std::io::Read;
 use ::std::path::Path;
-use ::std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use ::std::thread;
+use ::std::sync::mpsc::RecvTimeoutError;
 use ::std::time::Duration;
+
+// With the `shuttle` feature (`make verify-threads`, docs/verification.md) the reader's thread
+// and channel are the Shuttle model checker's, so a selection moving while a picture waits is
+// run in every order.
+#[cfg(not(feature = "shuttle"))]
+use ::std::{
+    sync::mpsc::{Receiver, Sender, channel},
+    thread,
+};
+#[cfg(feature = "shuttle")]
+use shuttle::{
+    sync::mpsc::{Receiver, Sender, channel},
+    thread,
+};
 
 /// How long the selection must rest on a picture before it is decoded.
 pub const IMAGE_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -475,6 +488,23 @@ impl<R: Wanted> Reader<R> {
     }
 }
 
+/// Wait for a newer request, [`IMAGE_DEBOUNCE`] at most.
+#[cfg(not(feature = "shuttle"))]
+fn rested<R>(incoming: &Receiver<R>) -> Result<R, RecvTimeoutError> {
+    incoming.recv_timeout(IMAGE_DEBOUNCE)
+}
+
+/// Shuttle has no time, and would wait for ever: the other threads run on for as long as it
+/// pleases, and then a request has come or has not, which is all a timeout says.
+#[cfg(feature = "shuttle")]
+fn rested<R>(incoming: &Receiver<R>) -> Result<R, RecvTimeoutError> {
+    thread::sleep(IMAGE_DEBOUNCE);
+    incoming.try_recv().map_err(|error| match error {
+        ::std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
+        ::std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+    })
+}
+
 fn run<R: Wanted, P>(
     incoming: &Receiver<R>,
     picture: &impl Fn(&R, Kind, u64) -> Ready<P>,
@@ -500,7 +530,7 @@ fn run<R: Wanted, P>(
             Contents::Picture { kind, size } => {
                 // Decode only once the selection has stayed here; a newer request means it moved
                 // on, and this picture is never needed.
-                match incoming.recv_timeout(IMAGE_DEBOUNCE) {
+                match rested(incoming) {
                     Ok(newer) => {
                         next = Some(newer);
                         continue;
@@ -754,5 +784,87 @@ mod tests {
             text_lines(b"na\xefve latin-1", 5),
             vec!["na\u{FFFD}ve latin-1"]
         );
+    }
+}
+
+/// The reader under the Shuttle model checker: a selection moving through a folder of pictures
+/// and other files, in every order against the thread that reads them (`make verify-threads`).
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use ::std::path::{Path, PathBuf};
+
+    use shuttle::sync::mpsc::channel;
+    use shuttle::thread;
+
+    use super::{Ready, Wanted, run};
+
+    struct Asked(u64, PathBuf);
+
+    impl Wanted for Asked {
+        fn generation(&self) -> u64 {
+            self.0
+        }
+        fn path(&self) -> &Path {
+            &self.1
+        }
+    }
+
+    /// The answers come in the order asked and never twice, and the last file asked for is
+    /// answered though nothing is asked after it — a wait that lost it ends as a deadlock, which
+    /// Shuttle reports. A picture is prepared only to be shown.
+    fn a_selection_moves_while_the_reader_reads(pictures: &Path, last_is_a_picture: bool) {
+        const LAST: u64 = 4;
+        let (requests, incoming) = channel();
+        let (answers, answered) = channel();
+        let (prepare, prepared) = channel();
+        let reader = thread::spawn(move || {
+            run(
+                &incoming,
+                &move |asked: &Asked, _, _| {
+                    prepare.send(asked.0).unwrap();
+                    Ready::Picture(asked.0)
+                },
+                &move |generation, ready| answers.send((generation, ready)).unwrap(),
+            );
+        });
+        for generation in 1..=LAST {
+            // Every other one a picture, which waits; the rest are answered at once.
+            let path = if last_is_a_picture == (generation % 2 == 0) {
+                pictures.to_path_buf()
+            } else {
+                PathBuf::from("/nonexistent/for-the-reader")
+            };
+            requests.send(Asked(generation, path)).unwrap();
+        }
+        let mut before = 0;
+        while before != LAST {
+            let (generation, ready) = answered.recv().unwrap();
+            assert!(generation > before, "{generation} after {before}");
+            if let Ready::Picture(of) = ready {
+                assert_eq!(of, generation, "another request's picture");
+                assert_eq!(prepared.recv(), Ok(generation), "prepared and not shown");
+            }
+            before = generation;
+        }
+        // The reader ends when nobody can ask, having prepared nothing else.
+        drop(requests);
+        reader.join().unwrap();
+        assert!(answered.try_recv().is_err() && prepared.try_recv().is_err());
+    }
+
+    #[test]
+    fn shuttle_the_reader_answers_the_last_request_in_order() {
+        let dir = ::std::env::temp_dir().join(format!("duscape-reader-{}", ::std::process::id()));
+        ::std::fs::create_dir_all(&dir).unwrap();
+        let picture = dir.join("picture.png");
+        ::std::fs::write(&picture, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        for last_is_a_picture in [true, false] {
+            let picture = picture.clone();
+            shuttle::check_random(
+                move || a_selection_moves_while_the_reader_reads(&picture, last_is_a_picture),
+                1000,
+            );
+        }
+        let _ = ::std::fs::remove_dir_all(&dir);
     }
 }
