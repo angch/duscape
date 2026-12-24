@@ -1,6 +1,5 @@
 use ::ratatui::backend::Backend;
 use ::ratatui::layout::Rect;
-use ::std::collections::HashMap;
 use ::std::ffi::{OsStr, OsString};
 use ::std::fmt::Write as _;
 use ::std::mem::ManuallyDrop;
@@ -56,14 +55,21 @@ pub enum UiMode {
     Loading,
     Normal,
     ScreenTooSmall,
+    /// The worker checks the selection before it can be confirmed. The flag also identifies
+    /// its reply if a new request starts before the previous one has stopped.
+    PreparingDelete(Arc<AtomicBool>),
     /// Asking to delete these: the marked entries, or the one in hand.
-    DeleteFiles(Vec<FileToDelete>),
+    DeleteFiles(Arc<[FileToDelete]>),
     ErrorMessage(String),
     Exiting {
         app_loaded: bool,
     },
-    #[allow(dead_code)]
-    WarningMessage(FileToDelete),
+    WarningMessage,
+}
+
+pub struct PreparedDelete {
+    cancelled: Arc<AtomicBool>,
+    result: Result<Arc<[FileToDelete]>, String>,
 }
 
 pub struct App<B>
@@ -363,10 +369,11 @@ where
     fn picture_placement(&self) -> Option<Placement> {
         let dialog = matches!(
             self.ui_mode,
-            UiMode::DeleteFiles(_)
+            UiMode::PreparingDelete(_)
+                | UiMode::DeleteFiles(_)
                 | UiMode::ErrorMessage(_)
                 | UiMode::Exiting { .. }
-                | UiMode::WarningMessage(_)
+                | UiMode::WarningMessage
         );
         match (&self.preview, self.display.areas().preview, &self.ui_mode) {
             (_, _, UiMode::ScreenTooSmall) => None,
@@ -406,6 +413,7 @@ where
     pub fn render(&mut self) {
         let full_screen_size = self.display.size();
         if full_screen_size.width < 50 || full_screen_size.height < 15 {
+            self.cancel_preparation();
             self.ui_mode = UiMode::ScreenTooSmall;
         }
         // With the list in hand the treemap shows the list's entry, whatever changed under it —
@@ -463,6 +471,7 @@ where
         self.ui_effects.current_path_is_red = false;
     }
     pub fn reset_ui_mode(&mut self) {
+        self.cancel_preparation();
         match self.ui_mode {
             UiMode::Loading | UiMode::Normal => {}
             _ => {
@@ -477,12 +486,9 @@ where
         }
     }
     pub fn show_warning_modal(&mut self) {
-        let files = self.get_files_to_delete();
-        if self.refuse_metafile(&files) {
-            return;
-        }
-        if let Some(file_to_delete) = files.into_iter().next() {
-            self.ui_mode = UiMode::WarningMessage(file_to_delete);
+        // While scanning, the warning alone is all we can offer.
+        if !self.marked.is_empty() || self.selected_entry().is_some() {
+            self.ui_mode = UiMode::WarningMessage;
             self.render();
         }
     }
@@ -1000,48 +1006,69 @@ where
                 .map(libduscape::tiles::Tile::entry),
         }
     }
-    /// Describe the entry `entry` of the current folder for deletion.
-    fn file_to_delete(&self, entry: &FileMetadata) -> FileToDelete {
-        FileToDelete::in_current_tree(&self.file_tree, ::std::slice::from_ref(&entry.name), entry)
-    }
     /// What `d` would delete: every marked entry, in the order marked, or else the one in hand.
     pub fn get_files_to_delete(&self) -> Vec<FileToDelete> {
         if self.marked.is_empty() {
             return self
                 .selected_entry()
-                .map(|entry| self.file_to_delete(&entry))
+                .and_then(|entry| {
+                    FileToDelete::unconfirmed(&self.file_tree, ::std::slice::from_ref(&entry.name))
+                })
                 .into_iter()
                 .collect();
         }
-        // By a map of the listing: a search of it a mark was marks × entries.
-        let listing: HashMap<&OsStr, &FileMetadata> = self
-            .board
-            .listing()
-            .iter()
-            .map(|entry| (entry.name.as_os_str(), entry))
-            .collect();
         self.marked
             .iter()
-            .filter_map(|path| listing.get(path[0].as_os_str()))
-            .map(|entry| self.file_to_delete(entry))
+            .filter_map(|path| FileToDelete::unconfirmed(&self.file_tree, path))
             .collect()
     }
-    fn refuse_metafile(&mut self, files: &[FileToDelete]) -> bool {
-        // All or nothing: deleting the rest of a selection and quietly skipping one would leave
-        // it unclear what happened.
-        let Some(why) = libduscape::delete::refused(files) else {
-            return false;
-        };
-        self.ui_mode = UiMode::ErrorMessage(why);
-        self.render();
-        true
+    fn cancel_preparation(&self) {
+        if let UiMode::PreparingDelete(cancelled) = &self.ui_mode {
+            cancelled.store(true, Ordering::Relaxed);
+        }
     }
+
+    /// Snapshot the selection on the UI thread. Checking each path and capturing its
+    /// identity can wait on disk, so only the worker does that, before showing a question.
     pub fn prompt_file_deletion(&mut self) {
-        let files = self.get_files_to_delete();
-        if files.is_empty() || self.refuse_metafile(&files) {
+        let mut files = self.get_files_to_delete();
+        if files.is_empty() {
             return;
         }
-        self.ui_mode = UiMode::DeleteFiles(files);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.ui_mode = UiMode::PreparingDelete(Arc::clone(&cancelled));
+        let sender = self.event_sender.clone();
+        let worker = ::std::thread::Builder::new()
+            .name("prepare_delete".into())
+            .spawn(move || {
+                let checked = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                    libduscape::delete::prepare(&mut files, || cancelled.load(Ordering::Relaxed))
+                }))
+                .unwrap_or_else(|_| Err("Could not check the selection".into()));
+                let result = match checked {
+                    Ok(true) => Ok(files.into()),
+                    Ok(false) => return,
+                    Err(error) => Err(error),
+                };
+                let _ = sender.send(Event::DeletePrepared(PreparedDelete { cancelled, result }));
+            });
+        if let Err(error) = worker {
+            self.ui_mode = UiMode::ErrorMessage(format!("Could not check the selection: {error}"));
+        }
+        self.render();
+    }
+
+    pub fn delete_prepared(&mut self, prepared: PreparedDelete) {
+        let UiMode::PreparingDelete(waiting) = &self.ui_mode else {
+            return;
+        };
+        if !Arc::ptr_eq(waiting, &prepared.cancelled) {
+            return;
+        }
+        self.ui_mode = match prepared.result {
+            Ok(files) => UiMode::DeleteFiles(files),
+            Err(error) => UiMode::ErrorMessage(error),
+        };
         self.render();
     }
     /// Out of a modal, back to the board: the scan's if it is still running, where deleting

@@ -202,6 +202,7 @@ impl Viewer {
         self.rebuild_nested(started);
         self.sync_board();
         self.scroll_to_selected();
+        self.want_visible_archives();
     }
 
     /// Show or hide the volume's free space beside its root's entries (on by default), where

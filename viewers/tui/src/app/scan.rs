@@ -15,7 +15,7 @@ use libduscape::tiles::FileType;
 use libduscape::{DirSummary, FileToDelete, FileTree};
 use ratatui::backend::Backend;
 
-use super::{App, UiMode};
+use super::{App, Preview, UiMode};
 use crate::ui::side_panel;
 
 impl<B: Backend> App<B> {
@@ -183,8 +183,7 @@ impl<B: Backend> App<B> {
                 self.board.pop_previous_zoom_level();
                 self.forget_view();
             }
-            // The file in hand may have changed on disk too.
-            self.preview_key = None;
+            self.reconcile_selection();
             self.update_board();
         }
         self.render();
@@ -198,6 +197,35 @@ impl<B: Backend> App<B> {
             self.board.previous_zoom_levels.clear();
             self.forget_view();
         }
+    }
+
+    /// Keep the rows that survived the scan, including any marks a reversing Shift
+    /// range can restore. The folder already indexes its entries by name.
+    fn reconcile_selection(&mut self) {
+        if matches!(self.ui_mode, UiMode::PreparingDelete(_)) {
+            self.reset_ui_mode();
+        }
+        let folder = self.file_tree.get_current_folder();
+        let present = |name: &OsString| folder.contents.contains_key(name.as_os_str());
+        if self.list_cursor.as_ref().is_some_and(|name| !present(name)) {
+            self.list_cursor = None;
+            self.cursor_chosen = false;
+            self.mark_range = None;
+        }
+        self.marked.retain(|path| folder.path(path).is_some());
+        if let Some((anchor, base)) = &mut self.mark_range {
+            if present(anchor) {
+                base.retain(|path| folder.path(path).is_some());
+            } else {
+                self.mark_range = None;
+            }
+        }
+
+        // The file in hand may have changed or vanished. A folder or an empty list
+        // will issue no new preview request to invalidate the previous reply.
+        self.preview_key = None;
+        self.preview_generation += 1;
+        self.preview = Preview::None;
     }
 
     /// The folder shown is another one now, and what was in hand and marked is kept by name: left
@@ -324,6 +352,7 @@ impl<B: Backend> App<B> {
         let outline = mem::replace(&mut self.file_tree, ManuallyDrop::new(tree));
         drop_later(ManuallyDrop::into_inner(outline));
         self.follow_tree(&was);
+        self.reconcile_selection();
         self.scan_duration = Some(self.scan_start.elapsed());
     }
 }

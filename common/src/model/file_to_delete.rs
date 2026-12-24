@@ -28,19 +28,63 @@ impl FileToDelete {
             .get_current_folder()
             .path(relative)
             .map_or_default(FileOrFolder::sizes);
-        let mut path_to_file = tree.current_folder_names.clone();
+        let mut target = Self::selection(
+            tree,
+            relative,
+            entry.file_type,
+            entry.descendants,
+            entry.size,
+            sizes,
+        );
+        target.capture_identity();
+        target
+    }
+
+    /// Copy the selection without touching disk. The viewer must run
+    /// [`crate::delete::prepare`] on a worker before presenting a confirmation.
+    #[must_use]
+    pub fn unconfirmed(tree: &FileTree, relative: &[OsString]) -> Option<Self> {
+        let entry = tree.get_current_folder().path(relative)?;
+        let (kind, descendants) = match entry {
+            FileOrFolder::File(_) => (FileType::File, None),
+            FileOrFolder::Folder(folder) => (FileType::Folder, Some(folder.num_descendants)),
+        };
+        let sizes = entry.sizes();
+        Some(Self::selection(
+            tree,
+            relative,
+            kind,
+            descendants,
+            sizes.get(tree.shown),
+            sizes,
+        ))
+    }
+
+    fn selection(
+        tree: &FileTree,
+        relative: &[OsString],
+        file_type: FileType,
+        num_descendants: Option<u64>,
+        size: u128,
+        sizes: Sizes,
+    ) -> Self {
+        let mut path_to_file = Vec::with_capacity(tree.current_folder_names.len() + relative.len());
+        path_to_file.extend(tree.current_folder_names.iter().cloned());
         path_to_file.extend(relative.iter().cloned());
-        let mut target = Self {
+        Self {
             path_in_filesystem: tree.path_in_filesystem.clone(),
             path_to_file,
-            file_type: entry.file_type,
-            num_descendants: entry.descendants,
-            size: entry.size,
+            file_type,
+            num_descendants,
+            size,
             sizes,
             identity: None,
-        };
-        target.identity = Some(crate::delete::identity(&target).map_err(|error| error.kind()));
-        target
+        }
+    }
+
+    /// Capture the identity before presenting the confirmation. May wait on disk.
+    pub fn capture_identity(&mut self) {
+        self.identity = Some(crate::delete::identity(self).map_err(|error| error.kind()));
     }
 
     pub fn full_path(&self) -> PathBuf {

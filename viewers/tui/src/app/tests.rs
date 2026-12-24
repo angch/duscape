@@ -130,7 +130,7 @@ fn prompt_file_deletion_shows_confirmation() {
         .position(|t| t.name == OsStr::new("remove_me.txt"))
         .expect("file tile");
     app.board.set_selected_index(&file_index);
-    app.prompt_file_deletion();
+    prompt_delete(&mut app);
 
     assert!(target.exists(), "file should remain until user confirms");
     assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
@@ -841,7 +841,7 @@ fn delete_from_the_list_offers_the_listed_entry() {
     let (dir, mut app) = app_with_two_folders("list_delete");
     app.zoom_in();
     app.jump_list(super::ListJump::Home);
-    app.prompt_file_deletion();
+    prompt_delete(&mut app);
 
     match &app.ui_mode {
         UiMode::DeleteFiles(files) => {
@@ -1111,12 +1111,69 @@ fn a_shift_click_marks_the_range_from_the_entry_in_hand() {
 fn press(app: &mut App<TestBackend>, c: char) {
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let evt = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-    match app.ui_mode.clone() {
-        UiMode::DeleteFiles(files) => {
-            crate::input::handle_keypress_delete_file_mode(&evt, app, &files);
+    match app.ui_mode {
+        UiMode::PreparingDelete(_) | UiMode::DeleteFiles(_) => {
+            crate::input::handle_keypress_delete_file_mode(&evt, app);
         }
         _ => crate::input::handle_keypress_board(&evt, app),
     }
+}
+
+/// Hold the worker's reply until the test chooses to deliver it, as the event loop would.
+fn prepared_delete(app: &mut App<TestBackend>) -> super::PreparedDelete {
+    let (sender, events) = mpsc::sync_channel(1);
+    app.event_sender = sender;
+    press(app, 'd');
+    assert!(matches!(app.ui_mode, UiMode::PreparingDelete(_)));
+    let event = events
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let super::Event::DeletePrepared(prepared) = event else {
+        panic!("expected the selection check");
+    };
+    prepared
+}
+
+fn prompt_delete(app: &mut App<TestBackend>) {
+    let prepared = prepared_delete(app);
+    app.delete_prepared(prepared);
+}
+
+#[test]
+fn checking_deletion_can_be_cancelled_and_its_late_reply_is_ignored() {
+    let (dir, mut app) = app_with_two_folders("delete_cancel_check");
+    assert!(app.get_files_to_delete()[0].identity.is_none());
+    let old = prepared_delete(&mut app);
+    press(&mut app, 'y');
+    assert!(matches!(app.ui_mode, UiMode::PreparingDelete(_)));
+    assert!(dir.join("big").exists());
+    press(&mut app, 'n');
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+    assert!(old.cancelled.load(std::sync::atomic::Ordering::Relaxed));
+
+    app.move_selected_down();
+    let current = prepared_delete(&mut app);
+    app.delete_prepared(old);
+    assert!(matches!(app.ui_mode, UiMode::PreparingDelete(_)));
+    app.delete_prepared(current);
+    let UiMode::DeleteFiles(files) = &app.ui_mode else {
+        panic!("expected the checked selection");
+    };
+    assert_eq!(files[0].path_to_file, ["loose.txt"]);
+    assert!(matches!(files[0].identity, Some(Ok(_))));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deletion_during_the_scan_only_shows_a_warning() {
+    let (dir, mut app) = app_with_two_folders("delete_warning");
+    app.loaded = false;
+    app.ui_mode = UiMode::Loading;
+    press(&mut app, 'd');
+    assert!(matches!(app.ui_mode, UiMode::WarningMessage));
+    app.start_ui();
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// With entries marked, `d` offers to delete all of them, in the order marked, and `y` does.
@@ -1129,7 +1186,7 @@ fn d_deletes_every_marked_entry() {
     app.ctrl_click(column, row);
     let (column, row) = list_row_of(&app, "loose.txt");
     app.ctrl_click(column, row);
-    press(&mut app, 'd');
+    prompt_delete(&mut app);
 
     let UiMode::DeleteFiles(files) = &app.ui_mode else {
         panic!("expected the delete prompt");
@@ -1166,7 +1223,7 @@ fn confirmation_leaves_a_replacement_at_the_selected_name_alone() {
     let _recorder = recording(&mut app, &dir);
     let (column, row) = list_row_of(&app, "loose.txt");
     app.ctrl_click(column, row);
-    press(&mut app, 'd');
+    prompt_delete(&mut app);
     assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
 
     fs::rename(dir.join("loose.txt"), dir.join("original.txt")).unwrap();
@@ -1186,7 +1243,7 @@ fn cancelling_a_marked_deletion_deletes_nothing() {
     let (dir, mut app) = app_with_two_folders("delete_marked_cancel");
     let _recorder = recording(&mut app, &dir);
     app.extend_selection(1);
-    press(&mut app, 'd');
+    prompt_delete(&mut app);
     press(&mut app, 'n');
     assert!(matches!(app.ui_mode, UiMode::Normal));
     for name in ["big", "loose.txt", "small"] {
@@ -1205,7 +1262,7 @@ fn a_failure_part_way_deletes_the_rest_and_says_so() {
     app.ctrl_click(column, row);
     let (column, row) = list_row_of(&app, "small");
     app.ctrl_click(column, row);
-    press(&mut app, 'd');
+    prompt_delete(&mut app);
     let UiMode::DeleteFiles(files) = app.ui_mode.clone() else {
         panic!("expected the delete prompt");
     };
@@ -1239,7 +1296,7 @@ fn a_non_utf8_name_can_be_offered_for_deletion() {
         return;
     }
     let mut app = app_with_scanned_dir(&dir, 120, 30);
-    app.prompt_file_deletion();
+    prompt_delete(&mut app);
     assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1253,7 +1310,7 @@ fn ctrl_click_never_sweeps_in_an_entry_nobody_chose() {
     // Delete one entry; the cursor lands on its neighbour without anyone choosing it.
     let (column, row) = list_row_of(&app, "loose.txt");
     app.click(MouseButton::Left, column, row);
-    press(&mut app, 'd');
+    prompt_delete(&mut app);
     press(&mut app, 'y');
     assert!(!dir.join("loose.txt").exists());
     let (column, row) = list_row_of(&app, "big");
@@ -1439,7 +1496,7 @@ fn a_sixel_picture_makes_way_for_a_dialog() {
     let placed = recorder.last().flatten().expect("a picture placed");
     assert!(placed.image.data.starts_with(b"\x1bP"), "a sixel sequence");
 
-    app.prompt_file_deletion();
+    prompt_delete(&mut app);
     app.render();
     assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
     assert_eq!(recorder.last(), Some(None), "gone while the dialog is up");
@@ -1605,6 +1662,99 @@ mod rescans {
         assert_eq!(app.file_tree.get_total_size(), 200);
         assert!(app.board.listing().iter().any(|entry| entry.name == "b"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rescan_clears_the_preview_when_the_file_gives_way_to_a_folder() {
+        use crate::preview::{Pictures, Preview};
+
+        let dir = temp_app_dir("rescan_folder_preview");
+        fs::create_dir(dir.join("folder")).unwrap();
+        write(&dir.join("folder/inside"), 50);
+        fs::write(dir.join("report.txt"), "old contents").unwrap();
+        let (mut app, rx) = app_with_rescans(&dir);
+        let (answers, _recorder) = previewing(&mut app, Pictures::Described);
+        let (column, row) = list_row_of(&app, "report.txt");
+        app.click(MouseButton::Left, column, row);
+        deliver(&mut app, &answers);
+        assert!(matches!(app.preview, Preview::Text(_)));
+        let stale = app.preview_generation;
+
+        fs::remove_file(dir.join("report.txt")).unwrap();
+        app.rescan_all();
+        finish(&mut app, &rx);
+        assert_eq!(app.selected_entry().unwrap().name, "folder");
+        assert_eq!(app.preview, Preview::None);
+        app.preview_ready(stale, Preview::Text(vec!["late".into()]));
+        assert_eq!(app.preview, Preview::None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rescan_supersedes_a_pending_delete_check() {
+        let dir = temp_app_dir("rescan_pending_delete");
+        write(&dir.join("first"), 30);
+        write(&dir.join("kept"), 20);
+        let (mut app, rx) = app_with_rescans(&dir);
+        let checked = prepared_delete(&mut app);
+        fs::remove_file(dir.join("first")).unwrap();
+        app.rescan_all();
+        finish(&mut app, &rx);
+        app.delete_prepared(checked);
+        assert!(matches!(app.ui_mode, UiMode::Normal));
+        assert_eq!(app.selected_entry().unwrap().name, "kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rescan_drops_vanished_marks_and_starts_the_next_range_at_the_new_cursor() {
+        let dir = temp_app_dir("rescan_missing_marks");
+        write(&dir.join("first"), 40);
+        write(&dir.join("second"), 30);
+        write(&dir.join("kept"), 20);
+        write(&dir.join("last"), 10);
+        let (mut app, rx) = app_with_rescans(&dir);
+        let _recorder = recording(&mut app, &dir);
+        let (column, row) = list_row_of(&app, "first");
+        app.click(MouseButton::Left, column, row);
+        app.extend_selection(1);
+        assert_eq!(marked(&app), ["first", "second"]);
+
+        fs::remove_file(dir.join("first")).unwrap();
+        fs::remove_file(dir.join("second")).unwrap();
+        app.rescan_all();
+        finish(&mut app, &rx);
+        assert!(app.marked.is_empty());
+        assert!(!app.cursor_chosen);
+        assert_eq!(app.selected_entry().unwrap().name, "kept");
+        assert_eq!(app.get_files_to_delete()[0].path_to_file, ["kept"]);
+        app.extend_selection(1);
+        assert_eq!(marked(&app), ["kept", "last"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rescan_also_prunes_the_marks_saved_before_a_shift_range() {
+        let dir = temp_app_dir("rescan_range_base");
+        write(&dir.join("first"), 30);
+        write(&dir.join("second"), 20);
+        write(&dir.join("gone"), 10);
+        let (mut app, rx) = app_with_rescans(&dir);
+        let _recorder = recording(&mut app, &dir);
+        for name in ["gone", "first"] {
+            let (column, row) = list_row_of(&app, name);
+            app.ctrl_click(column, row);
+        }
+        app.extend_selection(1);
+        assert_eq!(marked(&app), ["gone", "first", "second"]);
+
+        fs::remove_file(dir.join("gone")).unwrap();
+        app.rescan_all();
+        finish(&mut app, &rx);
+        assert_eq!(marked(&app), ["first", "second"]);
+        app.extend_selection(-1);
+        assert_eq!(marked(&app), ["first"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

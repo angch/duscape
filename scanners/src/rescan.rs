@@ -254,6 +254,9 @@ impl Rescanner {
 #[derive(Default)]
 pub struct Rescans {
     under_way: Vec<Rescan>,
+    /// A folder brought back shared blocks or failures the old tree did not have.
+    /// Keep the last consistent tree until a whole scan replaces it.
+    recount_owed: bool,
     next_id: u64,
     /// A catch-up's tree has landed and its fill not yet started: owed once, since a folder
     /// that will not list keeps its sum unlisted, and a fill started whenever any were left
@@ -373,6 +376,9 @@ impl Rescans {
             }
             return false;
         }
+        if !relative.is_empty() && tree.needs_recount(&relative) {
+            relative.clear();
+        }
         self.under_way.retain(|rescan| {
             let covered = rescan.kind != Kind::Fill && rescan.relative.starts_with(&relative);
             if covered {
@@ -471,6 +477,10 @@ impl Rescans {
     /// pass runs; each viewer calls this whenever a tree lands and whenever a rescan reports,
     /// so it runs when the last of those ends. Returns whether the tree changed.
     pub fn start_idle(&mut self, rescanner: &Rescanner, tree: &mut FileTree, focus: Focus) -> bool {
+        if ::std::mem::take(&mut self.recount_owed) {
+            self.start(rescanner, tree, Vec::new());
+            return false;
+        }
         let replacing = self
             .under_way
             .iter()
@@ -517,11 +527,18 @@ impl Rescans {
         tree: &FileTree,
         deleted: &[FileToDelete],
     ) -> bool {
-        self.partial_archives.retain(|path| {
-            !deleted
+        if !deleted.is_empty()
+            && (!self.unread_archives.is_empty() || !self.partial_archives.is_empty())
+        {
+            // A batch can include a failed delete or a partly removed folder
+            // whose rescan also restarts here. Keep its archives until it lands.
+            let removed: HashSet<PathBuf> = deleted
                 .iter()
-                .any(|file| path.starts_with(file.path_to_file.iter().collect::<PathBuf>()))
-        });
+                .filter(|file| !tree.contains_path(&file.path_to_file))
+                .map(|file| file.path_to_file.iter().collect())
+                .collect();
+            self.forget_archives(|path| path.ancestors().any(|part| removed.contains(part)));
+        }
         if self.is_under_way(Kind::CatchUp) || self.is_under_way(Kind::Fill) {
             for file in deleted {
                 if let Some((name, folder)) = file.path_to_file.split_last() {
@@ -668,6 +685,18 @@ impl Rescans {
         })
     }
 
+    /// A delete or a folder rescan retires every old listing under it. The next idle
+    /// call takes the rescanned folder's archives afresh, even at the same paths.
+    fn forget_archives(&mut self, removed: impl Fn(&Path) -> bool) {
+        self.partial_archives.retain(|path| !removed(path));
+        self.unread_archives.retain(|path| !removed(path));
+        if self.unread_archives.is_empty() {
+            self.end_archive_pass();
+        } else if let Some(pass) = &self.archive_pass {
+            pass.wanted.invalidate(removed);
+        }
+    }
+
     /// Stop the archive pass and forget what it had left: the tree it was reading for is being
     /// replaced, and the new one notes its own.
     fn stop_archives(&mut self) {
@@ -689,6 +718,7 @@ impl Rescans {
     /// dropped when they report.
     pub fn cancel_all(&mut self) {
         self.stop_archives();
+        self.recount_owed = false;
         self.deleted.clear();
         self.after_catch_up.clear();
         for rescan in self.under_way.drain(..) {
@@ -782,6 +812,17 @@ impl Rescans {
             return Some(finished);
         }
         let rescan = self.under_way.remove(index);
+        // A second pass can discover sharing in the original tree during the rescan.
+        // A newly linked file (or a new error) may appear only in the incoming tree.
+        if !rescan.relative.is_empty()
+            && (matches!(&outcome, Outcome::Scanned(new, ..) if new.needs_recount(&[]))
+                || (matches!(outcome, Outcome::Scanned(..) | Outcome::Gone)
+                    && tree.needs_recount(&rescan.relative)))
+        {
+            self.recount_owed = true;
+            libduscape::model::drop_later(outcome);
+            return Some(finished);
+        }
         match outcome {
             Outcome::NotWalked => {}
             Outcome::Scanned(rescanned, duration, small) => {
@@ -834,8 +875,7 @@ impl Rescans {
         }
         if finished.changed {
             let replaced: PathBuf = rescan.relative.iter().collect();
-            self.partial_archives
-                .retain(|path| !path.starts_with(&replaced));
+            self.forget_archives(|path| path.starts_with(&replaced));
         }
         finished.relative = rescan.relative;
         Some(finished)
@@ -860,7 +900,11 @@ impl Rescans {
         let mut finished = Finished::default();
         let mut folders: HashSet<PathBuf> = HashSet::new();
         for (relative, read) in batch {
-            self.unread_archives.remove(&relative);
+            if pass.wanted.superseded(&relative) || !self.unread_archives.remove(&relative) {
+                libduscape::model::drop_later(read);
+                pass.wanted.done(&relative);
+                continue;
+            }
             let Ok((contents, truncated)) = read else {
                 pass.wanted.done(&relative);
                 continue;
@@ -1099,6 +1143,150 @@ mod landing_tests {
 
     fn whole(tree: FileTree) -> Outcome {
         Outcome::Scanned(Box::new(tree), Duration::ZERO, SmallFiles::default())
+    }
+
+    #[cfg(unix)]
+    impl Fixture {
+        /// Drive the same sequence as a viewer, including a recount requested by the result.
+        fn rescan_folder(&self, tree: &mut FileTree) -> usize {
+            let mut scans = Rescans::default();
+            assert!(scans.start(&self.rescanner, tree, vec!["folder".into()]));
+            let mut passes = 0;
+            while !scans.is_empty() {
+                let (id, result) = self.next();
+                let finished = scans.finish(id, result, tree).expect("current rescan");
+                if scans.recount_owed {
+                    assert!(!finished.changed, "never display an inconsistent graft");
+                }
+                scans.start_idle(&self.rescanner, tree, Focus::default());
+                passes += 1;
+                assert!(passes <= 2);
+            }
+            let (fresh, failed) = crate::scan_into_tree(&self.root, ScanOptions::default());
+            assert_eq!(tree.total_sizes(), fresh.total_sizes());
+            assert_eq!(tree.get_total_descendants(), fresh.get_total_descendants());
+            assert_eq!(tree.failed_to_read, failed);
+            assert_eq!(tree.issues.total(), fresh.issues.total());
+            passes
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_rescan_recounts_new_and_removed_links_across_siblings() {
+        let fixture = fixture("rescan-cross-links");
+        let other = fixture.root.join("sibling");
+        ::std::fs::create_dir(&other).unwrap();
+        let original = other.join("original");
+        ::std::fs::write(&original, [7; 8192]).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&fixture.root, ScanOptions::default());
+        let link = fixture.root.join("folder/second");
+        assert_eq!(fixture.rescan_folder(&mut tree), 1);
+        ::std::fs::hard_link(&original, &link).unwrap();
+        assert_eq!(fixture.rescan_folder(&mut tree), 2, "new link discovered");
+        assert_eq!(tree.hard_linked_files(), 1);
+        ::std::fs::remove_file(link).unwrap();
+        assert_eq!(
+            fixture.rescan_folder(&mut tree),
+            1,
+            "known link, recount immediately"
+        );
+        assert_eq!(tree.hard_linked_files(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_rescan_updates_read_failures_in_both_directions() {
+        use ::std::os::unix::fs::PermissionsExt;
+        let fixture = fixture("rescan-access");
+        let inner = fixture.root.join("folder/inner");
+        ::std::fs::create_dir(&inner).unwrap();
+        ::std::fs::write(inner.join("file"), [3; 128]).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&fixture.root, ScanOptions::default());
+        let permissions = inner.metadata().unwrap().permissions();
+        ::std::fs::set_permissions(&inner, ::std::fs::Permissions::from_mode(0o0)).unwrap();
+        // Root and some filesystems can still read a mode-zero directory.
+        if ::std::fs::read_dir(&inner).is_err() {
+            fixture.rescan_folder(&mut tree);
+            assert_eq!(tree.failed_to_read, 1);
+        }
+        ::std::fs::set_permissions(&inner, permissions).unwrap();
+        fixture.rescan_folder(&mut tree);
+        assert_eq!(tree.failed_to_read, 0);
+    }
+
+    #[test]
+    fn a_late_archive_read_cannot_consume_the_request_after_a_folder_rescan() {
+        let fixture = fixture("archive-replaced");
+        let app = PathBuf::from("folder").join("app.zip");
+        let write_zip = |name| {
+            std::fs::write(
+                fixture.root.join(&app),
+                libduscape::archive::stored_zip(&[(name, b"bytes")]),
+            )
+            .unwrap();
+        };
+        write_zip("old.txt");
+        let mut tree = fixture.tree();
+        tree.add_entry(EntryMeta::default(), &fixture.root.join(&app));
+        // Keep the pass alive for another folder as the first one changes.
+        let other = PathBuf::from("other.zip");
+        tree.add_entry(EntryMeta::default(), &fixture.root.join(&other));
+        let mut rescans = Rescans::default();
+        rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+        rescans.want_archives([app.clone()]);
+        let (pass, late) = fixture.next();
+
+        write_zip("new.txt");
+        assert!(rescans.start(&fixture.rescanner, &tree, vec!["folder".into()]));
+        let (id, fresh) = fixture.next();
+        assert!(rescans.finish(id, fresh, &mut tree).unwrap().changed);
+        rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+        rescans.want_archives([app.clone()]);
+        assert!(!rescans.finish(pass, late, &mut tree).unwrap().changed);
+        assert!(rescans.is_unread_archive(&app));
+        let (id, fresh) = fixture.next();
+        assert_eq!(id, pass);
+        assert!(rescans.finish(id, fresh, &mut tree).unwrap().changed);
+        assert!(has(&tree, "folder/app.zip/new.txt"));
+        assert!(!has(&tree, "folder/app.zip/old.txt"));
+        assert!(!rescans.is_unread_archive(&app));
+        assert!(rescans.is_unread_archive(&other));
+        rescans.cancel_all();
+    }
+
+    #[test]
+    fn removing_the_last_unread_archive_retires_its_pass() {
+        let fixture = fixture("archive-removed");
+        for action in ["rescan", "gone", "delete"] {
+            let mut tree = fixture.tree();
+            let app = fixture.root.join("folder").join("app.zip");
+            tree.add_entry(EntryMeta::default(), &app);
+            let mut rescans = Rescans::default();
+            rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            let cancel = Arc::clone(&rescans.archive_pass.as_ref().unwrap().cancel);
+            if action == "delete" {
+                let file = target(&tree, &["folder", "app.zip"]);
+                let gone = fixture.delete(&mut tree);
+                rescans.restart_under(&fixture.rescanner, &tree, &[gone, file.clone()]);
+                assert!(rescans.has_unread_archives(), "the archive deletion failed");
+                assert!(tree.remove_path(&file.path_to_file));
+                rescans.restart_under(&fixture.rescanner, &tree, &[file]);
+            } else {
+                let (id, _) = rescans.begin(Kind::Walk, vec!["folder".into()]);
+                let outcome = if action == "gone" {
+                    Outcome::Gone
+                } else {
+                    let folder = fixture.root.join("folder");
+                    whole(FileTree::new(Folder::new(&folder), &folder))
+                };
+                assert!(rescans.finish(id, outcome, &mut tree).unwrap().changed);
+                rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            }
+            assert!(!rescans.has_unread_archives(), "{action}");
+            assert!(rescans.archive_pass.is_none(), "{action}");
+            assert!(cancel.load(Ordering::Acquire), "{action}");
+        }
     }
 
     #[test]

@@ -4,8 +4,6 @@
 
 use ::std::time::{Duration, Instant};
 
-use libduscape::FileToDelete;
-
 use crate::deleting::{Deletion, DeletionLayout};
 use crate::state::{Direction, Hit, Jump, Mods, Rect, Viewer, part_at};
 
@@ -204,20 +202,6 @@ impl Viewer {
         }
         cancel
     }
-
-    /// What a delete asked for now is of, for the window to confirm; nothing while the scan
-    /// runs, which the status bar then says, or with nothing in hand. An error is why it may
-    /// not be deleted.
-    pub fn removable(&mut self) -> Result<Vec<FileToDelete>, String> {
-        let files = self.targets();
-        if files.is_empty() && self.scanning {
-            self.say("Deleting waits until the scan has finished");
-        }
-        match Self::refusal(&files) {
-            Some(why) => Err(why),
-            None => Ok(files),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -400,7 +384,7 @@ mod tests {
     #[test]
     fn deleting_waits_for_the_scan_and_says_so() {
         let mut viewer = Viewer::new(::std::path::Path::new("/duscape-x"), SizeKind::Disk, 0);
-        assert_eq!(viewer.removable().map(|files| files.len()), Ok(0));
+        assert_eq!(viewer.prepare_delete(|_| panic!("no selection")), Ok(false));
         assert!(viewer.status().0.contains("until the scan has finished"));
     }
 }

@@ -1123,13 +1123,39 @@ impl DiskView {
 
     /// Move what is marked or in hand to the Trash, or delete it for good, once confirmed.
     fn remove(&self, permanently: bool) {
-        let Some((files, scan_id)) = self.with(|viewer| (viewer.removable(), viewer.scan_id))
-        else {
+        match self.update(|viewer| {
+            viewer.prepare_delete(move |reply| {
+                on_main(move |view| view.confirm_delete(reply, permanently));
+            })
+        }) {
+            Some(Ok(true)) => self.tick_while_deleting(),
+            Some(Err(error)) => {
+                self.alert(
+                    NSAlertStyle::Warning,
+                    "Could not check the selection",
+                    &error,
+                    &["OK"],
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_delete(&self, reply: deleting::Prepared, permanently: bool) {
+        let Some((result, scan_id, busy)) = self.update(|viewer| {
+            (
+                viewer.prepared(reply),
+                viewer.scan_id,
+                viewer.deleting().is_some(),
+            )
+        }) else {
             return;
         };
-        let files = match files {
-            // Nothing in hand, or a scan to wait for, which the status bar says.
-            Ok(files) if files.is_empty() => return self.changed(),
+        if !busy {
+            DELETE_TICKING.store(false, Ordering::Release);
+        }
+        let Some(result) = result else { return };
+        let files = match result {
             Ok(files) => files,
             Err(why) => {
                 self.alert(
@@ -1158,6 +1184,9 @@ impl DiskView {
             on_main(move |view| view.delete_done(scan_id, id, &ended));
         };
         let started = self.with(|viewer| {
+            if viewer.scan_id != scan_id {
+                return Err("The scan changed during confirmation".into());
+            }
             if permanently {
                 viewer.start_delete(files, true, deleting::for_good, done)
             } else {

@@ -6,6 +6,7 @@ use crate::messages::Instruction;
 pub enum Event {
     PathError,
     FileDeleted,
+    DeletePrepared(crate::app::PreparedDelete),
     /// Something was copied and is flashing in the title; redraw once it is due to go.
     ClipboardFlash(time::Duration),
     AppExit,
@@ -22,6 +23,9 @@ pub fn handle_events(
             .recv()
             .expect("failed to receive event on channel");
         match event {
+            Event::DeletePrepared(prepared) => {
+                let _ = instruction_sender.send(Instruction::DeletePrepared(prepared));
+            }
             Event::PathError => {
                 let _ = instruction_sender.send(Instruction::SetPathToRed);
                 let _ = instruction_sender.send(Instruction::Render);

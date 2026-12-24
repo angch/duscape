@@ -415,6 +415,137 @@ fn a_hard_linked_file_grown_through_another_name_is_patched_everywhere() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The first or last saved folder can be the one that reports a changed link. A whole
+/// subtree reports it through the walker, a single folder through the lister.
+#[cfg(unix)]
+#[test]
+fn hard_link_totals_are_independent_of_where_the_log_reports_the_change() {
+    use libduscape::{FileTree, Folder};
+
+    let dir = temp_dir("link-order");
+    let root = dir.join("tree");
+    let cache = dir.join("cache");
+    for name in ["a", "b"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    write(&root.join("a/link"), 4096);
+    fs::hard_link(root.join("a/link"), root.join("b/link")).unwrap();
+    drop(save(&root, &cache));
+    write(&root.join("a/link"), 8192);
+
+    let tree = |directories: Vec<DirEntries>| {
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        for directory in directories {
+            tree.add_dir_entries(directory);
+        }
+        tree
+    };
+    let fresh = walk_std(&root);
+    let listings = listing_map(&fresh);
+    let expected = tree(fresh);
+    for changed in ["a", "b"] {
+        for whole in [false, true] {
+            let mut changes = Changes::default();
+            if whole {
+                changes.walked.push(changed.into());
+            } else {
+                changes.listed.push(changed.into());
+            }
+            let saved = Saved::open(&cache, &key(&root)).unwrap();
+            let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+            let replayed = scan.collect::<Vec<_>>();
+            assert_eq!(listing_map(&replayed), listings, "{changes:?}");
+            assert_eq!(
+                tree(replayed).total_sizes(),
+                expected.total_sizes(),
+                "{changes:?}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_new_subtree_patches_an_earlier_saved_folder() {
+    let dir = temp_dir("new-link");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let saved = save(&root, &dir.join("cache"));
+    fs::create_dir(root.join("b/new")).unwrap();
+    fs::hard_link(root.join("a/big"), root.join("b/new/also-big")).unwrap();
+    write(&root.join("b/new/also-big"), 8192);
+    let changes = Changes {
+        listed: vec!["b".into()],
+        ..Changes::default()
+    };
+    let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+    let replayed: Vec<_> = scan.collect();
+    assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_walk_past_the_room_falls_back_before_yielding_any_saved_directory() {
+    let dir = temp_dir("walk-room");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let saved = save(&root, &dir.join("cache"));
+    write(&root.join("b/four"), 8192);
+    let changes = Changes {
+        walked: vec!["b".into()],
+        ..Changes::default()
+    };
+    let mut scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+    scan.room = 0;
+    let replayed: Vec<_> = scan.collect();
+    assert!(replayed.iter().all(|listing| listing.unlisted.is_zero()));
+    assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_new_snapshot_folder_obeys_the_saved_scan_option() {
+    let dir = temp_dir("new-snapshot");
+    let cache = dir.join("cache");
+    for snapshots in [false, true] {
+        let root = dir.join(format!("tree-{snapshots}"));
+        fs::create_dir_all(&root).unwrap();
+        let key = Key {
+            snapshots,
+            ..key(&root)
+        };
+        Recorder::new(walk_std(&root).into_iter(), &cache, key.clone(), stamp()).count();
+        settle(|| cache.join(key.file_name()).exists());
+        let saved = Saved::open(&cache, &key).unwrap();
+        let snapshot = root.join(".snapshots");
+        fs::create_dir_all(snapshot.join("yesterday")).unwrap();
+        write(&snapshot.join("yesterday/file"), 8192);
+        let changes = Changes {
+            listed: vec![PathBuf::new(), ".snapshots/yesterday".into()],
+            walked: vec![".snapshots".into()],
+            ..Changes::default()
+        };
+        let list = |path: &Path, _depth| {
+            let mut listing = list_std(path)?;
+            if path == root {
+                listing.leave_out(OsStr::new(".snapshots"), true, snapshots);
+            }
+            Ok(listing)
+        };
+        let scan = CachedScan::new(saved, &root, &changes, &list, 2, walker(), "note".into());
+        let relisted = scan.relisted();
+        let replayed: Vec<_> = scan.collect();
+        let mut expected = walk_std(&root);
+        if !snapshots {
+            expected.retain(|listing| !listing.path.starts_with(&snapshot));
+        }
+        assert_eq!(listing_map(&replayed), listing_map(&expected));
+        assert_eq!(relisted, if snapshots { 2 } else { 1 });
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// `mv App App.old && mv App.new App`: the log names the parent alone, and by name nothing
 /// happened to `App`. Its saved contents are another folder's now.
 #[cfg(unix)]
@@ -445,6 +576,8 @@ fn a_folder_unreadable_when_saved_is_asked_for_again() {
     let dir = temp_dir("unread");
     let root = dir.join("tree");
     make_tree(&root);
+    #[cfg(unix)]
+    fs::hard_link(root.join("a/big"), root.join("a/deep/other-name")).unwrap();
     let cache = dir.join("cache");
     let then = walk_std(&root)
         .into_iter()
@@ -457,6 +590,10 @@ fn a_folder_unreadable_when_saved_is_asked_for_again() {
     let _: Vec<_> = Recorder::new(then, &cache, key(&root), stamp()).collect();
     settle(|| cache.join(key(&root).file_name()).exists());
     let saved = Saved::open(&cache, &key(&root)).unwrap();
+    // Even without any log entries, a walk of the previously unread folder
+    // can update the size of a link saved earlier in the stream.
+    #[cfg(unix)]
+    write(&root.join("a/deep/other-name"), 8192);
     let nothing = Changes::default();
     let scan = CachedScan::new(saved, &root, &nothing, &lister, 2, walker(), "note".into());
     let replayed: Vec<DirEntries> = scan.collect();

@@ -28,6 +28,7 @@ pub enum Instruction {
     Render,
     ResetUiMode,
     Keypress(BackEvent),
+    DeletePrepared(crate::app::PreparedDelete),
     /// A preview has been read, for the request of this generation.
     PreviewReady(u64, crate::preview::Preview),
     /// The rescan started under this id has finished.
@@ -85,6 +86,9 @@ where
             Instruction::ResetUiMode => {
                 app.reset_ui_mode();
             }
+            Instruction::DeletePrepared(prepared) => {
+                app.delete_prepared(prepared);
+            }
             Instruction::PreviewReady(generation, preview) => {
                 app.preview_ready(generation, preview);
             }
@@ -103,9 +107,8 @@ where
                     UiMode::ScreenTooSmall => {
                         handle_keypress_screen_too_small(&evt, app);
                     }
-                    UiMode::DeleteFiles(files) => {
-                        let files = files.clone();
-                        handle_keypress_delete_file_mode(&evt, app, &files);
+                    UiMode::PreparingDelete(_) | UiMode::DeleteFiles(_) => {
+                        handle_keypress_delete_file_mode(&evt, app);
                     }
                     UiMode::ErrorMessage(_) => {
                         handle_keypress_error_message(&evt, app);
@@ -113,7 +116,7 @@ where
                     UiMode::Exiting { app_loaded: _ } => {
                         handle_keypress_exiting_mode(&evt, app);
                     }
-                    UiMode::WarningMessage(_) => {
+                    UiMode::WarningMessage => {
                         handle_keypress_warning_message(&evt, app);
                     }
                 }

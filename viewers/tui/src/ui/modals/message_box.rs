@@ -34,18 +34,21 @@ fn names_line(files: &[FileToDelete], max_len: u16) -> String {
         return truncated_file_name_line(file, max_len);
     }
     let fits = |line: &String| UnicodeWidthStr::width(line.as_str()) <= usize::from(max_len);
-    let names: Vec<String> = files.iter().map(file_name).collect();
+    // Even zero-width names need a two-column separator. Only build prefixes that
+    // could fit, so confirming a long selection costs no more than a box of names.
+    let limit = usize::from(max_len) / 2 + 1;
+    let names: Vec<String> = files.iter().take(limit).map(file_name).collect();
     let all = names.join(", ");
-    if fits(&all) {
+    if names.len() == files.len() && fits(&all) {
         return all;
     }
-    (1..names.len())
+    (1..=names.len().min(files.len() - 1))
         .rev()
         .map(|shown| {
             format!(
                 "{} and {} more",
                 names[..shown].join(", "),
-                DisplayCount((names.len() - shown) as u64)
+                DisplayCount((files.len() - shown) as u64)
             )
         })
         .find(fits)
@@ -54,7 +57,7 @@ fn names_line(files: &[FileToDelete], max_len: u16) -> String {
                 &format!(
                     "{} and {} more",
                     names[0],
-                    DisplayCount(names.len() as u64 - 1)
+                    DisplayCount(files.len() as u64 - 1)
                 ),
                 max_len,
             )
@@ -94,6 +97,16 @@ fn question_line(files: &[FileToDelete], max_len: u16) -> String {
             )
             .to_string()
         }
+    }
+}
+
+pub struct PreparingBox;
+
+impl Widget for PreparingBox {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let modal = ModalBox::draw(area, buf, Color::Yellow);
+        modal.line(buf, -1, "Checking selection…");
+        modal.line(buf, 1, "(Esc to cancel)");
     }
 }
 
@@ -171,6 +184,12 @@ mod tests {
         assert_eq!(names_line(&files, 60), "alpha, beta, gamma");
         assert_eq!(names_line(&files, 18), "alpha, beta, gamma", "exactly fits");
         assert_eq!(names_line(&files, 17), "alpha and 2 more");
+    }
+
+    #[test]
+    fn a_short_line_counts_every_name_omitted_from_a_long_selection() {
+        let files = vec![file("x", 1); 40_000];
+        assert_eq!(names_line(&files, 20), "x, x and 39,998 more");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! folder change or a scroll brings it into view. A package cache of a hundred thousand jars
 //! costs a read an archive the user can see, not a hundred thousand reads up front.
 
-use ::std::collections::{HashSet, VecDeque};
+use ::std::collections::{HashMap, HashSet, VecDeque};
 use ::std::path::{Path, PathBuf};
 use ::std::sync::mpsc;
 use ::std::thread;
@@ -40,9 +40,17 @@ struct WantedState {
     /// Taken by a worker and not yet [`Wanted::done`]: asked for again meanwhile (the viewer
     /// asks at every relayout), it is not read twice. Kept only until it is reported — kept for
     /// good, an archive a folder's rescan brought back as a file was never read again.
-    reading: HashSet<PathBuf>,
+    reading: HashMap<PathBuf, Reading>,
     /// The pass is over: a worker waiting returns at once, and nothing is handed out again.
     stopped: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reading {
+    Current,
+    /// The folder was replaced while this read was outstanding. It still occupies
+    /// its slot, but the viewer can queue a new request for the same path.
+    Superseded,
 }
 
 impl Wanted {
@@ -59,9 +67,33 @@ impl Wanted {
             .unwrap_or_else(::std::sync::PoisonError::into_inner);
         // Waiting until dispatch to check this is too late: done can free a slot
         // while a duplicate request is still waiting behind the in-flight limit.
-        paths.retain(|path| !state.reading.contains(path));
+        paths.retain(|path| state.reading.get(path) != Some(&Reading::Current));
         state.queue = paths.into();
         self.changed.notify_all();
+    }
+
+    /// The viewer removed or replaced these paths. Drop queued requests and keep
+    /// outstanding reads marked until their old results return, even after a new ask.
+    pub(crate) fn invalidate(&self, removed: impl Fn(&Path) -> bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
+        state.queue.retain(|path| !removed(path));
+        for (path, reading) in &mut state.reading {
+            if removed(path) {
+                *reading = Reading::Superseded;
+            }
+        }
+    }
+
+    pub(crate) fn superseded(&self, path: &Path) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+            .reading
+            .get(path)
+            == Some(&Reading::Superseded)
     }
 
     /// `path` has been read and reported: asked for again, say after a rescan brought it back
@@ -98,10 +130,16 @@ impl Wanted {
             if state.stopped {
                 return None;
             }
+            // A fresh request can be waiting for its superseded read to report.
+            // Skip those (at most IN_FLIGHT) so unrelated paths can still run.
             if state.reading.len() < IN_FLIGHT
-                && let Some(path) = state.queue.pop_front()
+                && let Some(index) = state
+                    .queue
+                    .iter()
+                    .position(|path| !state.reading.contains_key(path))
+                && let Some(path) = state.queue.remove(index)
             {
-                state.reading.insert(path.clone());
+                state.reading.insert(path.clone(), Reading::Current);
                 return Some(path);
             }
             let (next, timeout) = self
@@ -294,6 +332,39 @@ mod shuttle_tests {
     fn shuttle_the_workers_read_each_archive_once_at_a_time_depth_first() {
         shuttle::check_dfs(two_workers_and_a_viewer, Some(20_000));
     }
+
+    #[test]
+    fn shuttle_a_replacement_read_wakes_after_the_old_one_reports() {
+        shuttle::check_dfs(
+            || {
+                let wanted = Arc::new(Wanted::default());
+                let archive = PathBuf::from("again.zip");
+                let (sender, results) = shuttle::sync::mpsc::channel();
+                let worker = {
+                    let wanted = Arc::clone(&wanted);
+                    thread::spawn(move || {
+                        while let Some(path) = wanted.next(Duration::from_secs(1)) {
+                            sender.send(path).unwrap();
+                        }
+                    })
+                };
+                wanted.set(vec![archive.clone()]);
+                let old = results.recv().unwrap();
+                wanted.invalidate(|path| path == archive);
+                wanted.set(vec![archive.clone()]);
+                assert!(wanted.superseded(&old));
+                wanted.done(&old);
+                let fresh = results.recv().unwrap();
+                assert_eq!(fresh, archive);
+                assert!(!wanted.superseded(&fresh));
+                wanted.done(&fresh);
+                wanted.stop();
+                worker.join().unwrap();
+                assert!(results.try_recv().is_err());
+            },
+            Some(2_000),
+        );
+    }
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -333,6 +404,26 @@ mod tests {
 
         wanted.set(vec![archive.clone()]);
         assert_eq!(wanted.next(Duration::ZERO), Some(archive));
+    }
+
+    #[test]
+    fn a_rescanned_archive_waits_for_its_old_read_without_blocking_other_folders() {
+        let wanted = Wanted::default();
+        let folder = Path::new("libs");
+        let old = folder.join("a.jar");
+        let other = PathBuf::from("other.zip");
+        wanted.set(vec![old.clone(), folder.join("gone.jar")]);
+        assert_eq!(wanted.next(Duration::ZERO).as_ref(), Some(&old));
+        wanted.invalidate(|path| path.starts_with(folder));
+        assert!(wanted.is_idle(), "the old queued request is gone");
+        assert!(wanted.superseded(&old));
+
+        wanted.set(vec![old.clone(), other.clone()]);
+        assert_eq!(wanted.next(Duration::ZERO), Some(other));
+        assert_eq!(wanted.next(Duration::ZERO), None);
+        wanted.done(&old);
+        assert_eq!(wanted.next(Duration::ZERO).as_ref(), Some(&old));
+        assert!(!wanted.superseded(&old));
     }
 
     #[test]

@@ -104,6 +104,87 @@ collects tools installed under `/bin` by downloaded packages, including `btrfs`.
 With the rebuilt image, 79 filesystem checks passed. The known limit on measuring
 compressed Btrfs files without root remains.
 
+## Follow-up after `8d9535b`
+
+### High severity
+
+- [x] **Shared blocks across a rescan boundary.** A folder with hard links, shared
+  extents or read failures now triggers a scan from the original root. If only the
+  incoming listing reveals the problem, the viewer keeps the old tree until the
+  complete recount arrives. The regression creates and removes a hard link across
+  sibling folders and compares both sizes, entry counts and the link ledger with
+  a fresh scan. An ordinary folder still takes one local walk.
+- [x] **Hard links in a saved scan.** Catch-up gathers link sizes and counts from
+  changed subtrees before releasing earlier saved listings. Tests compare both
+  orders, individual listings and whole subtrees, a new folder and a folder that
+  becomes readable again. If the new subtree listings would use more than an
+  estimated 64 MiB, catch-up streams a fresh walk from the root. A regression
+  forces this fallback before the first directory reaches the viewer.
+
+Saved scans move to version 6. The next macOS scan rebuilds older caches once,
+since a previous replay could have saved incorrect link totals or snapshot contents.
+Recounting from the root can also take longer than a folder scan, even when all
+links are local to that folder.
+
+### Other fixes
+
+- [x] **Late archive reads.** A folder rescan retires its queued reads and marks
+  outstanding ones as superseded. An old ZIP listing can no longer take the place
+  of a new request at the same path. A replacement ZIP test and a Shuttle check
+  cover both the result and the worker wake-up.
+- [x] **Snapshot exclusions.** Saved-scan catch-up applies the walk's snapshot
+  policy to the change log and newly discovered subfolders. A regression repeats
+  the same changes with and without `--snapshots`.
+- [x] **Delete confirmation latency.** The terminal and all three desktop viewers
+  check the selection and collect file identities on a cancellable worker before
+  asking for confirmation. Tests cover cancellation with a reply already queued,
+  a replaced scan, a replaced file and a refused entry in a batch.
+- [x] **Read failures after a folder rescan.** The same recount refreshes the full
+  issue report and failure count together. A Unix test removes and restores
+  directory access where the test user cannot read through mode zero.
+- [x] **Stale previews.** Both viewer implementations clear the preview and reject
+  older replies when a rescan changes the selection to a folder or removes it.
+  Tests deliver the old reply after the rescan.
+- [x] **Archive visibility.** Desktop keyboard scrolling, list expansion, resizing
+  and zooming request newly visible archives. The End-key regression waits for the
+  ZIP to load without a wheel event.
+- [x] **Unread archives after removal.** Deleting or replacing a folder drops its
+  pending and partial archive paths and stops a pass with nothing left to read.
+  Tests cover removal before dispatch, a failed delete in a mixed batch, a late
+  graft and an empty queue.
+- [x] **Terminal selection.** A rescan drops vanished marks, the missing cursor
+  and obsolete Shift-range anchors. Regressions check that surviving marks stay
+  selected and reversing a range cannot restore a removed path.
+
+### Measurements and verification gaps
+
+On Linux, the sharded release walk of `/usr/share` counted 136,799 entries and
+1,792,798,720 bytes in each run (0.930 s, 0.288 s and 0.378 s). With 40,000
+marked files, median time on the desktop UI thread before it could process input
+fell from 2.419 s to 72.3 ms. Preparation including the worker took 2.006 s
+at the median. These were eight warm runs per version during concurrent builds.
+The best release layouts of `/usr/bin` at 1.5× took 0.41 ms at 1600 × 1000
+points and 0.42 ms at 2560 × 1400.
+
+Linux passed 656 workspace tests and 645 musl tests, with five ignored in each
+run. An existing timing assertion for drawing small files missed its deadline
+during concurrent builds. It passed in isolation and in full reruns with two test
+threads and with default concurrency. The workspace build, formatting, spelling,
+dependency checks, 20 Kani proofs and 11 Shuttle checks passed. Clippy and
+documentation with warnings denied passed for Linux, Windows GNU and macOS ARM64.
+The filesystem fixtures passed 79 checks. The known Btrfs limitation remains.
+Unprivileged scans see uncompressed sizes for compressed files.
+
+On X11 under Xvfb, the debug viewer showed the progress box and the release
+viewer showed all three selected files in the Trash prompt. Escape restored
+the original pixels and left all three files unchanged. Release paints for the
+three-tile window took 2.60–14.68 ms.
+
+The saved-scan tests use simulated change records on Linux. Native macOS still
+needs a live APFS and FSEvents run, including the first scan after upgrading.
+Native Windows still needs NTFS link and delete checks. Interactive confirmation,
+cancellation and painting remain unverified on Wayland, Windows and macOS.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

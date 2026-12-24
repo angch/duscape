@@ -52,8 +52,9 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// leaving a disk image's volume out where the scan counts its image — a version-2 file has
 /// neither, and a catch-up re-lists only the folders that changed, so it would have kept both
 /// overcounts until each folder did; 4 when the key took in who scanned; 5 when the stamp
-/// started recording nested mount identities.
-const VERSION: u32 = 5;
+/// started recording nested mount identities; 6 because an earlier replay could have saved
+/// inconsistent sizes for hard links or entered an excluded snapshot folder.
+const VERSION: u32 = 6;
 const MAX_HEADER: usize = 64 * 1024;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
@@ -217,6 +218,11 @@ impl<'a> Cursor<'a> {
         String::from_utf8(self.bytes()?.to_vec()).ok()
     }
 
+    /// A directory starts with the parent record index and name.
+    fn directory_name(&mut self) -> Option<(u64, &'a OsStr)> {
+        Some((self.varint()?, os_str(self.bytes()?)))
+    }
+
     fn done(&self) -> bool {
         self.pos >= self.bytes.len()
     }
@@ -315,17 +321,21 @@ fn encode_directory(out: &mut Vec<u8>, parent: Option<u64>, name: &[u8], directo
 
 /// Decode one directory's record into a listing under `root`, its path made from its parent's
 /// in `paths` (the records read before it, in order) and added there for its children.
-fn decode_directory(
-    record: &[u8],
-    root: &Path,
-    paths: &mut Vec<Arc<Path>>,
-) -> Option<(Option<usize>, DirEntries)> {
+fn decode_directory(record: &[u8], root: &Path, paths: &mut Vec<Arc<Path>>) -> Option<DirEntries> {
     let mut cursor = Cursor {
         bytes: record,
         pos: 0,
     };
-    let parent = cursor.varint()?;
-    let name = os_str(cursor.bytes()?);
+    let (_, path) = decode_path(&mut cursor, root, paths)?;
+    decode_listing(path, cursor)
+}
+
+fn decode_path(
+    cursor: &mut Cursor<'_>,
+    root: &Path,
+    paths: &mut Vec<Arc<Path>>,
+) -> Option<(Option<usize>, Arc<Path>)> {
+    let (parent, name) = cursor.directory_name()?;
     let (parent, path): (Option<usize>, Arc<Path>) = if parent == 0 {
         (
             None,
@@ -339,6 +349,10 @@ fn decode_directory(
         )
     };
     paths.push(Arc::clone(&path));
+    Some((parent, path))
+}
+
+fn listing_counts(cursor: &mut Cursor<'_>) -> Option<(u64, Unlisted, usize)> {
     let failed = cursor.varint()?;
     let unlisted = Unlisted {
         size: cursor.varint()?,
@@ -346,12 +360,17 @@ fn decode_directory(
         count: cursor.varint()?,
     };
     let count = usize::try_from(cursor.varint()?).ok()?;
+    Some((failed, unlisted, count))
+}
+
+fn decode_listing(path: Arc<Path>, mut cursor: Cursor<'_>) -> Option<DirEntries> {
+    let (failed, unlisted, count) = listing_counts(&mut cursor)?;
     let mut directory = DirEntries::with_capacity(path, count.min(1 << 20), 0);
     directory.failed = failed;
     directory.unlisted = unlisted;
     for _ in 0..count {
         let name = os_str(cursor.bytes()?);
-        let flags = *record.get(cursor.pos)?;
+        let flags = *cursor.bytes.get(cursor.pos)?;
         cursor.pos += 1;
         let size = cursor.varint()?;
         let apparent = if flags & APPARENT_DIFFERS != 0 {
@@ -382,7 +401,7 @@ fn decode_directory(
             },
         );
     }
-    cursor.done().then_some((parent, directory))
+    cursor.done().then_some(directory)
 }
 
 fn os_str(bytes: &[u8]) -> &OsStr {
@@ -872,6 +891,9 @@ fn open_private(path: &Path) -> io::Result<File> {
 pub struct Saved {
     /// The inflated records, the footer's included.
     bytes: Vec<u8>,
+    /// End offsets of previously unreadable directories. Even with an empty log a
+    /// newly readable folder can report a hard link in an earlier record.
+    unread: VecDeque<usize>,
     pub header: Header,
 }
 
@@ -909,6 +931,7 @@ impl Saved {
         let mut pos = 0usize;
         let mut hash = Fnv::new();
         let mut counted = 0u64;
+        let mut unread = VecDeque::new();
         let footer = loop {
             let tag = *bytes.get(pos)?;
             let mut cursor = Cursor {
@@ -921,6 +944,18 @@ impl Saved {
             match tag {
                 DIRECTORY => {
                     hash.update(&bytes[start..pos]);
+                    // The failure count follows the parent and name. A zero takes one byte.
+                    let mut fields = Cursor {
+                        bytes: record,
+                        pos: 0,
+                    };
+                    fields.directory_name()?;
+                    if *record.get(fields.pos)? != 0 {
+                        let (_, unlisted, count) = listing_counts(&mut fields)?;
+                        if count == 0 && unlisted.is_zero() {
+                            unread.push_back(pos);
+                        }
+                    }
                     counted += 1;
                 }
                 FOOTER => break decode_footer(record)?,
@@ -933,6 +968,7 @@ impl Saved {
         }
         Some(Self {
             bytes,
+            unread,
             header: Header {
                 key: saved_key,
                 stamp,
@@ -942,25 +978,18 @@ impl Saved {
         })
     }
 
-    /// The saved directory at `pos` (a byte offset, `0` for the first), decoded under
-    /// `root`, and `pos` moved past it; `None` at the footer, or at a damaged record (the
-    /// checksum makes that a bug, not a broken file).
-    fn directory_at(
-        &self,
-        pos: &mut usize,
-        root: &Path,
-        paths: &mut Vec<Arc<Path>>,
-    ) -> Option<(Option<usize>, DirEntries)> {
-        if *self.bytes.get(*pos)? != DIRECTORY {
+    /// The next saved directory, moving `pos` past the record. The footer ends the stream.
+    fn record_at<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+        if *bytes.get(*pos)? != DIRECTORY {
             return None;
         }
         let mut cursor = Cursor {
-            bytes: &self.bytes,
+            bytes,
             pos: *pos + 1,
         };
         let record = cursor.bytes()?;
         *pos = cursor.pos;
-        decode_directory(record, root, paths)
+        Some(record)
     }
 
     /// Every saved directory in order, decoded under `root`.
@@ -969,8 +998,7 @@ impl Saved {
         let mut pos = 0;
         let mut paths = Vec::new();
         std::iter::from_fn(move || {
-            self.directory_at(&mut pos, root, &mut paths)
-                .map(|(_, directory)| directory)
+            decode_directory(Self::record_at(&self.bytes, &mut pos)?, root, &mut paths)
         })
     }
 }
@@ -1018,7 +1046,7 @@ impl Iterator for SavedStream {
         if tag != DIRECTORY {
             return None;
         }
-        let (_, mut directory) = decode_directory(&record, &self.root, &mut self.paths)?;
+        let mut directory = decode_directory(&record, &self.root, &mut self.paths)?;
         if let Some(note) = self.note.take() {
             directory.note(NOTE_OWED, None, note);
         }
@@ -1084,6 +1112,17 @@ pub type Lister<'a> = &'a (dyn Fn(&Path, usize) -> io::Result<DirEntries> + Sync
 pub type Walker<'a> =
     Box<dyn FnMut(&Path, usize) -> Box<dyn Iterator<Item = DirEntries> + 'a> + 'a>;
 
+/// Keep the saved listings in their existing buffer until every changed subtree has
+/// reported its links. Only the fresh listings need room of their own.
+enum Pending {
+    Saved(Arc<Path>, std::ops::Range<usize>),
+    Fresh(Box<DirEntries>),
+}
+
+/// A subtree can cover nearly the whole scan. Switch back to a streaming walk of the
+/// root if the extra listings for the catch-up would take more than this much room.
+const WALK_ROOM: usize = 64 << 20;
+
 /// The saved stream replayed with the changes applied: a walker like any other.
 pub struct CachedScan<'a> {
     saved: Saved,
@@ -1106,7 +1145,8 @@ pub struct CachedScan<'a> {
     linked: Linked,
     walker: Walker<'a>,
     walking: Option<Box<dyn Iterator<Item = DirEntries> + 'a>>,
-    pending: VecDeque<DirEntries>,
+    pending: VecDeque<Pending>,
+    room: usize,
     note: Option<String>,
     relisted: u64,
 }
@@ -1129,7 +1169,28 @@ impl<'a> CachedScan<'a> {
         let mut linked = Linked::default();
         let mut dropped = HashSet::new();
         let mut relisted = 0;
-        for (relative, listed) in relist_all(root, &changes.listed, list, threads) {
+        // The log can report changes inside a snapshot folder. Apply the same
+        // exclusion as the walk, starting below the scan root.
+        let snapshots = saved.header.key.snapshots;
+        let included = |path: &Path| {
+            snapshots
+                || path
+                    .iter()
+                    .all(|name| libduscape::nas::left_out(name, snapshots).is_none())
+        };
+        let listed: Vec<_> = changes
+            .listed
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| included(path))
+            .collect();
+        let walk_whole = changes
+            .walked
+            .iter()
+            .filter(|path| included(path))
+            .cloned()
+            .collect();
+        for (relative, listed) in relist_all(root, &listed, list, threads) {
             match listed {
                 Ok(listing) => {
                     relisted += 1;
@@ -1156,12 +1217,13 @@ impl<'a> CachedScan<'a> {
             skip: Vec::new(),
             root: root.to_path_buf(),
             fresh,
-            walk_whole: changes.walked.iter().cloned().collect(),
+            walk_whole,
             dropped,
             linked,
             walker: walk,
             walking: None,
             pending: VecDeque::new(),
+            room: WALK_ROOM,
             note: Some(note),
             relisted,
         }
@@ -1179,71 +1241,71 @@ impl<'a> CachedScan<'a> {
         &self.saved.header
     }
 
-    /// Take one saved directory forward: into `pending`, or a walk, or nothing.
-    fn advance(&mut self) -> bool {
-        let Some((parent, saved)) =
-            self.saved
-                .directory_at(&mut self.pos, &self.root, &mut self.paths)
-        else {
-            return false;
+    /// Take one record forward. A saved listing stays encoded until the walks have
+    /// finished since the last subtree may change a link in the first directory.
+    fn advance(&mut self) -> Option<()> {
+        let record = Saved::record_at(&self.saved.bytes, &mut self.pos)?;
+        let mut fields = Cursor {
+            bytes: record,
+            pos: 0,
         };
-        let under_skipped =
-            parent.is_some_and(|index| self.skip.get(index).copied().unwrap_or(false));
-        // With nothing named, nothing is looked up: the stream goes through as it is.
-        // A folder that could not be read then is asked for again now, whatever the log says:
-        // being allowed to read it (Full Disk Access given, `chmod` on a folder above) is no
-        // change to the folder, and replayed it stayed empty for as long as it was unchanged.
-        let unread = saved.failed > 0 && saved.is_empty() && saved.unlisted.is_zero();
-        let untouched = !unread
-            && self.dropped.is_empty()
-            && self.walk_whole.is_empty()
-            && self.fresh.is_empty();
-        if under_skipped || (untouched && self.note.is_none()) {
-            self.skip.push(under_skipped);
-            if !under_skipped {
-                self.pending.push_back(saved);
-            }
-            return true;
+        let (parent, path) = decode_path(&mut fields, &self.root, &mut self.paths)?;
+        let unread = self.saved.unread.front() == Some(&self.pos);
+        if unread {
+            self.saved.unread.pop_front();
         }
-        let relative = saved
-            .path
-            .strip_prefix(&self.root)
-            .map_or_else(|_| PathBuf::new(), Path::to_path_buf);
-        if self.dropped.contains(&relative) {
-            self.skip.push(true);
-            return true;
+        let skipped = parent.is_some_and(|index| self.skip[index]);
+        self.skip.push(skipped);
+        if skipped {
+            return Some(());
         }
-        self.skip.push(false);
+
+        let start = self.pos - record.len() + fields.pos;
+        if !unread && self.dropped.is_empty() && self.walk_whole.is_empty() && self.fresh.is_empty()
+        {
+            self.pending
+                .push_back(Pending::Saved(path, start..self.pos));
+            return Some(());
+        }
+
+        let relative = path.strip_prefix(&self.root).ok()?;
+        if self.dropped.contains(relative) {
+            *self.skip.last_mut()? = true;
+            return Some(());
+        }
         let depth = relative.components().count();
-        if self.walk_whole.contains(&relative) || (unread && !self.fresh.contains_key(&relative)) {
-            if let Some(flag) = self.skip.last_mut() {
-                *flag = true;
-            }
-            let path = join_relative(&self.root, &relative);
-            self.walking = Some((self.walker)(&path, depth));
-            return true;
+        let fresh = self.fresh.remove(relative);
+        // A saved folder that was unreadable may now be readable without a log event.
+        if self.walk_whole.remove(relative) || (unread && fresh.is_none()) {
+            *self.skip.last_mut()? = true;
+            return self.queue_walk(&path, depth);
         }
-        let (mut directory, new) = match self.fresh.remove(&relative) {
-            Some(fresh) => {
-                let new = self.reconcile(&relative, &saved, &fresh);
-                (fresh, new)
+        if let Some(fresh) = fresh {
+            let saved = decode_listing(Arc::clone(&path), fields)?;
+            let new = self.reconcile(relative, &saved, &fresh);
+            self.pending.push_back(Pending::Fresh(Box::new(fresh)));
+            for sub in new {
+                self.queue_walk(&self.root.join(sub), depth + 1)?;
             }
-            None => (self.linked.patch(saved), Vec::new()),
-        };
-        if let Some(note) = self.note.take() {
-            directory.note(NOTE_CAUGHT_UP, None, note);
+        } else {
+            self.pending
+                .push_back(Pending::Saved(path, start..self.pos));
         }
-        // The directory first, then the subtrees new under it: parent before child.
-        self.pending.push_back(directory);
-        for sub in new {
-            let path = join_relative(&self.root, &sub);
-            let walk = (self.walker)(&path, depth + 1);
-            for directory in walk {
-                self.linked.note(&directory);
-                self.pending.push_back(directory);
-            }
+        Some(())
+    }
+
+    /// Read each changed subtree once, keeping its place after its parent.
+    fn queue_walk(&mut self, path: &Path, depth: usize) -> Option<()> {
+        for listing in (self.walker)(path, depth) {
+            let cost = size_of::<DirEntries>()
+                + listing.path.as_os_str().len()
+                + size_of_val(listing.entries())
+                + listing.entries().last().map_or(0, |e| e.name_range().end);
+            self.room = self.room.checked_sub(cost)?;
+            self.linked.note(&listing);
+            self.pending.push_back(Pending::Fresh(Box::new(listing)));
         }
-        true
+        Some(())
     }
 
     /// A directory listed afresh against its saved listing: subfolders gone are dropped with
@@ -1268,6 +1330,11 @@ impl<'a> CachedScan<'a> {
             .extend(before.difference(&now).map(|(name, _)| relative.join(name)));
         let mut new: Vec<PathBuf> = now
             .difference(&before)
+            // An excluded folder remains an entry of the listing. Starting a new walk
+            // there would treat it as an explicitly requested scan root.
+            .filter(|(name, _)| {
+                libduscape::nas::left_out(name, self.saved.header.key.snapshots).is_none()
+            })
             .map(|(name, _)| relative.join(name))
             .collect();
         // A new subfolder that the log also says to walk whole is walked once, here.
@@ -1284,7 +1351,7 @@ impl<'a> CachedScan<'a> {
 /// in no particular order, each with the path it was asked for.
 fn relist_all(
     root: &Path,
-    relatives: &[PathBuf],
+    relatives: &[&Path],
     list: Lister<'_>,
     threads: usize,
 ) -> Vec<(PathBuf, io::Result<DirEntries>)> {
@@ -1296,12 +1363,12 @@ fn relist_all(
                 let mut mine = Vec::new();
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(relative) = relatives.get(index) else {
+                    let Some(&relative) = relatives.get(index) else {
                         break;
                     };
                     let depth = relative.components().count();
                     mine.push((
-                        relative.clone(),
+                        relative.to_path_buf(),
                         list(&join_relative(root, relative), depth),
                     ));
                 }
@@ -1379,23 +1446,46 @@ fn device_of(path: &Path) -> u64 {
 impl Iterator for CachedScan<'_> {
     type Item = DirEntries;
     fn next(&mut self) -> Option<DirEntries> {
-        loop {
-            if let Some(walking) = self.walking.as_mut() {
-                match walking.next() {
-                    Some(directory) => {
-                        self.linked.note(&directory);
-                        return Some(directory);
-                    }
-                    None => self.walking = None,
-                }
-            }
-            if let Some(directory) = self.pending.pop_front() {
-                return Some(directory);
-            }
-            if !self.advance() {
-                return None;
+        if let Some(walking) = self.walking.as_mut() {
+            return walking.next();
+        }
+        // Read ahead only while there can still be a subtree to walk. With no changes
+        // each call decodes just the next saved directory.
+        while self.saved.bytes.get(self.pos) == Some(&DIRECTORY)
+            && (self.pending.is_empty()
+                || !self.walk_whole.is_empty()
+                || !self.fresh.is_empty()
+                || !self.saved.unread.is_empty())
+        {
+            if self.advance().is_none() {
+                // No directory has gone out while the walks were outstanding. Start a
+                // streaming scan instead of keeping an arbitrarily large subtree.
+                self.note.take()?;
+                self.pending = VecDeque::new();
+                self.saved.bytes = Vec::new();
+                self.paths = Vec::new();
+                self.fresh = HashMap::new();
+                self.linked = Linked::default();
+                let mut walk = (self.walker)(&self.root, 0);
+                let first = walk.next();
+                self.walking = Some(walk);
+                return first;
             }
         }
+        let mut directory = match self.pending.pop_front()? {
+            Pending::Fresh(listing) => *listing,
+            Pending::Saved(path, range) => {
+                let fields = Cursor {
+                    bytes: &self.saved.bytes[range],
+                    pos: 0,
+                };
+                self.linked.patch(decode_listing(path, fields)?)
+            }
+        };
+        if let Some(note) = self.note.take() {
+            directory.note(NOTE_CAUGHT_UP, None, note);
+        }
+        Some(directory)
     }
 }
 

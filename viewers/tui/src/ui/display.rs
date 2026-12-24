@@ -13,7 +13,7 @@ use crate::config::Keybinds;
 use crate::preview::Preview;
 use crate::state::UiEffects;
 use crate::ui::grid::RectangleGrid;
-use crate::ui::modals::{ConfirmBox, ErrorBox, MessageBox, WarningBox};
+use crate::ui::modals::{ConfirmBox, ErrorBox, MessageBox, PreparingBox, WarningBox};
 use crate::ui::side_panel::{
     DEFAULT_CELL_PIXELS, FolderDetails, PreviewPanel, ScreenAreas, SidePanel, screen_areas,
 };
@@ -72,14 +72,14 @@ impl Chrome {
         Self {
             scanning: matches!(
                 ui_mode,
-                UiMode::Loading | UiMode::WarningMessage(_) | UiMode::Exiting { app_loaded: false }
+                UiMode::Loading | UiMode::WarningMessage | UiMode::Exiting { app_loaded: false }
             ),
             flashes_space: matches!(
                 ui_mode,
                 UiMode::Normal | UiMode::ErrorMessage(_) | UiMode::Exiting { app_loaded: true }
             ),
             flashes_clipboard: matches!(ui_mode, UiMode::Loading | UiMode::Normal),
-            shows_zoom: !matches!(ui_mode, UiMode::WarningMessage(_)),
+            shows_zoom: !matches!(ui_mode, UiMode::WarningMessage),
         }
     }
 }
@@ -327,6 +327,7 @@ where
                 f.render_widget(bottom, areas.bottom);
                 // The modal over it all, where the mode has one.
                 match ui_mode {
+                    UiMode::PreparingDelete(_) => f.render_widget(PreparingBox, full_screen),
                     UiMode::DeleteFiles(files) => f.render_widget(
                         MessageBox::new(files, ui_effects.deletion_in_progress),
                         full_screen,
@@ -335,7 +336,7 @@ where
                         f.render_widget(ErrorBox::new(message), full_screen);
                     }
                     UiMode::Exiting { .. } => f.render_widget(ConfirmBox::new(), full_screen),
-                    UiMode::WarningMessage(_) => f.render_widget(WarningBox::new(), full_screen),
+                    UiMode::WarningMessage => f.render_widget(WarningBox::new(), full_screen),
                     UiMode::Loading | UiMode::Normal | UiMode::ScreenTooSmall => {}
                 }
             })

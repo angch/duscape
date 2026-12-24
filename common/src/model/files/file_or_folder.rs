@@ -187,6 +187,9 @@ pub struct Folder {
     /// resolved to it, or [`DirRef::NONE`] until then. Links found in it are charged under this
     /// id, so a folder never has to be named to the ledger by path.
     pub dir: DirRef,
+    /// Shared blocks or read failures anywhere below this folder. Neither the shared-block
+    /// ledger nor the bounded issue report can be split apart to replace just this subtree.
+    pub(super) needs_recount: bool,
 }
 impl Default for Folder {
     fn default() -> Self {
@@ -196,6 +199,7 @@ impl Default for Folder {
             num_descendants: 0,
             unlisted: crate::scan::Unlisted::ZERO,
             dir: DirRef::NONE,
+            needs_recount: false,
         }
     }
 }
@@ -329,14 +333,27 @@ impl Folder {
         size_at_depth: &[Sizes],
         contained_count: u64,
     ) -> &mut Self {
+        self.descend_listing(positions, size_at_depth, contained_count, false)
+    }
+
+    /// Mark ancestors in the same pass as charging a listing with shared blocks or errors.
+    pub(super) fn descend_listing(
+        &mut self,
+        positions: &[usize],
+        size_at_depth: &[Sizes],
+        contained_count: u64,
+        needs_recount: bool,
+    ) -> &mut Self {
         let size_at = |depth: usize| size_at_depth.get(depth).copied().unwrap_or(Sizes::ZERO);
         let mut folder = self;
         folder.sizes += size_at(0);
         folder.num_descendants += contained_count;
+        folder.needs_recount |= needs_recount;
         for (depth, &position) in positions.iter().enumerate() {
             folder = folder.contents.folder_at_mut(position);
             folder.sizes += size_at(depth + 1);
             folder.num_descendants += contained_count;
+            folder.needs_recount |= needs_recount;
         }
         folder
     }
@@ -430,6 +447,7 @@ impl Folder {
         remap: &mut [DirRef],
     ) {
         self.sizes += other.sizes;
+        self.needs_recount |= other.needs_recount;
         self.num_descendants += other.num_descendants;
         self.unlisted.size += other.unlisted.size;
         self.unlisted.apparent += other.unlisted.apparent;

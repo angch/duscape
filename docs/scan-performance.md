@@ -347,8 +347,9 @@ holds — but they will not reconcile by addition wherever hard links are involv
 **Deleting one link frees nothing.** Space comes back only when the last link goes. duscape
 subtracts the file's full size from its ancestors on delete, so after removing one of several
 links the "space freed" figure and the folder sizes are optimistic until the last one is gone. The
-subtraction saturates at zero so the tree cannot go negative, and a rescan always restores the
-truth.
+subtraction saturates at zero so the tree cannot go negative. A whole rescan rebuilds the
+ledger and folder totals. A folder rescan also does this when the previous or new listing
+contains shared blocks.
 
 **Identity is the inode number plus the size.** Inode numbers are unique only within a filesystem,
 and a scan of `/` on macOS spans a volume group whose volumes number their inodes independently.

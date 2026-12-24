@@ -312,6 +312,9 @@ impl FileTree {
                 &mut positions,
             );
             self.positions = positions;
+            // The first sighting matters too. A later sighting in a sibling can share it.
+            self.base_folder
+                .change_along(&names, |folder| folder.needs_recount = true);
             for found in present {
                 let disk = u64::try_from(found.sizes.disk).unwrap_or(u64::MAX);
                 if let Some(charged) =
@@ -357,6 +360,11 @@ impl FileTree {
     }
     pub fn item_in_current_folder(&self, item_name: &OsStr) -> Option<&FileOrFolder> {
         self.get_current_folder().contents.get(item_name)
+    }
+    /// Whether an entry at this path from the scan root remains in the tree.
+    #[must_use]
+    pub fn contains_path(&self, relative: &[OsString]) -> bool {
+        self.base_folder.path(relative).is_some()
     }
     pub fn enter_folder(&mut self, folder_name: &OsStr) {
         self.current_folder_names.push(folder_name.to_os_string());
@@ -456,6 +464,16 @@ impl FileTree {
         self.shown = other.shown;
     }
 
+    /// A partial rescan cannot replace shared-block charges or subtract a subtree's failures
+    /// from the bounded report. Check both the old subtree and its proposed replacement.
+    #[must_use]
+    pub fn needs_recount(&self, relative: &[OsString]) -> bool {
+        self.base_folder
+            .folder_at(relative)
+            .is_some_and(|folder| folder.needs_recount)
+            || (relative.is_empty() && self.failed_to_read != 0)
+    }
+
     /// Put a fresh scan of the folder at `relative` — its path from the scan root — in place of
     /// what the tree held for it, and correct every ancestor's size and count by the difference.
     /// Returns what the tree held there, for the caller to dispose of — dropping a large folder
@@ -465,9 +483,8 @@ impl FileTree {
     /// An empty `relative` is the whole tree: `rescanned` takes this one's place, keeping where
     /// the user is (when that folder still exists) and what they freed.
     ///
-    /// Shared blocks are reconciled only within `rescanned`: a file hard-linked both inside and
-    /// outside the folder was charged once to the common ancestors before, and after a graft is
-    /// charged to them through both, until the whole tree is scanned again.
+    /// For disk folders check [`Self::needs_recount`] first. Only a complete tree carries a
+    /// fresh ledger and issue report. A synthetic snapshot tree has its own accounting.
     ///
     /// Where the user is navigated to may no longer exist; see [`Self::current_folder_exists`].
     pub fn graft(&mut self, relative: &[OsString], rescanned: Self) -> Option<Folder> {
@@ -482,11 +499,11 @@ impl FileTree {
             archives: new_archives,
             ..
         } = rescanned;
+        let old = self.base_folder.folder_at(relative)?;
         let under: PathBuf = relative.iter().collect();
         self.archives.retain(|archive| !archive.starts_with(&under));
         self.archives
             .extend(new_archives.into_iter().map(|archive| under.join(archive)));
-        let old = self.base_folder.folder_at(relative)?;
         let (old_size, old_descendants) = (old.sizes, old.num_descendants);
         let (new_size, new_descendants) = (new_folder.sizes, new_folder.num_descendants);
         let ledger = &mut self.hard_links;
@@ -515,7 +532,14 @@ impl FileTree {
     /// Take the entry at `relative` out of the tree, as a delete would, when it has gone from
     /// disk. Returns whether there was one to take out.
     pub fn remove_path(&mut self, relative: &[OsString]) -> bool {
-        self.base_folder.delete_path(relative).is_some()
+        if self.base_folder.delete_path(relative).is_none() {
+            return false;
+        }
+        if !self.archives.is_empty() {
+            let removed: PathBuf = relative.iter().collect();
+            self.archives.retain(|path| !path.starts_with(&removed));
+        }
+        true
     }
 
     /// The archive file at `relative` (from the root) as a folder of its entries, `members`
@@ -633,6 +657,7 @@ impl FileTree {
     /// Resolving `dir_path` is O(depth), and doing it once for the whole directory rather than
     /// once per entry is what keeps tree building off the critical path of a fast walk.
     pub fn add_dir_entries(&mut self, mut directory: DirEntries) {
+        let failed = directory.failed != 0;
         self.issues.merge(directory.take_issues());
         let unlisted = directory.unlisted;
         let (dir_path, names, entries) = directory.into_parts();
@@ -641,7 +666,7 @@ impl FileTree {
         let Some(relative) = self.relative_to_root(&dir_path) else {
             return;
         };
-        self.add_relative_dir_entries(relative, names, entries, unlisted);
+        self.add_relative_dir_entries(relative, names, entries, unlisted, failed);
     }
 
     /// Put the files of the folder at `dir_path` (absolute, under the root) that a saved scan
@@ -677,7 +702,13 @@ impl FileTree {
             folder.num_descendants = folder.num_descendants.saturating_sub(unlisted.count);
         });
         let (_, names_buffer, entries) = missing.into_parts();
-        self.add_relative_dir_entries(relative, names_buffer, entries, crate::scan::Unlisted::ZERO);
+        self.add_relative_dir_entries(
+            relative,
+            names_buffer,
+            entries,
+            crate::scan::Unlisted::ZERO,
+            false,
+        );
         true
     }
 
@@ -711,7 +742,7 @@ impl FileTree {
         let mut single = DirEntries::new(Arc::from(parent));
         single.push(name, meta);
         let (_, names, entries) = single.into_parts();
-        self.add_relative_dir_entries(parent, names, entries, crate::scan::Unlisted::ZERO);
+        self.add_relative_dir_entries(parent, names, entries, crate::scan::Unlisted::ZERO, false);
     }
     /// Add one directory's entries, given that directory's path relative to the scan root.
     ///
@@ -724,6 +755,7 @@ impl FileTree {
         names: Vec<u8>,
         entries: Vec<NamedEntry>,
         unlisted: crate::scan::Unlisted,
+        failed: bool,
     ) {
         let depth = relative_dir.components().count();
         let Self {
@@ -807,7 +839,8 @@ impl FileTree {
         let ledgered = started.map(|_| Instant::now());
 
         let count = entries.len() as u64 + unlisted.count;
-        let folder = base_folder.descend(positions, size_at_depth, count);
+        let folder =
+            base_folder.descend_listing(positions, size_at_depth, count, failed || sightings != 0);
         folder.unlisted.size += unlisted.size;
         folder.unlisted.apparent += unlisted.apparent;
         folder.unlisted.count += unlisted.count;

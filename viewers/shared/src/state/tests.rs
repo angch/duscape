@@ -457,6 +457,86 @@ fn delete_now(viewer: &mut Viewer, files: Vec<FileToDelete>) -> Option<Failure> 
 }
 
 #[test]
+fn preparation_runs_off_the_window_thread_and_cancel_beats_a_queued_reply() {
+    let dir = on_disk("prepare_cancel");
+    let (mut viewer, _) = viewer_on(&dir);
+    viewer.mark_all();
+    let (send, receive) = mpsc::channel();
+    let window = ::std::thread::current().id();
+    assert!(
+        viewer
+            .prepare_delete(move |reply| {
+                send.send((::std::thread::current().id(), reply)).unwrap();
+            })
+            .unwrap()
+    );
+    assert!(
+        !viewer
+            .prepare_delete(|_| panic!("already checking"))
+            .unwrap()
+    );
+    let (worker, reply) = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_ne!(worker, window);
+    let checking = viewer.deleting().unwrap();
+    assert!(checking.words().0.contains("Checking"));
+    assert_eq!(checking.progress(), (4, 4));
+    viewer.cancel_delete();
+    assert!(viewer.prepared(reply).is_none());
+    assert!(viewer.deleting().is_none());
+    assert!(dir.join("medium.txt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preparation_keeps_confirmed_identities_and_ignores_an_old_scans_reply() {
+    let dir = on_disk("prepare_selection");
+    let (mut viewer, _) = viewer_on(&dir);
+    let (x, y) = row_center(&viewer, "medium.txt");
+    viewer.click(x, y, Mods::default());
+    let ask = |viewer: &mut Viewer| {
+        let (send, receive) = mpsc::channel();
+        assert!(
+            viewer
+                .prepare_delete(move |reply| send.send(reply).unwrap())
+                .unwrap()
+        );
+        receive.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    let old = ask(&mut viewer);
+    viewer.start_over(&dir);
+    viewer.finish_scan(scan_into_tree(&dir, options()).0);
+    let (x, y) = row_center(&viewer, "medium.txt");
+    viewer.click(x, y, Mods::default());
+    let current = ask(&mut viewer);
+    assert!(viewer.prepared(old).is_none());
+    let files = viewer.prepared(current).unwrap().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(matches!(files[0].identity, Some(Ok(_))));
+    let file = dir.join("medium.txt");
+    fs::rename(&file, dir.join("original")).unwrap();
+    fs::write(&file, b"replacement").unwrap();
+    assert!(delete_now(&mut viewer, files).is_some());
+    assert_eq!(fs::read(&file).unwrap(), b"replacement");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_refused_second_entry_names_that_entry_and_leaves_the_first_alone() {
+    let dir = on_disk("refused_selection");
+    let (mut viewer, _) = viewer_on(&dir);
+    let (x, y) = row_center(&viewer, "medium.txt");
+    viewer.click(x, y, Mods::default());
+    let mut files = viewer.targets();
+    let mut second = files[0].clone();
+    second.path_to_file = vec!["..".into(), "other.txt".into()];
+    files.push(second);
+    let failure = delete_now(&mut viewer, files).unwrap();
+    assert!(failure.title.contains("other.txt"));
+    assert!(dir.join("medium.txt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn deleting_removes_from_disk_going_on_past_a_failure() {
     let dir = on_disk("delete");
     let (mut viewer, _) = viewer_on(&dir);
@@ -542,6 +622,59 @@ fn a_cancelled_delete_reports_nothing_and_keeps_what_it_did_not_remove() {
     assert!(viewer.deleting().is_none());
     assert_eq!(names(&viewer).len(), count, "all still there");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn archives_revealed_by_keyboard_scrolling_and_opening_rows_are_read() {
+    let dir = on_disk("archive-list");
+    let zip = libduscape::archive::stored_zip(&[("entry.txt", b"contents")]);
+    fs::write(dir.join("app.zip"), &zip).unwrap();
+    fs::write(dir.join("big").join("inside.zip"), &zip).unwrap();
+    let (mut tree, _) = scan_into_tree(&dir, options());
+    // Make both ZIPs too small for a tile, and the list longer than the window.
+    for n in 0..100 {
+        tree.add_entry(meta(2_000_000, false), &dir.join(format!("{n}.dat")));
+    }
+    let mut viewer = Viewer::new(&dir, SizeKind::Apparent, 1);
+    viewer.set_tree_view(true);
+    viewer.resize(1200.0, 800.0);
+    let (sender, answers) = mpsc::channel();
+    viewer.enable_rescans(Rescanner::new(
+        options(),
+        Arc::new(AtomicBool::new(true)),
+        move |id, outcome| {
+            let _ = sender.send((id, outcome));
+        },
+    ));
+    viewer.finish_scan(tree);
+    let receive = |viewer: &mut Viewer, name: &str| {
+        let (id, outcome) = answers
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the newly visible archive was requested");
+        viewer.rescan_done(id, outcome);
+        assert!(
+            viewer
+                .rows()
+                .iter()
+                .any(|row| row.entry.name == name && row.entry.file_type == FileType::Folder)
+        );
+    };
+    assert_eq!(viewer.list_top, 0);
+    viewer.jump(Jump::End, false);
+    assert!(viewer.list_top > 0);
+    receive(&mut viewer, "app.zip");
+
+    let top = viewer.list_top;
+    let big = viewer
+        .rows()
+        .iter()
+        .position(|row| row.entry.name == "big")
+        .unwrap();
+    viewer.toggle_row(big);
+    assert_eq!(viewer.list_top, top, "opening the row did not scroll");
+    receive(&mut viewer, "inside.zip");
+    viewer.cancel_rescans();
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2141,6 +2274,23 @@ mod carried_over {
         viewer.removed(&targets, true);
         assert!(viewer.board.tiles.is_empty() && viewer.rows.is_empty());
         assert_eq!(viewer.board.zoom_level, 0);
+    }
+
+    #[test]
+    fn a_rescan_clears_the_previous_files_preview_when_a_folder_takes_its_place() {
+        let dir = on_disk("rescan_folder_preview");
+        let (mut viewer, rescans) = with_rescans(&dir);
+        viewer.reveal(vec!["medium.txt".into()], true);
+        let (generation, _) = viewer.wanted_preview().unwrap();
+        assert!(viewer.preview_ready(generation, Preview::Text(vec!["old contents".into()])));
+
+        fs::remove_file(dir.join("medium.txt")).unwrap();
+        rescan_all(&mut viewer, &rescans);
+        assert_eq!(selected(&viewer).as_deref(), Some("big"));
+        assert_eq!(viewer.wanted_preview(), None);
+        assert_eq!(viewer.preview, Preview::None);
+        assert!(!viewer.preview_ready(generation, Preview::Info("late".into())));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

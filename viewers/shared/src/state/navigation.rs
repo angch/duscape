@@ -96,24 +96,27 @@ impl Viewer {
         self.before_zoom();
         let started = Instant::now();
         self.board.zoom_in(self.tree.get_current_folder());
-        self.rebuild_nested(started);
-        self.sync_board();
+        self.after_zoom(started);
     }
 
     pub fn zoom_out(&mut self) {
         self.before_zoom();
         let started = Instant::now();
         self.board.zoom_out(self.tree.get_current_folder());
-        self.rebuild_nested(started);
-        self.sync_board();
+        self.after_zoom(started);
     }
 
     pub fn reset_zoom(&mut self) {
         self.before_zoom();
         let started = Instant::now();
         self.board.reset_zoom(self.tree.get_current_folder());
+        self.after_zoom(started);
+    }
+
+    fn after_zoom(&mut self, started: Instant) {
         self.rebuild_nested(started);
         self.sync_board();
+        self.want_visible_archives();
     }
 
     /// Switch between sizes on disk and apparent sizes. The tree holds both: nothing is scanned.

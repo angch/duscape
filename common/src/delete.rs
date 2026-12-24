@@ -13,6 +13,21 @@ use ::std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::FileToDelete;
 use crate::metafiles::is_metafile_path;
 
+/// Check the selection and capture the identities that the confirmation will cover.
+/// Both operations may wait for disk. Run on a worker and discard a cancelled batch.
+pub fn prepare(files: &mut [FileToDelete], cancelled: impl Fn() -> bool) -> Result<bool, String> {
+    for file in files {
+        if cancelled() {
+            return Ok(false);
+        }
+        if let Some(why) = refused(std::slice::from_ref(file)) {
+            return Err(why);
+        }
+        file.capture_identity();
+    }
+    Ok(!cancelled())
+}
+
 /// Why `files` must not be deleted, if one of them must not, naming the first such: one whose
 /// path is not one of plain names below the scan's folder, an NTFS metadata file the Windows
 /// walker added at a volume's root, or anything in a volume's local snapshots

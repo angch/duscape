@@ -379,6 +379,9 @@ impl Viewer {
 
     /// Stop the scan and every rescan, as the window closes.
     pub fn stop_scan(&self) {
+        if let Some(check) = self.deleting().filter(|active| active.preparing) {
+            check.cancel();
+        }
         self.running.store(false, Ordering::Release);
     }
 
@@ -392,6 +395,7 @@ impl Viewer {
         }
         self.rebuild_nested(Instant::now());
         self.sync_board();
+        self.want_visible_archives();
     }
 
     /// Allow rescans, which `rescanner` runs.

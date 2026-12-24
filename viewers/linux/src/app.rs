@@ -37,6 +37,7 @@ pub enum Msg {
     /// From the scan of this number, or a rescan of what it found.
     Scan(u64, Report),
     Preview(u64, Preview, Option<Rgba>),
+    Prepared(bool, deleting::Prepared),
     /// A delete has ended: the scan it was started under, the delete's id, how each entry went.
     Deleted(u64, u64, Vec<Ended>),
     /// Time to draw again: a status message has run its course.
@@ -436,6 +437,22 @@ impl App {
                     self.dirty = true;
                 }
             }
+            Msg::Prepared(permanently, reply) => {
+                self.dirty = true;
+                if let Some(result) = self.viewer.prepared(reply) {
+                    self.dialog = match result {
+                        Ok(files) => Dialog::Confirm {
+                            question: deleting::confirmation(&files, permanently),
+                            files,
+                            permanently,
+                        },
+                        Err(detail) => Dialog::Notice {
+                            title: "This cannot be deleted".to_string(),
+                            detail,
+                        },
+                    };
+                }
+            }
             Msg::Deleted(scan_id, id, ended) => {
                 if scan_id != self.viewer.scan_id {
                     return;
@@ -818,18 +835,15 @@ impl App {
     /// Ask before moving the targets to the Trash, or deleting them for good.
     fn remove(&mut self, permanently: bool) {
         self.dirty = true;
-        self.dialog = match self.viewer.removable() {
-            Ok(files) if files.is_empty() => return,
-            Ok(files) => Dialog::Confirm {
-                question: deleting::confirmation(&files, permanently),
-                files,
-                permanently,
-            },
-            Err(detail) => Dialog::Notice {
-                title: "This cannot be deleted".to_string(),
+        let tx = self.tx.clone();
+        if let Err(detail) = self.viewer.prepare_delete(move |reply| {
+            let _ = tx.send(Msg::Prepared(permanently, reply));
+        }) {
+            self.dialog = Dialog::Notice {
+                title: "Could not check the selection".to_string(),
                 detail,
-            },
-        };
+            };
+        }
     }
 
     /// The dialog was answered.

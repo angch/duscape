@@ -19,7 +19,9 @@ Two things follow that are worth knowing:
   the tiles inside it — each file tile shows that file's own size, while the folder shows the space
   it holds.
 - **Deleting one link frees nothing** until the last link is gone, so the "space freed" figure is
-  optimistic in that case. A rescan restores the true picture.
+  optimistic in that case. A whole rescan restores the folder totals. Rescanning a folder
+  that contained shared blocks, or where the walk discovers them, automatically recounts
+  from the scan root so links in sibling folders are charged correctly.
 
 `scan-performance.md` covers the details and the reasoning.
 

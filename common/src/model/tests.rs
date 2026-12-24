@@ -1266,6 +1266,23 @@ fn a_grafted_folder_brings_its_archives() {
     );
 }
 
+#[test]
+fn a_removed_folder_cannot_leave_pending_archives_or_bring_them_back() {
+    let root = PathBuf::from("/nonexistent/archive_pending");
+    let mut tree = FileTree::new(Folder::new(&root), root.clone());
+    let file = crate::scan::EntryMeta::default();
+    let sub = root.join("a");
+    tree.add_entry(file, &sub.join("old.zip"));
+    tree.add_entry(file, &root.join("kept.zip"));
+    let path = [OsString::from("a")];
+    assert!(tree.remove_path(&path));
+    assert_eq!(tree.archives, [PathBuf::from("kept.zip")]);
+    let mut late = FileTree::new(Folder::new(&sub), sub.clone());
+    late.add_entry(file, &sub.join("new.zip"));
+    assert!(tree.graft(&path, late).is_none());
+    assert_eq!(tree.archives, [PathBuf::from("kept.zip")]);
+}
+
 /// A zip that names `a` a file and also holds `a/b`, in either order, or names an entry twice,
 /// is shown, not the end of the program: the first of a name kept, a file where a folder is
 /// left out, and the counts those of what is shown.

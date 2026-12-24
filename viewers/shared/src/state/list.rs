@@ -23,6 +23,7 @@ impl Viewer {
         }
         if opened {
             self.rebuild_rows();
+            self.want_visible_archives();
         }
     }
 
@@ -132,6 +133,8 @@ impl Viewer {
         self.expansion.toggle(&path);
         self.rebuild_rows();
         self.select_row(path, true);
+        // A different set of rows can be visible even when the top stays put.
+        self.want_visible_archives();
     }
 
     pub(super) fn clamp_list_top(&mut self) {
@@ -141,6 +144,7 @@ impl Viewer {
     }
 
     pub(super) fn scroll_to_selected(&mut self) {
+        let before = self.list_top;
         if let Some(index) = self.cursor_row() {
             let rows = self.layout.list_rows().max(1);
             if index < self.list_top {
@@ -150,6 +154,9 @@ impl Viewer {
             }
         }
         self.clamp_list_top();
+        if before != self.list_top {
+            self.want_visible_archives();
+        }
     }
 
     /// Scroll the list by `rows`, without moving what is in hand.

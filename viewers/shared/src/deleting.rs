@@ -134,6 +134,14 @@ struct Shared {
     on: AtomicUsize,
 }
 
+/// Worker reply for one selection. The viewer checks its generation and cancellation
+/// before showing the question, even if Cancel arrived after the worker finished.
+pub struct Prepared {
+    pub(crate) id: u64,
+    pub(crate) scan_id: u64,
+    pub(crate) result: Result<Vec<FileToDelete>, String>,
+}
+
 /// A delete under way.
 pub struct Deletion {
     /// Which delete this is, so a report from one that was replaced is known.
@@ -141,6 +149,7 @@ pub struct Deletion {
     pub files: Vec<FileToDelete>,
     /// Whether the space comes back (deleted for good) or only moves (to a Trash).
     pub freed: bool,
+    pub(crate) preparing: bool,
     started: Instant,
     shared: Arc<Shared>,
     /// The entries in all, as the tree counted them.
@@ -148,6 +157,49 @@ pub struct Deletion {
 }
 
 impl Deletion {
+    /// Use the usual cancellable progress box while checking a selection. The worker
+    /// owns the targets until it sends them back. Nothing is removed in this phase.
+    pub(crate) fn prepare(
+        id: u64,
+        scan_id: u64,
+        mut files: Vec<FileToDelete>,
+        done: impl FnOnce(Prepared) + Send + 'static,
+    ) -> ::std::io::Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let theirs = Arc::clone(&shared);
+        let total = files.len() as u64;
+        ::std::thread::Builder::new()
+            .name("prepare_delete".into())
+            .spawn(move || {
+                let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                    for file in &mut files {
+                        if !libduscape::delete::prepare(::std::slice::from_mut(file), || {
+                            theirs.tally.stopped()
+                        })? {
+                            return Ok(Vec::new());
+                        }
+                        theirs.tally.add(1);
+                    }
+                    Ok(files)
+                }))
+                .unwrap_or_else(|_| Err("Could not check the selection".into()));
+                done(Prepared {
+                    id,
+                    scan_id,
+                    result,
+                });
+            })?;
+        Ok(Self {
+            id,
+            files: Vec::new(),
+            freed: false,
+            preparing: true,
+            started: Instant::now(),
+            shared,
+            total,
+        })
+    }
+
     /// Start removing `files` with `remove` on a thread of its own; `done` is called there with
     /// the id and how each went, in order, once all are done or Cancel has stopped it. An error
     /// if no thread could be started, when nothing has been touched.
@@ -165,6 +217,28 @@ impl Deletion {
         ::std::thread::Builder::new()
             .name("deleter".to_string())
             .spawn(move || {
+                // Recheck the whole selection before touching any entry. Looking up
+                // archive members or snapshots can itself wait for disk.
+                for (index, file) in work.iter().enumerate() {
+                    if theirs.tally.stopped() {
+                        break;
+                    }
+                    if let Some(why) = libduscape::delete::refused(::std::slice::from_ref(file)) {
+                        let mut ended = vec![
+                            Ended::Failed {
+                                error: None,
+                                partly: false
+                            };
+                            work.len()
+                        ];
+                        ended[index] = Ended::Failed {
+                            error: Some(why),
+                            partly: false,
+                        };
+                        done(id, ended);
+                        return;
+                    }
+                }
                 let ended = work
                     .iter()
                     .enumerate()
@@ -203,6 +277,7 @@ impl Deletion {
             id,
             files,
             freed,
+            preparing: false,
             started: Instant::now(),
             shared,
             total,
@@ -253,6 +328,23 @@ impl Deletion {
     /// The box's words: its title, the name of the entry being removed, and the count.
     #[must_use]
     pub fn words(&self) -> (String, String, String) {
+        if self.preparing {
+            let (checked, total) = self.progress();
+            let title = if self.cancelling() {
+                "Stopping…"
+            } else {
+                "Checking selection…"
+            };
+            return (
+                title.into(),
+                String::new(),
+                format!(
+                    "{} of {} checked",
+                    DisplayCount(checked),
+                    DisplayCount(total)
+                ),
+            );
+        }
         let verb = if self.freed { "Deleting" } else { "Moving" };
         let title = if self.cancelling() {
             "Stopping…".to_string()

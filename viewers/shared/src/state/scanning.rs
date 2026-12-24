@@ -46,6 +46,7 @@ impl Viewer {
         self.scan_took = Some(self.scan_started.elapsed());
         self.last_read = None;
         self.follow_tree(&was);
+        self.invalidate_preview();
         self.refresh_steady();
         if self.selected.is_none() {
             self.select_first();
@@ -161,10 +162,12 @@ impl Viewer {
             return;
         }
         if finished.changed {
+            if self.deleting().is_some_and(|pending| pending.preparing) {
+                self.cancel_delete();
+            }
             self.follow_tree(&navigated_to);
             self.leave_vanished_folders();
-            // The file in hand may have changed on disk too.
-            self.preview_for = None;
+            self.invalidate_preview();
             self.refresh_steady();
             if self.selected.is_none() {
                 self.select_first();
@@ -176,6 +179,14 @@ impl Viewer {
     }
 
     // ---------------------------------------------------------------- preview
+
+    /// A scan can change a file in place or leave a folder in hand. In the latter case
+    /// there will be no new request to clear the old preview and reject its late reply.
+    fn invalidate_preview(&mut self) {
+        self.preview_for = None;
+        self.preview_generation += 1;
+        self.preview = Preview::None;
+    }
 
     /// A new preview request, when the file in hand is not the one last asked about. A folder, or
     /// nothing, clears the preview.
@@ -209,7 +220,7 @@ impl Viewer {
 
     /// A preview has been read. Kept only if it answers the latest request.
     pub fn preview_ready(&mut self, generation: u64, preview: Preview) -> bool {
-        let current = generation == self.preview_generation;
+        let current = self.preview_for.is_some() && generation == self.preview_generation;
         if current {
             self.preview = preview;
         }

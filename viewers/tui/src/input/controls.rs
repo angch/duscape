@@ -8,7 +8,6 @@ use ratatui::crossterm::event::{
 use crate::App;
 use crate::app::{ListJump, UiMode};
 use crate::config::Keybinds;
-use libduscape::FileToDelete;
 
 #[derive(Clone)]
 pub struct TerminalEvents;
@@ -169,16 +168,16 @@ pub fn handle_keypress_board<B: Backend>(evt: &Event, app: &mut App<B>) {
     }
 }
 
-pub fn handle_keypress_delete_file_mode<B: Backend>(
-    evt: &Event,
-    app: &mut App<B>,
-    files: &[FileToDelete],
-) {
+pub fn handle_keypress_delete_file_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
     let kb = &app.keybinds;
     if kb.is_quit(evt) || kb.is_cancel(evt) {
         app.close_modal();
-    } else if kb.is_confirm(evt) {
-        app.delete_files(files);
+    } else if kb.is_confirm(evt)
+        && let UiMode::DeleteFiles(files) = &app.ui_mode
+    {
+        // A key pressed while the selection is still being checked cannot confirm it.
+        let files = files.clone();
+        app.delete_files(&files);
     }
 }
 

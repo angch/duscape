@@ -1,12 +1,10 @@
 //! A delete: what is targeted, the prompt's words, the thread that removes, what its ending
 //! changes, and a Trash's `removed`.
 
-use crate::deleting::{Deletion, Ended, Failure};
-use ::std::collections::HashMap;
+use crate::deleting::{Deletion, Ended, Failure, Prepared};
 use ::std::ffi::OsString;
 use ::std::path::PathBuf;
 use libduscape::delete::Tally;
-use libduscape::tiles::FileMetadata;
 use libduscape::{DisplayCount, DisplaySize, FileToDelete};
 
 use super::words::last_name;
@@ -36,34 +34,25 @@ impl Viewer {
     /// What a delete would act on. Nothing while the first scan runs: the tree on screen is an
     /// outline, and the finished tree that replaces it would still hold what was deleted.
     pub fn targets(&self) -> Vec<FileToDelete> {
+        let mut files = self.unconfirmed_targets();
+        for file in &mut files {
+            file.capture_identity();
+        }
+        files
+    }
+
+    fn unconfirmed_targets(&self) -> Vec<FileToDelete> {
         if self.scanning {
             return Vec::new();
         }
-        let rows = self.target_rows();
-        // Each target's entry from its row, by a map of the rows: a search of the rows a
-        // target was rows × marks after Ctrl+A.
-        let entries: HashMap<&[OsString], &FileMetadata> = if rows.len() > 1 {
-            self.rows
-                .iter()
-                .map(|row| (row.path.as_slice(), &row.entry))
-                .collect()
+        // The tree already indexes every row. Borrow marks in their original order
+        // so a large selection needs only the one copy for the worker.
+        let target = |path: &Vec<OsString>| FileToDelete::unconfirmed(&self.tree, path);
+        if self.marked.is_empty() {
+            self.target_rows().iter().filter_map(target).collect()
         } else {
-            HashMap::new()
-        };
-        rows.iter()
-            .filter_map(|path| {
-                let entry = match rows.len() {
-                    1 => self
-                        .rows
-                        .iter()
-                        .find(|row| &row.path == path)
-                        .map(|row| &row.entry)
-                        .or_else(|| self.entry_named(&path[0]).filter(|_| path.len() == 1))?,
-                    _ => *entries.get(path.as_slice())?,
-                };
-                Some(FileToDelete::in_current_tree(&self.tree, path, entry))
-            })
-            .collect()
+            self.marked.outermost().filter_map(target).collect()
+        }
     }
 
     /// The question to ask before deleting `files` for good.
@@ -101,18 +90,45 @@ impl Viewer {
         }
     }
 
-    /// Why `files` may not be deleted, if one of them is NTFS's own metadata or in a local
-    /// snapshot — to say before asking, as well as before touching anything.
-    #[must_use]
-    pub fn refusal(files: &[FileToDelete]) -> Option<String> {
-        libduscape::delete::refused(files)
+    /// Snapshot the selection now, before any filesystem work. The window remains
+    /// responsive to cancellation and holds the selection still until the reply.
+    pub fn prepare_delete(
+        &mut self,
+        done: impl FnOnce(Prepared) + Send + 'static,
+    ) -> Result<bool, String> {
+        if self.scanning {
+            self.say("Deleting waits until the scan has finished");
+            return Ok(false);
+        }
+        if self.deleting.is_some() {
+            return Ok(false);
+        }
+        let files = self.unconfirmed_targets();
+        if files.is_empty() {
+            return Ok(false);
+        }
+        self.deletions += 1;
+        self.deleting = Some(
+            Deletion::prepare(self.deletions, self.scan_id, files, done)
+                .map_err(|error| format!("Could not start checking the selection: {error}"))?,
+        );
+        Ok(true)
+    }
+
+    /// Only a current, uncancelled request can open the confirmation dialog.
+    pub fn prepared(&mut self, reply: Prepared) -> Option<Result<Vec<FileToDelete>, String>> {
+        let pending = self.deleting.as_ref()?;
+        if reply.scan_id != self.scan_id || !pending.preparing || pending.id != reply.id {
+            return None;
+        }
+        let pending = self.deleting.take()?;
+        (!pending.cancelling()).then_some(reply.result)
     }
 
     /// Start removing `files` — for good when `freed`, else by `remove` to a Trash — on a thread
     /// of its own, going on past any that fail; `done` is called there with the delete's id and
     /// how each went, for the viewer to post back to its own thread and hand to
-    /// [`Viewer::delete_done`]. Refused (NTFS's own metadata, a snapshot) before anything is
-    /// touched, as when a delete is already under way or no thread can be started.
+    /// [`Viewer::delete_done`]. The worker checks the batch before touching any entry.
     pub fn start_delete(
         &mut self,
         files: Vec<FileToDelete>,
@@ -120,9 +136,6 @@ impl Viewer {
         remove: impl Fn(&FileToDelete, &Tally) -> Result<(), String> + Send + 'static,
         done: impl FnOnce(u64, Vec<Ended>) + Send + 'static,
     ) -> Result<(), String> {
-        if let Some(refusal) = Self::refusal(&files) {
-            return Err(refusal);
-        }
         if self.deleting.is_some() {
             return Err("A delete is under way already".to_string());
         }
@@ -149,7 +162,7 @@ impl Viewer {
         if self
             .deleting
             .as_ref()
-            .is_none_or(|deletion| deletion.id != id)
+            .is_none_or(|deletion| deletion.preparing || deletion.id != id)
         {
             return None;
         }

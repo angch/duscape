@@ -99,6 +99,7 @@ enum AppMsg {
     Scan(u64, Report),
     /// A preview decoded, for the request of this generation.
     Preview(u64, Ready<Picture>),
+    Prepared(deleting::Prepared),
     /// A delete has ended: the scan it was started under, the delete's id, how each entry went.
     Deleted(u64, u64, Vec<Ended>),
 }
@@ -249,6 +250,19 @@ impl Window {
                     return;
                 }
                 self.picture = picture;
+            }
+            AppMsg::Prepared(reply) => {
+                let result = self.viewer.prepared(reply);
+                if self.viewer.deleting().is_some() {
+                    return;
+                }
+                // SAFETY: our own timer.
+                unsafe { KillTimer(hwnd, DELETE_TIMER) };
+                self.changed(hwnd);
+                if let Some(result) = result {
+                    self.confirm_delete(hwnd, result);
+                }
+                return;
             }
             AppMsg::Deleted(scan_id, id, ended) => {
                 if scan_id != self.viewer.scan_id {
@@ -607,8 +621,31 @@ impl Window {
 
     /// Delete what is marked, or the entry in hand, once the user has said yes.
     fn delete(&mut self, hwnd: HWND) {
-        let files = match self.viewer.removable() {
-            Ok(files) if files.is_empty() => return,
+        let window = hwnd as usize;
+        match self
+            .viewer
+            .prepare_delete(move |reply| post(window, AppMsg::Prepared(reply)))
+        {
+            Ok(true) => Self::start_delete_timer(hwnd),
+            Ok(false) => self.changed(hwnd),
+            Err(error) => {
+                message(hwnd, &error, MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+
+    fn start_delete_timer(hwnd: HWND) {
+        let ms = u32::try_from(REDRAW_EVERY.as_millis()).unwrap_or(100);
+        // SAFETY: our own timer, killed when preparation or deletion reports.
+        unsafe { SetTimer(hwnd, DELETE_TIMER, ms, None) };
+    }
+
+    fn confirm_delete(
+        &mut self,
+        hwnd: HWND,
+        result: Result<Vec<libduscape::FileToDelete>, String>,
+    ) {
+        let files = match result {
             Ok(files) => files,
             Err(refusal) => {
                 message(hwnd, &refusal, MB_OK | MB_ICONERROR);
@@ -630,11 +667,7 @@ impl Window {
                     post(window, AppMsg::Deleted(scan_id, id, ended));
                 });
         match started {
-            Ok(()) => {
-                let ms = u32::try_from(REDRAW_EVERY.as_millis()).unwrap_or(100);
-                // SAFETY: our own timer, killed when the delete reports.
-                unsafe { SetTimer(hwnd, DELETE_TIMER, ms, None) };
-            }
+            Ok(()) => Self::start_delete_timer(hwnd),
             Err(error) => {
                 message(hwnd, &error, MB_OK | MB_ICONERROR);
             }

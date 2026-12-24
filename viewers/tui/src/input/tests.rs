@@ -78,8 +78,8 @@ fn delete_mode_n_returns_to_normal() {
         size: 1,
         sizes: libduscape::model::Sizes::new(1, 1),
     };
-    app.ui_mode = UiMode::DeleteFiles(vec![file.clone()]);
-    handle_keypress_delete_file_mode(&key_char('n'), &mut app, &[file]);
+    app.ui_mode = UiMode::DeleteFiles([file].into());
+    handle_keypress_delete_file_mode(&key_char('n'), &mut app);
     assert!(matches!(app.ui_mode, UiMode::Normal));
 }
 
