@@ -71,8 +71,10 @@ Remaining execution checks:
   uses the clipboard.
 - [ ] Exercise Wayland input, scaling and clipboard behavior interactively.
 - [ ] Run local-snapshot mounting on macOS as root in a disposable fixture.
-- [ ] Build and benchmark the musl/jemalloc release with the supported release toolchain.
-  The temporary container's jemalloc C build failed, so its speed was not measured.
+- [x] Build and benchmark the musl/jemalloc releases through the macOS Makefile recipes.
+  Both architectures built and ran with exact fixture totals; ARM64 ran natively in the Linux
+  VM, x86_64 under emulation. See [the results](benchmarks/macos-cross-musl-20261224.md) for
+  versions, timings and limits. The exact CI-pinned Zig version was not tested.
 
 The follow-up pass also checked documentation with all features enabled and added the stale-fill
 regression. Performance measurements and the allocator regression are recorded in
