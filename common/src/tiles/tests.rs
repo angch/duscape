@@ -28,6 +28,40 @@ fn board_produces_tiles_for_folder() {
 }
 
 #[test]
+fn zoom_can_hide_every_entry_but_the_last_then_clamps_on_rescan() {
+    let folder = |n: usize| {
+        let mut root = Folder::default();
+        for i in 1..=n {
+            root.add_file(Path::new(&i.to_string()), i as u128);
+        }
+        root
+    };
+    for n in [5, 6] {
+        let root = folder(n);
+        let mut board = Board::new(&root);
+        board.change_area(&Area {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 40,
+        });
+        board.change_files(&root);
+        for level in 1..n {
+            board.zoom_in(&root);
+            assert_eq!(board.zoom_level, level);
+        }
+        board.zoom_in(&root);
+        assert_eq!(board.zoom_level, n - 1);
+        for count in [3, 1, 0] {
+            let smaller = folder(count);
+            board.change_files(&smaller);
+            assert_eq!(board.zoom_level, count.saturating_sub(1));
+            assert_eq!(board.tiles.len(), usize::from(count > 0));
+        }
+    }
+}
+
+#[test]
 fn files_in_folder_percentages_sum_to_one() {
     let mut root = Folder::default();
     root.add_file(Path::new("x"), 75);

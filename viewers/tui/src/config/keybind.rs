@@ -81,7 +81,7 @@ impl KeyBinding {
 
     pub fn shift_char(c: char) -> Self {
         Self {
-            code: KeyCode::Char(c),
+            code: KeyCode::Char(c.to_ascii_uppercase()),
             modifiers: KeyModifiers::SHIFT,
         }
     }
@@ -129,18 +129,20 @@ impl KeyBinding {
     /// terminals report `R` with Shift as well, so a character bound without Shift matches with
     /// it too; `shift+x` still asks for Shift explicitly.
     pub fn matches_event(&self, evt: &Event) -> bool {
-        matches!(
-            evt,
-            Event::Key(KeyEvent {
-                code,
-                modifiers,
-                ..
-            }) if *code == self.code
-                && (*modifiers == self.modifiers
-                    || (matches!(self.code, KeyCode::Char(_))
-                        && !self.modifiers.contains(KeyModifiers::SHIFT)
-                        && *modifiers == self.modifiers | KeyModifiers::SHIFT))
-        )
+        let Event::Key(key) = evt else {
+            return false;
+        };
+        // Some backends send the unshifted letter and a separate Shift flag.
+        let code = match key.code {
+            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                KeyCode::Char(c.to_ascii_uppercase())
+            }
+            code => code,
+        };
+        code == self.code
+            && (key.modifiers == self.modifiers
+                || (matches!(self.code, KeyCode::Char(_))
+                    && key.modifiers == self.modifiers | KeyModifiers::SHIFT))
     }
 }
 
@@ -150,12 +152,17 @@ impl Keybinds {
     }
 
     pub fn is_confirm(&self, evt: &Event) -> bool {
-        self.confirm.matches_event(evt)
+        self.effective_confirm()
+            .is_some_and(|key| key.matches_event(evt))
     }
 
     /// Both question handlers give cancellation priority, including the parent and quit keys.
     pub fn effective_confirm(&self) -> Option<KeyBinding> {
-        let evt = Event::Key(KeyEvent::new(self.confirm.code, self.confirm.modifiers));
+        let mut modifiers = self.confirm.modifiers;
+        if matches!(self.confirm.code, KeyCode::Char(c) if c.is_ascii_uppercase()) {
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        let evt = Event::Key(KeyEvent::new(self.confirm.code, modifiers));
         (!self.is_cancel(&evt) && !self.is_quit(&evt)).then_some(self.confirm)
     }
 
@@ -207,6 +214,9 @@ impl ::std::fmt::Display for KeyBinding {
         }
         match self.code {
             KeyCode::Char(' ') => f.write_str("SPACE"),
+            KeyCode::Char(c) if self.modifiers.contains(KeyModifiers::SHIFT) => {
+                write!(f, "{}", c.to_ascii_lowercase())
+            }
             KeyCode::Char(c) => write!(f, "{c}"),
             KeyCode::Enter => f.write_str("ENTER"),
             KeyCode::Esc => f.write_str("ESC"),

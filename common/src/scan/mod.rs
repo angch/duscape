@@ -199,6 +199,8 @@ pub enum SharedBlocks {
     Inode(u64),
     /// Several inodes sharing one physical extent: a copy-on-write reflink.
     Extent(u64),
+    /// A hard-linked inode that also shares its allocation by copy-on-write.
+    LinkedExtent { inode: u64, physical: u64 },
 }
 
 impl EntryMeta {
@@ -211,16 +213,22 @@ impl EntryMeta {
 
     /// How this file's blocks are shared, if they are.
     ///
-    /// A reflinked file may also be hard-linked. The extent identity is the stronger of the two —
-    /// every hard link to a file reports the same first extent — so it is preferred, which keeps
-    /// one file to one identity and one ledger entry.
+    /// Keep both identities when present. Another name for the inode may be
+    /// listed where the walker cannot ask about shared extents.
     #[must_use]
     pub fn shared_blocks(&self) -> Option<SharedBlocks> {
         if self.is_dir {
             return None;
         }
         if self.shared_extent != 0 {
-            return Some(SharedBlocks::Extent(self.shared_extent));
+            return Some(if self.links > 1 && self.inode != 0 {
+                SharedBlocks::LinkedExtent {
+                    inode: self.inode,
+                    physical: self.shared_extent,
+                }
+            } else {
+                SharedBlocks::Extent(self.shared_extent)
+            });
         }
         if self.links > 1 {
             return Some(SharedBlocks::Inode(self.inode));

@@ -39,27 +39,41 @@ pub struct SmallFiles {
     files: usize,
 }
 
+/// Keep the scan identity alongside both sizes for the delayed FIEMAP probe.
+/// Store three u64s rather than a pair of u128 totals per queued file.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) struct Candidate {
+    pub inode: u64,
+    pub disk: u64,
+    pub apparent: u64,
+}
+
 /// One directory's small files: names end to end, where each ends, and what each was counted as.
 #[derive(Debug, Default)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Pending {
     extent_space: u64,
+    device: Option<u64>,
     names: Vec<u8>,
     ends: Vec<u32>,
-    sizes: Vec<libduscape::model::Sizes>,
+    candidates: Vec<Candidate>,
 }
 
 impl Pending {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn iter(&self) -> impl Iterator<Item = (&OsStr, libduscape::model::Sizes)> {
+    fn iter(&self) -> impl Iterator<Item = (&OsStr, Candidate)> {
         let mut start = 0usize;
-        self.ends.iter().zip(&self.sizes).map(move |(&end, &size)| {
-            let end = end as usize;
-            // SAFETY: the bytes came from `OsStr::as_encoded_bytes()`, split where they were joined.
-            let name = unsafe { OsStr::from_encoded_bytes_unchecked(&self.names[start..end]) };
-            start = end;
-            (name, size)
-        })
+        self.ends
+            .iter()
+            .zip(&self.candidates)
+            .map(move |(&end, &size)| {
+                let end = end as usize;
+                // SAFETY: the bytes came from `OsStr::as_encoded_bytes()`, split where they were joined.
+                let name = unsafe { OsStr::from_encoded_bytes_unchecked(&self.names[start..end]) };
+                start = end;
+                (name, size)
+            })
     }
 }
 
@@ -71,6 +85,7 @@ impl SmallFiles {
         }
         let mut pending = Pending {
             extent_space: directory.extent_space,
+            device: directory.inode_space,
             ..Pending::default()
         };
         for &index in &directory.later {
@@ -81,12 +96,13 @@ impl SmallFiles {
             pending
                 .ends
                 .push(u32::try_from(pending.names.len()).unwrap_or(u32::MAX));
-            pending.sizes.push(libduscape::model::Sizes::of(
-                entry.meta.size,
-                entry.meta.apparent,
-            ));
+            pending.candidates.push(Candidate {
+                inode: entry.meta.inode,
+                disk: entry.meta.size,
+                apparent: entry.meta.apparent,
+            });
         }
-        self.files += pending.sizes.len();
+        self.files += pending.candidates.len();
         self.dirs.insert(Arc::clone(&directory.path), pending);
     }
 
@@ -112,7 +128,7 @@ impl SmallFiles {
         });
         let key = under_focus.or_else(|| self.dirs.keys().next().cloned())?;
         let pending = self.dirs.remove(&key)?;
-        self.files -= pending.sizes.len();
+        self.files -= pending.candidates.len();
         Some((key, pending))
     }
 }
@@ -222,9 +238,15 @@ fn probe(dir: Arc<Path>, pending: &Pending) -> Option<Found> {
     .ok()?;
     let files: Vec<FoundFile> = pending
         .iter()
-        .filter_map(|(name, sizes)| {
+        .filter_map(|(name, candidate)| {
             let cname = CString::new(name.as_encoded_bytes()).ok()?;
-            let identity = super::linux::shared_identity(fd.as_fd(), &cname, pending.extent_space)?;
+            let identity = super::linux::shared_identity(
+                fd.as_fd(),
+                &cname,
+                pending.extent_space,
+                Some((pending.device, candidate)),
+            )?;
+            let sizes = libduscape::model::Sizes::of(candidate.disk, candidate.apparent);
             Some(FoundFile {
                 name: name.to_os_string(),
                 sizes,

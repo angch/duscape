@@ -2,6 +2,7 @@
 //! changes, and a Trash's `removed`.
 
 use crate::deleting::{Deletion, Ended, Failure, Prepared};
+use ::std::collections::HashSet;
 use ::std::ffi::OsString;
 use ::std::path::PathBuf;
 use libduscape::delete::Tally;
@@ -183,7 +184,7 @@ impl Viewer {
                 }
             }
         }
-        self.removed(&removed, deletion.freed);
+        self.apply_removed(&removed, deletion.freed, &deletion.refreshed);
         if let Some(rescanner) = &self.rescanner {
             self.rescans
                 .rescan_partly_deleted(rescanner, &self.tree, &partly);
@@ -238,10 +239,36 @@ impl Viewer {
     /// in the list is put in hand, placed rather than picked. A rescan under way of a folder one
     /// of them was in is started again, or it would put the entry back.
     pub fn removed(&mut self, files: &[FileToDelete], freed: bool) {
+        self.apply_removed(files, freed, &HashSet::new());
+    }
+
+    fn apply_removed(
+        &mut self,
+        files: &[FileToDelete],
+        freed: bool,
+        refreshed: &HashSet<Vec<OsString>>,
+    ) {
         let at = self.cursor_row();
         let had = self.cursor.clone();
+        let mut retry = HashSet::new();
         for file in files {
-            if self.tree.remove_path(&file.path_to_file) && freed {
+            let path = &file.path_to_file;
+            // A rescan may have observed the successful removal before the
+            // worker's report. Credit it once. If the name still exists, let
+            // a fresh listing distinguish an old row from a new occupant.
+            if !refreshed.is_empty()
+                && let Some(depth) =
+                    (0..=path.len()).find(|&depth| refreshed.contains(&path[..depth]))
+            {
+                if self.tree.contains_path(path) {
+                    // Coalesce a batch under each overlapping rescan. When
+                    // that folder itself went, list its parent instead.
+                    retry.insert(&path[..depth.min(path.len().saturating_sub(1))]);
+                }
+            } else if !self.tree.remove_path(path) {
+                continue;
+            }
+            if freed {
                 self.tree.note_freed(file.sizes);
             }
         }
@@ -249,6 +276,9 @@ impl Viewer {
             && let Some(rescanner) = &self.rescanner
         {
             self.rescans.restart_under(rescanner, &self.tree, files);
+            for parent in retry {
+                self.rescans.start(rescanner, &self.tree, parent.to_vec());
+            }
         }
         self.clear_marks();
         self.leave_vanished_folders();

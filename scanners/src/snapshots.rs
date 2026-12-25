@@ -121,7 +121,7 @@ pub struct Walked {
     /// holds of them.
     pub written: u64,
     pub written_bytes: u64,
-    /// Folders that could not be listed.
+    /// Folder and individual entry read failures.
     pub failed: u64,
     /// Of the files of the folders compared, those found live by id: none at all would say the
     /// snapshot's ids are not the live volume's.
@@ -165,6 +165,11 @@ struct Walk<'a> {
     lookups: &'a Lookups<'a>,
     /// The folders the log named: compared whatever their time, files written over counted.
     named: HashSet<PathBuf>,
+    /// A named folder can have another path in the snapshot. The live
+    /// volume can also return its volfs path, so compare by file number.
+    named_live: HashSet<u64>,
+    /// A children-only revisit must not count a failed listing twice.
+    failed: Mutex<HashSet<PathBuf>>,
     /// Folders looked at already, by path from the root, and whether their every subfolder
     /// was queued: start points and the subtrees walked from them meet, and a folder added to
     /// the tree twice would place its entries twice.
@@ -268,13 +273,20 @@ pub fn gone_from_live(
         threads,
         keep_going,
     } = *pass;
+    let named: HashSet<_> = match scope {
+        Scope::Whole(_) | Scope::Dataless => HashSet::new(),
+        Scope::Changed { listed, .. } => listed.iter().cloned().collect(),
+    };
+    let named_live = named
+        .iter()
+        .filter_map(|path| file_id(&live_root.join(path)))
+        .collect();
     let walk = Walk {
         into,
         lookups,
-        named: match scope {
-            Scope::Whole(_) | Scope::Dataless => HashSet::new(),
-            Scope::Changed { listed, .. } => listed.iter().cloned().collect(),
-        },
+        named,
+        named_live,
+        failed: Mutex::new(HashSet::new()),
         seen: Mutex::new(HashMap::new()),
     };
     let queue = SharedQueue::new(start(snapshot, live_root, scope));
@@ -311,36 +323,64 @@ impl Walk<'_> {
     /// it to look at next — only those, when it was compared already (`children_only`).
     fn look_at(&self, job: &Job, children_only: bool) -> (Walked, Option<DirEntries>, Vec<Job>) {
         let mut walked = Walked::default();
-        let listing = match (self.lookups.list)(&job.path) {
+        let mut listing = match (self.lookups.list)(&job.path) {
             Ok(listing) => listing,
             // Gone since it was queued, or never there: nothing to count.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return (walked, None, Vec::new());
             }
-            Err(_) => {
-                walked.failed = 1;
-                return (walked, None, Vec::new());
+            Err(error) => {
+                let mut failed = DirEntries::new(Arc::from(job.path.as_path()));
+                failed.fail("list", None, error);
+                failed
             }
         };
         let children = self.children(job, &listing);
-        if children_only {
-            return (walked, None, children);
+        // A partial directory is still useful. Preserve its issues even if
+        // the comparison keeps no files, or the folder's time is unchanged.
+        let mut report = if listing.failed > 0
+            && self
+                .failed
+                .lock()
+                .is_ok_and(|mut seen| seen.insert(job.relative.clone()))
+        {
+            walked.failed = listing.failed;
+            let mut failed = DirEntries::new(Arc::from(self.into.join(&job.relative)));
+            failed.failed = listing.failed;
+            failed.issues = listing.take_issues();
+            Some(failed)
+        } else {
+            None
+        };
+        if children_only || listing.is_empty() && listing.failed != 0 {
+            return (walked, report, children);
         }
         walked.folders = 1;
-        let named = self.named.contains(&job.relative);
         let live = job
             .live
             .clone()
             .or_else(|| (self.lookups.live_folder)(job.id));
+        let named = self.named.contains(&job.relative)
+            || (!self.named_live.is_empty()
+                && live
+                    .as_deref()
+                    .and_then(file_id)
+                    .is_some_and(|id| self.named_live.contains(&id)));
         if !named
             && let Some(live) = &live
             && modified(live).is_some_and(|time| Some(time) == modified(&job.path))
         {
-            return (walked, None, children);
+            return (walked, report, children);
         }
         walked.compared = 1;
-        let kept = self.compare(job, &listing, live.as_deref(), named, &mut walked);
-        (walked, (!kept.is_empty()).then_some(kept), children)
+        let kept =
+            report.get_or_insert_with(|| DirEntries::new(Arc::from(self.into.join(&job.relative))));
+        self.compare(job, &listing, live.as_deref(), named, &mut walked, kept);
+        (
+            walked,
+            report.filter(|dir| !dir.is_empty() || dir.failed != 0),
+            children,
+        )
     }
 
     /// The folders inside `job`'s to look at: every one in a folder walked whole; in a folder
@@ -372,13 +412,13 @@ impl Walk<'_> {
         live: Option<&Path>,
         named: bool,
         walked: &mut Walked,
-    ) -> DirEntries {
+        kept: &mut DirEntries,
+    ) {
         // The live folder's own ids first, one listing for the lot; what is not there may have
         // moved anywhere, and is asked by id.
         let here: HashSet<u64> = live
             .and_then(|live| (self.lookups.list)(live).ok())
             .map_or_default(|live| live.iter().map(|(_, meta)| meta.inode).collect());
-        let mut kept = DirEntries::new(Arc::from(self.into.join(&job.relative)));
         for (name, meta) in listing.iter() {
             if meta.is_dir {
                 continue;
@@ -416,7 +456,6 @@ impl Walk<'_> {
                 },
             );
         }
-        kept
     }
 }
 

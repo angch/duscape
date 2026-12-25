@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{
 
 use crate::App;
 use crate::app::{ListJump, UiMode};
-use crate::config::Keybinds;
+use crate::config::{KeyBinding, Keybinds};
 
 #[derive(Clone)]
 pub struct TerminalEvents;
@@ -198,7 +198,10 @@ pub fn handle_keypress_delete_file_mode<B: Backend>(
 
 pub fn handle_keypress_error_message<B: Backend>(evt: &Event, app: &mut App<B>) {
     let kb = &app.keybinds;
-    if kb.is_quit(evt) || kb.parent.matches_event(evt) {
+    if kb.is_quit(evt)
+        || kb.parent.matches_event(evt)
+        || KeyBinding::key(KeyCode::Esc).matches_event(evt)
+    {
         app.close_modal();
     }
 }

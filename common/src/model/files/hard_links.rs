@@ -292,32 +292,42 @@ impl HardLinks {
         size: u64,
         directory: DirRef,
     ) -> Option<usize> {
-        self.charge_disk(shared, 0, size, directory)
+        self.charge_disk(shared, 0, size, directory).0
     }
 
+    /// The two ledgers each describe a prefix of the same ancestry. Their union
+    /// is the deeper prefix. Return the inode prefix separately because copies
+    /// with different apparent lengths can share all their physical blocks.
     fn charge_disk(
         &mut self,
         shared: SharedBlocks,
         space: u64,
         size: u64,
         directory: DirRef,
-    ) -> Option<usize> {
-        match shared {
-            SharedBlocks::Inode(inode) => Self::record(
+    ) -> (Option<usize>, Option<usize>) {
+        let inode = match shared {
+            SharedBlocks::Inode(inode) | SharedBlocks::LinkedExtent { inode, .. } => Self::record(
                 self.files.entry((space, inode)),
                 &self.dirs,
                 &self.chains,
                 size,
                 directory,
             ),
-            SharedBlocks::Extent(physical) => Self::record(
-                self.reflinks.entry(physical),
-                &self.dirs,
-                &self.chains,
-                size,
-                directory,
-            ),
-        }
+            SharedBlocks::Extent(_) => None,
+        };
+        let extent = match shared {
+            SharedBlocks::Extent(physical) | SharedBlocks::LinkedExtent { physical, .. } => {
+                Self::record(
+                    self.reflinks.entry(physical),
+                    &self.dirs,
+                    &self.chains,
+                    size,
+                    directory,
+                )
+            }
+            SharedBlocks::Inode(_) => None,
+        };
+        (inode.max(extent), inode)
     }
 
     /// Immediate accounting charges only the previously uncharged path suffix.
@@ -348,15 +358,17 @@ impl HardLinks {
         directory: DirRef,
     ) -> [(Option<usize>, Sizes); 2] {
         let allocation = u64::try_from(sizes.disk).unwrap_or(u64::MAX);
-        let disk = self.charge_disk(shared, space, allocation, directory);
-        if let SharedBlocks::Extent(physical) = shared {
+        let (disk, inode) = self.charge_disk(shared, space, allocation, directory);
+        if let SharedBlocks::Extent(physical) | SharedBlocks::LinkedExtent { physical, .. } = shared
+        {
             let apparent = Self::record(
                 self.lengths.entry((physical, sizes.apparent)),
                 &self.dirs,
                 &self.chains,
                 allocation,
                 directory,
-            );
+            )
+            .max(inode);
             if apparent != disk {
                 return [
                     (disk, Sizes::new(sizes.disk, 0)),

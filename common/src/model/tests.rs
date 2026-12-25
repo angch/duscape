@@ -57,6 +57,7 @@ fn file_tree_delete_path() {
 
     let to_delete = crate::FileToDelete {
         inside_archive: false,
+        scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,
         identity: None,
@@ -1146,6 +1147,7 @@ fn a_whole_rescan_does_not_count_earlier_frees_against_the_volume_again() {
     tree.volume_used = Some(1010);
     tree.delete_file(&crate::FileToDelete {
         inside_archive: false,
+        scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,
         identity: None,
@@ -1592,6 +1594,47 @@ fn hard_links_are_scoped_to_their_device_including_merge_and_fill() {
                 tree.replay_deferred();
                 assert_eq!(tree.get_total_size(), 8192 + u128::from(second), "{mode}");
                 assert_eq!(folder_at(&tree, &["b"]).sizes.disk, u128::from(second));
+            }
+        }
+    }
+}
+
+#[test]
+fn one_missing_extent_probe_does_not_split_a_hard_link() {
+    use crate::model::Sizes;
+    use crate::scan::{DirEntries, EntryMeta};
+    use std::sync::Arc;
+    for deferred in [false, true] {
+        for extents in [[0, 77], [77, 0]] {
+            let mut tree = tree_of(&[]);
+            for (name, shared_extent) in ["a", "b"].into_iter().zip(extents) {
+                let root = tree.path_in_filesystem.clone();
+                let mut listing = DirEntries::new(Arc::from(root.join(name)));
+                listing.push(
+                    "file".as_ref(),
+                    EntryMeta {
+                        size: 8192,
+                        apparent: 6400,
+                        inode: 42,
+                        links: 2,
+                        shared_extent,
+                        ..Default::default()
+                    },
+                );
+                if deferred {
+                    let mut shard = FileTree::deferring_shared_blocks(Folder::default(), root);
+                    shard.add_dir_entries(listing);
+                    tree.merge_from(shard);
+                } else {
+                    tree.add_dir_entries(listing);
+                }
+            }
+            tree.replay_deferred();
+            let once = Sizes::of(8192, 6400);
+            assert_eq!(tree.total_sizes(), once);
+            assert_eq!(tree.hard_linked_files(), 1);
+            for name in ["a", "b"] {
+                assert_eq!(folder_at(&tree, &[name]).sizes, once);
             }
         }
     }

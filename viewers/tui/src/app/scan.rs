@@ -12,7 +12,7 @@ use duscape_scan::refine::{Found, SmallFiles};
 use duscape_scan::rescan::{Outcome, Refiner, Rescanner};
 use libduscape::model::drop_later;
 use libduscape::tiles::FileType;
-use libduscape::{DirSummary, FileOrFolder, FileToDelete, FileTree, Folder};
+use libduscape::{DirSummary, FileToDelete, FileTree, model::EntryIdentity};
 use ratatui::backend::Backend;
 
 use super::{App, ListCursor, Preview, UiMode};
@@ -23,14 +23,7 @@ use crate::ui::side_panel;
 struct Selection {
     folder: Vec<OsString>,
     archive_depth: Option<usize>,
-    kinds: HashMap<OsString, FileType>,
-}
-
-fn kind(folder: &Folder, name: &OsStr) -> Option<FileType> {
-    Some(match folder.contents.get(name)? {
-        FileOrFolder::Folder(folder) if !folder.is_archive() => FileType::Folder,
-        _ => FileType::File,
-    })
+    entries: HashMap<OsString, EntryIdentity>,
 }
 
 impl<B: Backend> App<B> {
@@ -179,10 +172,10 @@ impl<B: Backend> App<B> {
 
     fn selection_before_scan(&self) -> Selection {
         let folder = self.file_tree.get_current_folder();
-        let mut kinds = HashMap::new();
+        let mut entries = HashMap::new();
         let mut remember = |name: &OsString| {
-            if let Some(before) = kind(folder, name) {
-                kinds.insert(name.clone(), before);
+            if let Some((_, before)) = folder.scanned_entry(name) {
+                entries.insert(name.clone(), before);
             }
         };
         if let ListCursor::Named(name) = &self.list_cursor {
@@ -205,7 +198,7 @@ impl<B: Backend> App<B> {
             archive_depth: self
                 .file_tree
                 .archive_depth(&self.file_tree.current_folder_names),
-            kinds,
+            entries,
         }
     }
 
@@ -229,14 +222,20 @@ impl<B: Backend> App<B> {
         let folder = self.file_tree.get_current_folder();
         let present = |name: &OsString| {
             before
-                .kinds
+                .entries
                 .get(name)
-                .is_some_and(|old| kind(folder, name) == Some(*old))
+                .zip(folder.scanned_entry(name))
+                .is_some_and(|(old, (_, new))| {
+                    // The live outline can lack identifiers supplied by the final walk.
+                    old.kind == new.kind
+                        && (old.inode == 0 || old.inode == new.inode)
+                        && (old.device == 0 || old.device == new.device)
+                })
         };
         if let Some(tile) = self.board.currently_selected()
             && !present(&tile.name)
         {
-            if kind(folder, &tile.name).is_some() {
+            if folder.contents.contains_key(&tile.name) {
                 self.list_cursor = ListCursor::Cleared;
                 self.mark_range = None;
             }
@@ -246,7 +245,7 @@ impl<B: Backend> App<B> {
         if let ListCursor::Named(name) = &self.list_cursor
             && !present(name)
         {
-            self.list_cursor = if kind(folder, name).is_some() {
+            self.list_cursor = if folder.contents.contains_key(name) {
                 ListCursor::Cleared
             } else {
                 ListCursor::Top

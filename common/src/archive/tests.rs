@@ -243,27 +243,49 @@ fn zip64_is_found_with_classic_counts_or_a_full_length_comment() {
     let classic = zip(b"", &entries, b"", false);
     let end = streamed.len() - 22;
     streamed[end..].copy_from_slice(&classic[classic.len() - 22..]);
-    let commented = zip(b"", &entries, &vec![b'x'; usize::from(u16::MAX)], true);
-    let prefix = b"launcher bytes";
-    let absolute = zip(prefix, &entries, b"", true);
-    let relative = [prefix.as_slice(), &streamed].concat();
-    let long_relative = [prefix.as_slice(), &commented].concat();
-    let mut extended = relative.clone();
-    let locator = extended.len() - 22 - 20;
-    extended[locator - 52..locator - 44].copy_from_slice(&48u64.to_le_bytes());
-    extended.splice(locator..locator, [0; 4]);
-    for bytes in [
-        streamed,
-        commented,
-        absolute,
-        relative,
-        long_relative,
-        extended,
-    ] {
+    let check = |bytes: &[u8]| {
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(paths(&read_index(&path).unwrap().members), ["note"]);
         let (data, _) = read_member(&path, &["note".into()], 100).unwrap();
         assert_eq!(data, b"contents");
+    };
+    let launcher = &[b'M'; 32];
+    check(&zip(launcher, &entries, b"", true)); // absolute locator
+    let long_comment = vec![b'x'; usize::from(u16::MAX)];
+    let commented = zip(b"", &entries, &long_comment, true);
+    check(&commented);
+    check(&[launcher.as_slice(), &commented].concat());
+
+    for prefix in [b"".as_slice(), launcher.as_slice()] {
+        for comment in [b"".as_slice(), long_comment.as_slice()] {
+            for extension in [
+                0,
+                8,
+                super::MAX_ZIP64_EXTENSION,
+                super::MAX_ZIP64_EXTENSION + 1,
+            ] {
+                // Prepend the launcher after writing, so the locator is payload-relative.
+                let mut bytes = [prefix, &streamed].concat();
+                let locator = bytes.len() - 22 - 20;
+                bytes[locator - 52..locator - 44]
+                    .copy_from_slice(&(44 + extension as u64).to_le_bytes());
+                if extension != 0 {
+                    let mut extra = vec![0; extension];
+                    extra[..2].copy_from_slice(&0xbeefu16.to_le_bytes());
+                    extra[2..6].copy_from_slice(&((extension - 6) as u32).to_le_bytes());
+                    bytes.splice(locator..locator, extra);
+                }
+                let length = bytes.len() - 2;
+                bytes[length..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(comment);
+                if !prefix.is_empty() && extension > super::MAX_ZIP64_EXTENSION {
+                    std::fs::write(&path, bytes).unwrap();
+                    assert!(read_index(&path).is_err());
+                } else {
+                    check(&bytes);
+                }
+            }
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

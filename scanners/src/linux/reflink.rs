@@ -4,8 +4,8 @@
 //! volume's extent ownership in one sweep, but the kernel redacts every owner for callers without
 //! `CAP_SYS_ADMIN`, and `XFS_IOC_BULKSTAT` is refused outright. `FS_IOC_FIEMAP` needs the file
 //! open, so the cost is an `openat` and an `ioctl` per file asked about — which is why only files
-//! big enough to matter are asked about at all, and none under a folder whose snapshots are
-//! left out ([`libduscape::nas::snapshots_left_out_among`]): there every extent is shared with
+//! big enough to matter are asked about at all, and singly linked files under a folder whose snapshots are
+//! excluded are skipped ([`libduscape::nas::snapshots_left_out_among`]): there every extent is shared with
 //! the snapshots, and on a Synology's kernel 4.4 the `ioctl` took 0.5–1.7 ms a file.
 
 use ::std::ffi::CStr;
@@ -48,7 +48,12 @@ pub fn first_extent(fd: BorrowedFd<'_>) -> Option<u64> {
 ///
 /// Two files agreeing on this identity have the same extents at the same places, so they are
 /// the same blocks. The size check in the ledger still applies on top.
-pub fn shared_identity(dir: BorrowedFd<'_>, name: &CStr, extent_space: u64) -> Option<u64> {
+pub(crate) fn shared_identity(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    extent_space: u64,
+    pending: Option<(Option<u64>, crate::refine::Candidate)>,
+) -> Option<u64> {
     let file = openat(
         dir,
         name,
@@ -96,6 +101,25 @@ pub fn shared_identity(dir: BorrowedFd<'_>, name: &CStr, extent_space: u64) -> O
         start = page.next()?;
     }
 
+    // Only shared files can change the tree. Validate the very handle we
+    // mapped before sending a deferred correction, even for equal-size renames.
+    if let Some((device, expected)) = pending {
+        let stat = rustix::fs::fstat(&file).ok()?;
+        if device.is_some_and(|dev| dev != stat.st_dev)
+            || stat.st_ino != expected.inode
+            || stat.st_size as u64 != expected.apparent
+            || stat.st_nlink != 1
+        {
+            return None;
+        }
+        // On compressed btrfs the walk can have measured the actual extents,
+        // whereas st_blocks is the size before compression.
+        if (stat.st_blocks as u64).saturating_mul(512) != expected.disk
+            && super::btrfs::extents::on_disk(dir, expected.inode) != Some(expected.disk)
+        {
+            return None;
+        }
+    }
     // Zero is how `EntryMeta` spells "not shared", so it cannot also mean an identity.
     Some(if identity == 0 { 1 } else { identity })
 }

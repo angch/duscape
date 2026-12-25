@@ -367,6 +367,9 @@ define_class!(
                 .into_iter()
                 .filter_map(NSURL::from_file_path)
                 .collect();
+            if urls.is_empty() {
+                return;
+            }
             let urls: Vec<&NSURL> = urls.iter().map(|url| &**url).collect();
             NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_slice(&urls));
         }
@@ -1087,15 +1090,8 @@ impl DiskView {
 
     /// What a command acts on: the marked entries or the one in hand, else the folder shown.
     fn paths_or_folder(&self) -> Vec<PathBuf> {
-        self.with(|viewer| {
-            let paths = viewer.reveal_paths();
-            if paths.is_empty() {
-                vec![viewer.tree.get_current_path()]
-            } else {
-                paths
-            }
-        })
-        .unwrap_or_default()
+        self.with(|viewer| viewer.reveal_paths_or_folder())
+            .unwrap_or_default()
     }
 
     fn copy_paths(&self, quoted: bool) {

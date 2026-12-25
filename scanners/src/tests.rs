@@ -18,6 +18,71 @@ fn temp_scan_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn expanded_members_are_excluded_from_physical_deletion_counts() {
+    use libduscape::{FileToDelete, archive::stored_zip, model::ArchiveContents};
+    let dir = temp_scan_dir("physical_counts");
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let zip = sub.join("app.zip");
+    std::fs::write(&zip, stored_zip(&[("a", b"one"), ("dir/b", b"two")])).unwrap();
+    let (mut tree, _) = scan_into_tree(&dir, ScanOptions::default());
+    let count = |tree: &libduscape::FileTree| {
+        FileToDelete::unconfirmed(tree, &["sub".into()])
+            .unwrap()
+            .num_descendants
+    };
+    assert_eq!(count(&tree), Some(1));
+    let (contents, _) = ArchiveContents::read(&zip).unwrap();
+    assert!(tree.install_archive(std::path::Path::new("sub/app.zip"), contents));
+    assert_eq!(tree.get_total_descendants(), 4);
+    assert_eq!(count(&tree), Some(1));
+    assert!(tree.remove_path(&["sub".into(), "app.zip".into()]));
+    assert_eq!(count(&tree), Some(0));
+    let fresh = scan_into_tree(&sub, ScanOptions::default()).0;
+    assert!(tree.graft(&["sub".into()], fresh).is_some());
+    assert_eq!(count(&tree), Some(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preparation_checks_scanned_files_before_the_first_prompt() {
+    use libduscape::{FileToDelete, archive::stored_zip, delete, model::ArchiveContents};
+    use std::fs;
+    let dir = temp_scan_dir("before_confirmation");
+    let zip = dir.join("app.zip");
+    let bytes = stored_zip(&[("old", b"bytes")]);
+    fs::write(&zip, &bytes).unwrap();
+    fs::write(dir.join("ordinary"), b"old").unwrap();
+    fs::write(dir.join("growing"), b"").unwrap();
+    let (mut tree, _) = scan_into_tree(&dir, ScanOptions::default());
+    let (index, _) = ArchiveContents::read(&zip).unwrap();
+    assert!(tree.install_archive("app.zip".as_ref(), index));
+    let check = |name: &str| {
+        let mut item = [FileToDelete::unconfirmed(&tree, &[name.into()]).unwrap()];
+        let result = delete::prepare(&mut item, || false);
+        assert_eq!(result.is_ok(), delete::verify_target(&item[0]).is_ok());
+        result.is_ok()
+    };
+    for name in ["ordinary", "app.zip", "growing"] {
+        assert!(check(name));
+    }
+    fs::write(dir.join("growing"), b"bytes").unwrap();
+    assert!(!check("growing"));
+    for (name, data) in [
+        ("ordinary", b"new".as_slice()),
+        ("app.zip", bytes.as_slice()),
+    ] {
+        fs::rename(dir.join(name), dir.join(format!("saved-{name}"))).unwrap();
+        fs::write(dir.join(name), data).unwrap();
+        // Some walkers cannot identify an unchanged-length regular file.
+        if name == "app.zip" || tree.get_current_folder().file_inode(name.as_ref()) != 0 {
+            assert!(!check(name));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn scan_folder_finds_files() {
     let dir = temp_scan_dir("finds_files");
     let file_path = dir.join("a.txt");
@@ -424,6 +489,7 @@ fn deleting_every_link_in_a_folder_does_not_underflow() {
     for name in ["one", "two"] {
         tree.delete_file(&libduscape::FileToDelete {
             inside_archive: false,
+            scanned_file: None,
             scanned_inode: 0,
             scanned_device: 0,
             identity: None,
@@ -1033,6 +1099,121 @@ mod reflink {
         unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) == 0 }
     }
 
+    #[test]
+    fn hard_links_across_probe_policies_use_one_allocation() {
+        let Some(base) = fixture("mixed_probes") else {
+            return;
+        };
+        for size in [8192, 131_072] {
+            for (a, b) in [("a", "b"), ("b", "a")] {
+                let root = base.join(format!("tree-{size}-{a}"));
+                std::fs::create_dir_all(root.join(a)).unwrap();
+                std::fs::create_dir_all(root.join(b).join("#snapshot")).unwrap();
+                let path = root.join(a).join("file");
+                std::fs::write(&path, vec![42; size]).unwrap();
+                let from = File::open(&path).unwrap();
+                from.sync_all().unwrap();
+                std::fs::hard_link(&path, root.join(b).join("alias")).unwrap();
+                let external = File::create(base.join(format!("outside-{size}-{a}"))).unwrap();
+                if !clone_file(&from, &external) {
+                    return;
+                }
+                for snapshots in [false, true] {
+                    let opts = ScanOptions {
+                        snapshots,
+                        ..Default::default()
+                    };
+                    let tree = scan_into_tree(&root, opts).0;
+                    assert_eq!(tree.total_sizes().disk, size as u128);
+                    assert_eq!(tree.total_sizes().apparent, size as u128);
+                    assert_eq!(tree.hard_linked_files(), 1);
+                }
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn xfs_tiny_files_can_share_a_whole_block() {
+        let Some(base) = fixture("xfs_tiny") else {
+            return;
+        };
+        let kind = crate::linux::filesystem::classify(&base);
+        if !kind.reflinks || kind.btrfs {
+            return;
+        }
+        for size in [1, 1024, 2048, 2049] {
+            use std::os::unix::fs::MetadataExt;
+            let path = base.join("a/tiny");
+            std::fs::write(&path, vec![23; size]).unwrap();
+            let from = File::open(&path).unwrap();
+            from.sync_all().unwrap();
+            if !clone_file(&from, &File::create(base.join("b/clone")).unwrap()) {
+                return;
+            }
+            let tree = scan_into_tree(&base, ScanOptions::default()).0;
+            assert_eq!(
+                tree.total_sizes().disk,
+                u128::from(from.metadata().unwrap().blocks()) * 512
+            );
+            assert_eq!(tree.total_sizes().apparent, size as u128);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn deferred_probes_skip_replacements_even_at_the_same_length() {
+        use crate::{Focus, parallel, refine};
+        let Some(base) = fixture("deferred_rename") else {
+            return;
+        };
+        for (size, one) in [(8192, "one"), (131_072, "one"), (8192, "one.zip")] {
+            let root = base.join(format!("files-{size}-{one}"));
+            std::fs::create_dir(&root).unwrap();
+            for name in [one, "two"] {
+                let path = root.join(name);
+                let data = if name == "one.zip" {
+                    // The single one-letter member has 100 bytes of ZIP headers.
+                    libduscape::archive::stored_zip(&[("x", &[8; 8092])])
+                } else {
+                    vec![8; 8192]
+                };
+                assert_eq!(data.len(), 8192);
+                std::fs::write(&path, data).unwrap();
+                File::open(path).unwrap().sync_all().unwrap();
+            }
+            let options = ScanOptions::default();
+            let (mut tree, _, _, small) =
+                parallel::build_tree(&root, options, 4, 2, &Focus::default(), |_| true).unwrap();
+            if small.is_empty() {
+                return;
+            }
+            assert_eq!(small.len(), 2);
+            if one == "one.zip" {
+                let (index, _) = libduscape::model::ArchiveContents::read(&root.join(one)).unwrap();
+                assert!(tree.install_archive(one.as_ref(), index));
+            }
+            let before = tree.total_sizes();
+            for name in [one, "two"] {
+                std::fs::rename(
+                    root.join(name),
+                    base.join(format!("saved-{size}-{one}-{name}")),
+                )
+                .unwrap();
+            }
+            std::fs::write(root.join(one), vec![9; size]).unwrap();
+            let from = File::open(root.join(one)).unwrap();
+            from.sync_all().unwrap();
+            if !clone_file(&from, &File::create(root.join("two")).unwrap()) {
+                return;
+            }
+            refine::finish(&mut tree, small, options);
+            assert_eq!(tree.total_sizes(), before);
+            assert_eq!(tree.reflinked_files(), 0);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     /// Sharing the *opening* extent is not sharing the file. A reflink copy whose middle has been
     /// overwritten is a different file that happens to start in the same place, and merging the
     /// two would report half the space actually held.
@@ -1622,6 +1803,7 @@ fn outside_scan_is_recorded_for_volume_roots_and_holds_across_deletes() {
     assert_eq!(tree.outside_scan(), Some(500));
     tree.delete_file(&libduscape::FileToDelete {
         inside_archive: false,
+        scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,
         identity: None,

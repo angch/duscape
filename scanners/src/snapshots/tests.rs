@@ -415,6 +415,80 @@ mod on_folders {
         assert_eq!(apparent_at(&mut tree, &["first"]), 1000 + 3000);
     }
 
+    #[test]
+    fn a_renamed_folder_matches_the_log_by_live_file_number_even_with_an_unchanged_time() {
+        let fixture = Fixture::new("renamed-write");
+        let old = fixture.dir.join("first/renamed from");
+        let time = fs::metadata(fixture.live().join("renamed to"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::File::open(&old).unwrap().set_modified(time).unwrap();
+        let held = |path: &Path, _: u64| if path == old.join("r.txt") { 700 } else { 0 };
+        for event in ["renamed to", "renamed from"] {
+            let run = Run {
+                scope: changed(&["", event], &[]),
+                written_over: &held,
+                ..Run::default()
+            };
+            let (walked, _) = read_first(&fixture, &run);
+            assert_eq!((walked.written, walked.written_bytes), (1, 700));
+            let mut tree = read(&fixture, None, &run).unwrap();
+            assert_eq!(apparent_at(&mut tree, &["first", "renamed from"]), 3700);
+        }
+    }
+
+    #[test]
+    fn partial_snapshot_failures_survive_filtering_and_a_deeper_visit_once() {
+        use libduscape::scan::DirEntries;
+        let fixture = Fixture::new("partial-read");
+        let docs = fixture.dir.join("first/docs");
+        for lost in ["deleted.bin", "a.txt"] {
+            let run = Run {
+                scope: changed(&["docs"], &[""]),
+                ..Run::default()
+            };
+            with_pass(&fixture, &run, |pass| {
+                let list = |path: &Path| {
+                    let all = (pass.lookups.list)(path)?;
+                    if path != docs {
+                        return Ok(all);
+                    }
+                    let mut partial = DirEntries::new(std::sync::Arc::from(path));
+                    for (name, meta) in all.iter() {
+                        if name == lost {
+                            partial.fail("stat", Some(name), "temporary");
+                        } else {
+                            partial.push(name, *meta);
+                        }
+                    }
+                    Ok(partial)
+                };
+                let lookups = Lookups {
+                    list: &list,
+                    ..*pass.lookups
+                };
+                let pass = Pass {
+                    lookups: &lookups,
+                    threads: 1,
+                    ..*pass
+                };
+                let snapshots = [(OsString::from("first"), run.scope.clone())];
+                let mount = |name: &OsStr| Ok(Mounted::new(fixture.dir.join(name), || {}));
+                let (tree, results) =
+                    build(&fixture.dir.join("scan"), &snapshots, &mount, &pass).unwrap();
+                assert_eq!(results[0].walked.failed, 1);
+                assert_eq!(tree.failed_to_read, 1);
+                assert_eq!(tree.issues.total(), 1);
+                assert_eq!(tree.issues.examples[0].path, docs.join(lost));
+                assert_eq!(
+                    results[0].walked.kept,
+                    if lost == "deleted.bin" { 2 } else { 3 }
+                );
+            });
+        }
+    }
+
     /// A file still live but written over since, in a folder the log named, is sized to what
     /// the snapshot alone holds of it; read whole, it cannot be told, and is not asked.
     #[test]

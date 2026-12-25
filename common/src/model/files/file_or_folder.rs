@@ -169,6 +169,14 @@ impl File {
     }
 }
 
+/// Identity of an entry at the last scan. A zero device or inode is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryIdentity {
+    pub kind: crate::tiles::FileType,
+    pub device: u64,
+    pub inode: u64,
+}
+
 /// A directory in the tree.
 ///
 /// It does not store its own name. The name is the key it is filed under in its parent, so a copy
@@ -179,6 +187,9 @@ pub struct Folder {
     pub contents: ContentsMap,
     pub sizes: Sizes,
     pub num_descendants: u64,
+    /// Virtual rows added by expanded archives. A recursive deletion only visits
+    /// their backing files, even if a viewer has expanded thousands of members.
+    pub(crate) archive_descendants: u64,
     /// Directory file number in the parent listing.
     pub(crate) scanned_inode: u64,
     /// Inode namespace of the listing, zero where the walker has no device.
@@ -201,7 +212,7 @@ pub struct Folder {
     /// Only the root of an expanded archive represents a file on disk. Its sizes stay
     /// those of that file, including the headers, rather than the sum of its members.
     pub(super) archive: bool,
-    pub(super) archive_stamp: Option<Box<crate::archive::Stamp>>,
+    pub(crate) archive_stamp: Option<Box<crate::archive::Stamp>>,
 }
 impl Default for Folder {
     fn default() -> Self {
@@ -209,6 +220,7 @@ impl Default for Folder {
             contents: ContentsMap::default(),
             sizes: Sizes::ZERO,
             num_descendants: 0,
+            archive_descendants: 0,
             scanned_inode: 0,
             scanned_device: 0,
             listing_balance: 0,
@@ -221,6 +233,34 @@ impl Default for Folder {
     }
 }
 impl Folder {
+    /// File number recorded by the parent listing, also for expanded ZIPs.
+    /// Zero when the walker did not have a file number.
+    #[must_use]
+    pub fn file_inode(&self, name: &OsStr) -> u64 {
+        self.contents.file_inode(name)
+    }
+
+    /// A ZIP's row is one file on disk, even after installing its members.
+    /// Obtain the row and identity together so selections need one lookup per name.
+    #[must_use]
+    pub fn scanned_entry(&self, name: &OsStr) -> Option<(&FileOrFolder, EntryIdentity)> {
+        use crate::tiles::FileType;
+        let (entry, file_inode) = self.contents.get_scanned(name)?;
+        let identity = match entry {
+            FileOrFolder::Folder(folder) if !folder.is_archive() => EntryIdentity {
+                kind: FileType::Folder,
+                device: folder.scanned_device,
+                inode: folder.scanned_inode,
+            },
+            _ => EntryIdentity {
+                kind: FileType::File,
+                device: self.scanned_device,
+                inode: file_inode,
+            },
+        };
+        Some((entry, identity))
+    }
+
     /// The directory's scan-time file number, zero if unavailable.
     #[must_use]
     pub fn scanned_inode(&self) -> u64 {
@@ -265,9 +305,10 @@ impl Folder {
                     .contents
                     .insert_if_absent(name, || FileOrFolder::Folder(Box::default()));
             } else {
-                folder.contents.insert(
+                folder.contents.insert_scanned(
                     name,
                     FileOrFolder::File(File::new(meta.size, meta.apparent)),
+                    meta.inode,
                 );
             }
         }
@@ -458,11 +499,12 @@ impl Folder {
                     true,
                 );
             } else {
-                folder.contents.place(
+                folder.contents.place_scanned(
                     offset,
                     len,
                     FileOrFolder::File(File::new(entry.meta.size, entry.meta.apparent)),
                     false,
+                    entry.meta.inode,
                 );
             }
         }
@@ -500,6 +542,7 @@ impl Folder {
             self.scanned_inode = other.scanned_inode;
         }
         self.num_descendants += other.num_descendants;
+        self.archive_descendants += other.archive_descendants;
         self.unlisted.size += other.unlisted.size;
         self.unlisted.apparent += other.unlisted.apparent;
         self.unlisted.count += other.unlisted.count;
@@ -597,10 +640,13 @@ impl Folder {
             // however many links it has there, so removing each link would otherwise underflow.
             folder.sizes = folder.sizes.saturating_sub(sizes);
             folder.num_descendants = folder.num_descendants.saturating_sub(count);
-            if let FileOrFolder::Folder(child) = &removed
-                && !child.archive
-            {
-                folder.listing_balance += 1 - child.listing_balance;
+            if let FileOrFolder::Folder(child) = &removed {
+                folder.archive_descendants = folder
+                    .archive_descendants
+                    .saturating_sub(child.archive_descendants);
+                if !child.archive {
+                    folder.listing_balance += 1 - child.listing_balance;
+                }
             }
         });
         Some(sizes)

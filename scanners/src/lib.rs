@@ -613,11 +613,10 @@ fn macos_cached<'a>(
     if saved.header.stamp != then {
         return None;
     }
-    let fsevents::Replay::Changes(mut changes) = replay? else {
+    let fsevents::Replay::Changes(changes) = replay? else {
         return None;
     };
-    changes.listed.retain(|path| saved.includes(path));
-    changes.walked.retain(|path| saved.includes(path));
+    let changes = saved.changes(&changes);
     if timing {
         eprintln!(
             "cache: log replayed by {:.3}s: {} events, {} folders to list, {} to walk",
@@ -635,10 +634,10 @@ fn macos_cached<'a>(
     };
     let note = cache::note(&saved.header, &changes, changes.listed.len() as u64);
     let listing = std::time::Instant::now();
-    let scan = cache::CachedScan::new(
+    let scan = cache::CachedScan::planned(
         saved,
         &key.root,
-        &changes,
+        changes,
         &list,
         thread_count(options),
         Box::new(walk),

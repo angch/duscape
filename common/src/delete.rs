@@ -187,6 +187,9 @@ mod platform {
         pub(super) fn inode(&self) -> u64 {
             0
         }
+        pub(super) fn length(&self) -> Option<u64> {
+            None
+        }
         pub(super) fn is_folder(&self) -> bool {
             false
         }
@@ -203,6 +206,13 @@ mod platform {
 
 pub use platform::Identity;
 
+/// Metadata retained before the asynchronous confirmation worker touches disk.
+#[derive(Clone, Copy)]
+pub struct ScannedFile {
+    pub(crate) len: u64,
+    pub(crate) archive: Option<crate::archive::Stamp>,
+}
+
 /// Identify a deletion target before asking for confirmation.
 pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
     if let Some(why) = misnamed(file) {
@@ -212,6 +222,18 @@ pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
     #[cfg(unix)]
     if file.scanned_device != 0 && current.device() != file.scanned_device {
         return Err(changed());
+    }
+    if let Some(scanned) = file.scanned_file {
+        if current.length().is_some_and(|len| len != scanned.len) {
+            return Err(changed());
+        }
+        // An indexed archive can be rewritten in place without changing length.
+        if let Some(expected) = scanned.archive {
+            let opened = crate::os::open_archive(&file.full_path())?;
+            if crate::archive::Stamp::of(&opened)? != expected {
+                return Err(changed());
+            }
+        }
     }
     // The scan may already be stale when the worker first reaches disk. A prompt
     // for a file can never authorize a recursive operation on its replacement.
@@ -264,6 +286,7 @@ mod tests {
     fn to_delete(root: PathBuf, path: &[&str], file_type: FileType) -> FileToDelete {
         FileToDelete {
             inside_archive: false,
+            scanned_file: None,
             scanned_inode: 0,
             scanned_device: 0,
             identity: None,
@@ -289,7 +312,13 @@ mod tests {
         )
         .unwrap();
         let mut tree = crate::FileTree::new(crate::Folder::new(&dir), &dir);
-        tree.add_entry(Default::default(), &tree.path_in_filesystem.join(name));
+        tree.add_entry(
+            crate::scan::EntryMeta {
+                apparent: path.metadata().unwrap().len(),
+                ..Default::default()
+            },
+            &tree.path_in_filesystem.join(name),
+        );
         assert!(tree.expand_archive(
             name.as_ref(),
             &crate::archive::read_index(&path).unwrap().members

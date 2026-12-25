@@ -177,6 +177,22 @@ impl Target {
         &self.path
     }
 
+    /// Resolve a batch from one tree, checking each archive only once.
+    /// Every member of a backing file has the same stamp in that tree. Record
+    /// the first attempt even on failure so a stale ZIP is not reopened for
+    /// every marked member. Start with a fresh set for each action.
+    #[must_use]
+    pub fn first_on_disk(&self, seen: &mut ::std::collections::HashSet<PathBuf>) -> Option<&Path> {
+        let backing = self
+            .archive
+            .as_ref()
+            .map_or(self.path(), |archive| &archive.backing);
+        if !seen.insert(backing.to_path_buf()) {
+            return None;
+        }
+        self.on_disk()
+    }
+
     /// The file an external application can act on, if still present as expected.
     #[must_use]
     pub fn on_disk(&self) -> Option<&Path> {
@@ -713,6 +729,30 @@ fn run<R: Wanted, P>(
 mod tests {
     use super::{Kind, hex_dump, sniff, text_lines};
     use image::ImageFormat;
+
+    #[test]
+    fn even_an_unavailable_archive_is_checked_only_once_per_action() {
+        let dir = std::env::temp_dir().join(format!("duscape-reveal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("book.zip");
+        let moved = dir.join("moved.zip");
+        std::fs::write(
+            &archive,
+            crate::archive::stored_zip(&[("a", b"a"), ("b", b"b")]),
+        )
+        .unwrap();
+        let first = super::Target::discover(&archive.join("a"));
+        let second = super::Target::discover(&archive.join("b"));
+        let mut seen = std::collections::HashSet::new();
+        std::fs::rename(&archive, &moved).unwrap();
+        assert!(first.first_on_disk(&mut seen).is_none());
+        std::fs::rename(moved, &archive).unwrap();
+        assert!(second.first_on_disk(&mut seen).is_none());
+        seen.clear();
+        assert_eq!(second.first_on_disk(&mut seen), Some(archive.as_path()));
+        assert!(first.first_on_disk(&mut seen).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn raw_picture_bytes_enforce_the_requested_limit() {

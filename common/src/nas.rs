@@ -107,7 +107,8 @@ pub fn left_out(name: &OsStr, snapshots: bool) -> Option<&'static Known> {
 /// says the folder they are listed in has snapshots, and they are not being walked. `None`
 /// under `snapshots`, or where none of the names is a snapshot folder's.
 ///
-/// What it decides: a Linux walk does not probe shared extents (FIEMAP) under such a folder.
+/// A Linux walk skips FIEMAP for singly linked files under such a folder. Hard links
+/// can span the boundary, so both names still need the same extent accounting.
 /// Every file of a share with snapshots has every extent shared — with the snapshots, which
 /// are left out, so the sharing found changes nothing — and on a Synology's kernel 4.4 the
 /// probe costs 0.5–1.7 ms a file, a hundred times the `lstat`: 80% of the walk. Live reflinks

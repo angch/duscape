@@ -116,6 +116,7 @@ impl Viewer {
     fn after_zoom(&mut self, started: Instant) {
         self.rebuild_nested(started);
         self.sync_board();
+        self.refresh_hover();
         self.want_visible_archives();
     }
 

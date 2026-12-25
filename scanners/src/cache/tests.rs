@@ -472,6 +472,143 @@ fn a_child_only_event_repairs_its_parent_before_re_recording() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Check both the viewer's catch-up and the next saved scan it records.
+fn replay_and_record(scan: CachedScan<'_>, next: &Path) -> [Vec<DirEntries>; 2] {
+    let key = scan.header().key.clone();
+    let replayed = Recorder::new(scan, next, key.clone(), stamp()).collect();
+    settle(|| next.join(key.file_name()).exists());
+    let next = Saved::open(next, &key).unwrap();
+    [replayed, next.directories(&key.root).collect()]
+}
+
+fn child_event(path: &Path, whole: bool) -> Changes {
+    let mut changes = Changes::default();
+    if whole {
+        changes.walked.push(path.to_path_buf());
+    } else {
+        changes.listed.push(path.to_path_buf());
+    }
+    changes
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_only_event_checks_the_parent_row_even_when_the_name_still_opens() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    for link in [false, true] {
+        let dir = temp_dir("changed-row");
+        let root = dir.join("tree");
+        let item = root.join("item");
+        fs::create_dir_all(&item).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        write(&root.join("other/file"), 2 << 20);
+        let cache = dir.join("cache");
+        save(&root, &cache);
+        fs::rename(&item, dir.join("old")).unwrap();
+        if link {
+            symlink("other", &item).unwrap();
+        } else {
+            fs::create_dir(&item).unwrap();
+            write(&item.join("new"), 1 << 20);
+        }
+        let expected = listing_map(&walk_std(&root));
+        for whole in [false, true] {
+            let saved = Saved::open(&cache, &key(&root)).unwrap();
+            let changes = child_event(Path::new("item"), whole);
+            let list = |path: &Path, _| {
+                assert!(!link || path != item, "must not list the link target");
+                list_std(path)
+            };
+            let scan = CachedScan::new(saved, &root, &changes, &list, 2, walker(), "note".into());
+            for pass in replay_and_record(scan, &dir.join(format!("next-{whole}"))) {
+                assert_eq!(listing_map(&pass), expected);
+                if !link {
+                    let (_, row) = pass[0].iter().find(|(name, _)| *name == "item").unwrap();
+                    assert_eq!(row.inode, item.metadata().unwrap().ino());
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_change_at_a_boundary_relists_only_its_parent() {
+    for (name, max_depth) in [("child", Some(2)), ("#snapshot", None)] {
+        let dir = temp_dir("changed-boundary");
+        let root = dir.join("tree");
+        let parent = root.join("parent");
+        let child = parent.join(name);
+        fs::create_dir_all(&parent).unwrap();
+        write(&child, 2 << 20);
+        let cache = dir.join("cache");
+        let key = Key {
+            max_depth,
+            ..key(&root)
+        };
+        Recorder::new(walk_std(&root).into_iter(), &cache, key.clone(), stamp()).count();
+        settle(|| cache.join(key.file_name()).exists());
+        fs::remove_file(&child).unwrap();
+        fs::create_dir(&child).unwrap();
+        write(&child.join("excluded"), 5000);
+        let expected = listing_map(&[list_std(&root).unwrap(), list_std(&parent).unwrap()]);
+        for whole in [false, true] {
+            let saved = Saved::open(&cache, &key).unwrap();
+            let changes = child_event(child.strip_prefix(&root).unwrap(), whole);
+            let list = |path: &Path, _| {
+                assert_eq!(path, parent);
+                list_std(path)
+            };
+            let scan = CachedScan::new(
+                saved,
+                &root,
+                &changes,
+                &list,
+                2,
+                Box::new(|path, _| panic!("walked {path:?}")),
+                "note".into(),
+            );
+            assert_eq!(scan.relisted(), 1);
+            for pass in replay_and_record(scan, &dir.join(format!("next-{whole}"))) {
+                assert_eq!(listing_map(&pass), expected);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_entry_beside_successful_entries_is_retried_without_an_event() {
+    for kept in [1024, 2 << 20] {
+        let dir = temp_dir("partial-retry");
+        let root = dir.join("tree");
+        fs::create_dir(&root).unwrap();
+        write(&root.join("ok"), kept);
+        let mut partial = list_std(&root).unwrap();
+        write(&root.join("recovered"), 4 << 20);
+        partial.fail("stat", Some("recovered".as_ref()), "temporary");
+        let cache = dir.join("cache");
+        let key = key(&root);
+        Recorder::new(std::iter::once(partial), &cache, key.clone(), stamp()).count();
+        settle(|| cache.join(key.file_name()).exists());
+        let saved = Saved::open(&cache, &key).unwrap();
+        let scan = CachedScan::new(
+            saved,
+            &root,
+            &Changes::default(),
+            &lister,
+            2,
+            walker(),
+            "note".into(),
+        );
+        for pass in replay_and_record(scan, &dir.join("next")) {
+            assert_eq!(listing_map(&pass), listing_map(&walk_std(&root)));
+            assert_eq!(pass[0].failed, 0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 fn mount_stamp(mount: &Path) -> Stamp {
     Stamp {
         mounts: vec![MountStamp {

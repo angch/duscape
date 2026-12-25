@@ -63,6 +63,8 @@ struct Mounted {
     /// root: on btrfs every subvolume and snapshot is its own `st_dev`, and they are precisely
     /// where the sharing is.
     reflinks: bool,
+    btrfs: bool,
+    skip_single_links: bool,
     /// What this filesystem's physical extent offsets are offsets *into*, for telling apart the
     /// same offset on two filesystems. The device, except on btrfs: there every subvolume and
     /// snapshot has a device of its own over one shared address space, and a snapshot's files
@@ -85,6 +87,8 @@ impl Mounted {
         Self {
             device,
             reflinks: kind.reflinks,
+            btrfs: kind.btrfs,
+            skip_single_links: false,
             extent_space: kind.extent_space.unwrap_or(device),
             compressed_sizes: kind.compressed_sizes,
             dirblocks: kind.ext.then(|| shared.device_for(device)).flatten(),
@@ -100,14 +104,14 @@ impl Place for Job {
 }
 
 impl Job {
-    /// This directory again, its files not probed for shared extents: see
+    /// This directory again, skipping probes of singly linked files. See
     /// [`libduscape::nas::snapshots_left_out_among`]. Its children inherit it.
     fn unprobed(&self) -> Self {
         Self {
             path: Arc::clone(&self.path),
             depth: self.depth,
             on: Mounted {
-                reflinks: false,
+                skip_single_links: true,
                 ..self.on.clone()
             },
         }
@@ -115,7 +119,7 @@ impl Job {
 }
 
 /// What a directory notes when its files are not probed for shared extents.
-const NOT_PROBED: &str = "shared extents not probed under this folder: its snapshots are left \
+const NOT_PROBED: &str = "shared extents not probed for singly linked files under this folder: its snapshots are left \
     out, and every extent is shared with them (--snapshots walks and probes them); a reflink \
     inside it is counted once each";
 
@@ -323,16 +327,24 @@ fn inspect(
     // or FUSE mount reached part-way through a scan must not be probed: those are excluded by
     // magic number rather than by device, which also lets btrfs subvolumes and a second XFS
     // volume be probed, and they are exactly where the sharing lives.
-    let may_share = job.on.reflinks && device == job.on.device && kind == FileType::RegularFile;
+    // Even under a snapshot exclusion a hard link may have a second
+    // name outside it. Ask about both so a third, cloned file is reconciled
+    // whichever name was charged first.
+    let may_share = job.on.reflinks
+        && (!job.on.skip_single_links || stat.stx_nlink > 1)
+        && device == job.on.device
+        && kind == FileType::RegularFile;
     // An inode charge cannot later be reconciled with an extent charge for its
     // clone. Probe multiply linked candidates before choosing the ledger key.
     let small = may_share
         && (super::refine::REFINE_ABOVE_BYTES..reflink::PROBE_ABOVE_BYTES).contains(&allocated)
-        && stat.stx_size > 2048;
+        // The inline-data shortcut is specific to btrfs. On XFS even a
+        // one-byte file can have a whole shared block.
+        && (!job.on.btrfs || stat.stx_size > 2048);
     let shared_extent = if (may_share && allocated >= reflink::PROBE_ABOVE_BYTES)
         || (small && stat.stx_nlink > 1)
     {
-        reflink::shared_identity(dir, name, job.on.extent_space).unwrap_or(0)
+        reflink::shared_identity(dir, name, job.on.extent_space, None).unwrap_or(0)
     } else {
         0
     };
@@ -437,12 +449,13 @@ fn read_directory(
             .expect("stored with its NUL")
     };
 
-    // A share whose snapshots are listed here and left out: none of its files, nor its
-    // folders', is probed for shared extents — every extent is shared with the snapshots,
+    // A share whose snapshots are listed here and left out: only its hard-linked files and its
+    // subfolders' hard-linked files are probed for shared extents — every extent is shared with the snapshots,
     // which are not counted, and on a NAS's kernel the probe is most of the walk. Decided
     // from the names before any file is looked at, so the share's own files are spared too.
     let unprobed_job;
     let job = if job.on.reflinks
+        && !job.on.skip_single_links
         && let Some(known) = libduscape::nas::snapshots_left_out_among(
             listed
                 .iter()
@@ -670,7 +683,7 @@ pub(crate) fn walk_within(
         path: Arc::clone(&root),
         depth: 0,
         on: Mounted {
-            reflinks: root_kind.reflinks && shared.unprobed_above.is_none(),
+            skip_single_links: shared.unprobed_above.is_some(),
             // Asked of a part of a scan alone: the scan's own root is shown by no mount before
             // it that is inside it.
             shown_already: (scan_root != &*root)

@@ -143,6 +143,36 @@ unsafe extern "system" {
 /// read it — closed when dropped.
 struct InfoHandle(*mut core::ffi::c_void);
 
+/// Use the same NTFS or ReFS identity as the directory walker. The old
+/// handle information alone drops the high half of a ReFS file number.
+pub(crate) fn scan_file_id(handle: std::os::windows::io::RawHandle, volume: u32, low: u64) -> u64 {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
+    let mut id = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: windows_sys::Win32::Storage::FileSystem::FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: the caller holds the handle open and id is the requested output buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    let (low, high) = if ok == 0 {
+        (low, 0)
+    } else {
+        let [a, b] = id.FileId.Identifier.as_chunks::<8>().0 else {
+            unreachable!()
+        };
+        (u64::from_le_bytes(*a), u64::from_le_bytes(*b))
+    };
+    crate::metafiles::fold_file_id(low, high, u64::from(volume))
+}
+
 /// The volume and file number of an already open file.
 pub(crate) fn open_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
@@ -153,7 +183,11 @@ pub(crate) fn open_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> 
     }
     Ok((
         u64::from(info.dwVolumeSerialNumber),
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        scan_file_id(
+            file.as_raw_handle(),
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ),
     ))
 }
 
@@ -444,7 +478,11 @@ pub fn file_identity(path: &::std::path::Path) -> FileIdentity {
     };
     let (index, links) = handle.file_info().map_or((0, 1), |info| {
         (
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            scan_file_id(
+                handle.0,
+                info.dwVolumeSerialNumber,
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            ),
             u64::from(info.nNumberOfLinks),
         )
     });

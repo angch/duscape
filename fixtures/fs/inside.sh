@@ -219,6 +219,24 @@ copy_on_write() {
   # full, by design.
   check "$fs: reflink clones held once, small ones too" "$((all - clones - small))" \
     "$(duscape_total "$c")"
+
+  # Two names for one inode on opposite sides of a snapshot exclusion.
+  # Its external clone makes FIEMAP report sharing even in the included branch.
+  local mixed=$at/mixed
+  as_user bash -c "
+    mkdir -p '$mixed/a' '$mixed/b/#snapshot' &&
+    head -c 8192 /dev/urandom >'$mixed/a/original' &&
+    ln '$mixed/a/original' '$mixed/b/alias' &&
+    cp --reflink=always '$mixed/a/original' '$at/external' && sync" || {
+    fail "$fs: mixed probing" "cannot create linked clone fixture"; return; }
+  check "$fs: hard links across probing policies" "$(inode_oracle disk "$mixed")" "$(duscape_total "$mixed")"
+  if [ "$fs" = xfs ]; then
+    as_user bash -c "
+      mkdir '$at/tiny' && head -c 1024 /dev/urandom >'$at/tiny/a' &&
+      cp --reflink=always '$at/tiny/a' '$at/tiny/b' && sync" || {
+      fail "$fs: small clones" "cannot create tiny clone fixture"; return; }
+    check "$fs: 1 KiB clones share a block" "$(( $(stat -c %b "$at/tiny/a") * 512 ))" "$(duscape_total "$at/tiny")"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------

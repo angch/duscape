@@ -2388,6 +2388,286 @@ mod carried_over {
     }
 
     #[test]
+    fn a_delete_and_a_rescan_can_finish_in_either_order() {
+        for order in [
+            "absent",
+            "replacement",
+            "outdated",
+            "delete-first",
+            "nested",
+        ] {
+            let fixture = on_disk("overlapping-delete");
+            let folder = fixture.join("big");
+            let mut target = Vec::new();
+            let dir = if order == "nested" {
+                target.push(OsString::from("big"));
+                &fixture
+            } else {
+                &folder
+            };
+            let (mut viewer, rescans) = with_rescans(dir);
+            viewer.start_rescan(target.clone());
+            target.push(OsString::from("inside"));
+            viewer.reveal(target.clone(), true);
+            let (id, before) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let moved = fixture.join("moved");
+            let files = viewer.targets();
+            viewer
+                .start_delete(
+                    files,
+                    true,
+                    move |file, _| {
+                        let path = file.full_path();
+                        fs::rename(&path, &moved).unwrap();
+                        if order == "replacement" {
+                            fs::create_dir(&path).unwrap();
+                            fs::write(path.join("new"), b"new").unwrap();
+                        } else if order == "nested" {
+                            // A new file of the same length in a locally grafted folder.
+                            fs::write(path, vec![b'y'; 3000]).unwrap();
+                            fs::remove_file(&moved).unwrap();
+                        }
+                        Ok(())
+                    },
+                    move |id, ended| tx.send((id, ended)).unwrap(),
+                )
+                .unwrap();
+            let (delete_id, ended) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Choose which listing reached the window first, without racing threads.
+            if order == "delete-first" {
+                assert!(viewer.delete_done(delete_id, &ended).is_none());
+                viewer.rescan_done(id, before);
+            } else {
+                let reply = if order == "outdated" {
+                    before
+                } else {
+                    let (fresh, _) = scan_into_tree(&folder, options());
+                    Outcome::Scanned(Box::new(fresh), Duration::ZERO, Default::default())
+                };
+                viewer.rescan_done(id, reply);
+                assert!(viewer.delete_done(delete_id, &ended).is_none());
+                if order == "replacement" {
+                    assert!(viewer.tree.contains_path(&["inside".into(), "new".into()]));
+                } else if order == "nested" {
+                    assert!(viewer.tree.contains_path(&target));
+                    assert!(viewer.tree.contains_path(&["medium.txt".into()]));
+                }
+            }
+            if order != "absent" {
+                let (next, result) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_ne!(next, id);
+                viewer.rescan_done(next, result);
+            }
+            assert_eq!(
+                viewer.tree.contains_path(&target),
+                matches!(order, "replacement" | "nested")
+            );
+            assert_eq!(
+                viewer.tree.total_sizes(),
+                scan_into_tree(dir, options()).0.total_sizes()
+            );
+            assert!(viewer.delete_done(delete_id, &ended).is_none());
+            assert_eq!(viewer.tree.space_freed.apparent, 3000);
+            fs::remove_dir_all(fixture).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_blocked_move_cannot_add_a_placed_row_to_the_delete_batch() {
+        let dir = on_disk("blocked-move");
+        for top in [true, false] {
+            let (mut viewer, _) = viewer_on(&dir);
+            viewer.set_tree_view(true);
+            if top {
+                assert_eq!(cursor_of(&viewer).as_deref(), Some("big"));
+                viewer.arrow(Direction::Up, false);
+                viewer.jump(Jump::Home, false);
+                viewer.jump(Jump::PageUp, false);
+            } else {
+                viewer.select_row(vec!["tiny.txt".into()], false);
+                viewer.arrow(Direction::Down, false);
+                viewer.jump(Jump::End, false);
+                viewer.jump(Jump::PageDown, false);
+            }
+            assert!(!viewer.chosen);
+            ctrl_click(&mut viewer, "medium.txt");
+            let files = viewer.targets();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].full_path(), dir.join("medium.txt"));
+            assert!(
+                deleting::confirmation(&files, true)
+                    .title
+                    .contains("medium.txt")
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_archive_keeps_its_marks_and_cursor_while_its_index_is_read_again() {
+        let root = on_disk("unchanged-archive");
+        let archive = root.join("books.zip");
+        fs::write(
+            &archive,
+            libduscape::archive::stored_zip(&[("member.txt", b"inside")]),
+        )
+        .unwrap();
+        let (mut viewer, rescans) = with_rescans(&root);
+        viewer.start_idle();
+        let (id, result) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
+        viewer.rescan_done(id, result);
+        ctrl_click(&mut viewer, "medium.txt");
+        ctrl_click(&mut viewer, "books.zip");
+        let selected = |viewer: &Viewer| {
+            assert_eq!(
+                viewer.target_paths(),
+                [root.join("medium.txt"), archive.clone()]
+            );
+            assert_eq!(cursor_of(viewer).as_deref(), Some("books.zip"));
+            assert_eq!(viewer.anchor, viewer.cursor);
+        };
+        selected(&viewer);
+        rescan_all(&mut viewer, &rescans);
+        selected(&viewer);
+        let (id, result) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
+        viewer.rescan_done(id, result);
+        selected(&viewer);
+
+        fs::remove_file(&archive).unwrap();
+        fs::create_dir(&archive).unwrap();
+        rescan_all(&mut viewer, &rescans);
+        assert_eq!(viewer.target_paths(), [root.join("medium.txt")]);
+        assert!(viewer.cursor.is_none() && viewer.anchor.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_archive_mark_cannot_transfer_to_a_different_file_number_or_device() {
+        let root = on_disk("archive-identity");
+        let name = OsStr::new("books.zip");
+        let listing = |device, inode| {
+            let mut tree = FileTree::new(Folder::new(&root), &root);
+            let mut rows = libduscape::DirEntries::new(Arc::from(root.as_path()));
+            rows.inode_space = Some(device);
+            rows.push(
+                name,
+                EntryMeta {
+                    inode,
+                    ..meta(1000, false)
+                },
+            );
+            tree.add_dir_entries(rows);
+            tree
+        };
+        for (device, inode) in [(1, 11), (2, 10)] {
+            let mut viewer = Viewer::new(&root, SizeKind::Apparent, 1);
+            viewer.resize(1200.0, 800.0);
+            let mut before = listing(1, 10);
+            assert!(before.expand_archive(Path::new(name), &[]));
+            viewer.finish_scan(before);
+            ctrl_click(&mut viewer, "books.zip");
+            assert_eq!(viewer.marked_count(), 1);
+            let (tx, rx) = mpsc::channel();
+            viewer.enable_rescans(Rescanner::new(
+                options(),
+                Arc::new(AtomicBool::new(true)),
+                move |id, _| {
+                    let _ = tx.send(id);
+                },
+            ));
+            viewer.rescan_all();
+            let id = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            viewer.rescan_done(
+                id,
+                Outcome::Scanned(
+                    Box::new(listing(device, inode)),
+                    Duration::ZERO,
+                    Default::default(),
+                ),
+            );
+            assert!(viewer.target_rows().is_empty());
+            assert!(!viewer.chosen && viewer.anchor.is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn right_on_an_open_empty_folder_stays_off_the_next_sibling() {
+        let root = on_disk("empty-siblings");
+        for name in ["empty-a", "empty-b"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let (mut viewer, _) = viewer_on(&root);
+        viewer.set_tree_view(true);
+        for index in viewer.rows.len() - 2..viewer.rows.len() {
+            let row = viewer.rows[index].path.clone();
+            viewer.select_row(row.clone(), true);
+            viewer.arrow(Direction::Right, false);
+            assert!(viewer.cursor_entry().unwrap().open);
+            viewer.arrow(Direction::Right, false);
+            assert_eq!(viewer.target_rows(), [row]);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revealing_members_checks_each_archive_and_falls_back_only_without_a_target() {
+        let root = on_disk("reveal-archive");
+        let archive = root.join("books.zip");
+        fs::write(
+            &archive,
+            libduscape::archive::stored_zip(&[("a", b"a"), ("b", b"b")]),
+        )
+        .unwrap();
+        let (mut viewer, rescans) = with_rescans(&root);
+        viewer.start_idle();
+        let (id, result) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
+        viewer.rescan_done(id, result);
+        viewer.select(None, false);
+        assert!(viewer.reveal_paths().is_empty());
+        assert_eq!(viewer.reveal_paths_or_folder(), std::slice::from_ref(&root));
+
+        viewer.toggle_row(
+            viewer
+                .rows
+                .iter()
+                .position(|row| row.path == ["books.zip"])
+                .unwrap(),
+        );
+        viewer.marked.replace([
+            vec!["books.zip".into(), "a".into()],
+            vec!["medium.txt".into()],
+            vec!["books.zip".into(), "b".into()],
+        ]);
+        assert_eq!(
+            viewer.reveal_paths(),
+            [archive.clone(), root.join("medium.txt")]
+        );
+        fs::rename(&archive, root.join("saved.zip")).unwrap();
+        fs::create_dir(&archive).unwrap();
+        assert_eq!(viewer.reveal_paths_or_folder(), [root.join("medium.txt")]);
+        assert!(viewer.enter(OsStr::new("books.zip")));
+        assert!(!viewer.target_rows().is_empty());
+        assert!(viewer.reveal_paths_or_folder().is_empty());
+        viewer.mark_all();
+        assert_eq!(viewer.marked_count(), 2);
+        assert!(viewer.reveal_paths().is_empty());
+        viewer.clear_marks();
+        viewer.select(None, false);
+        assert!(viewer.reveal_paths_or_folder().is_empty());
+        fs::remove_dir(&archive).unwrap();
+        fs::rename(root.join("saved.zip"), &archive).unwrap();
+        assert_eq!(
+            viewer.reveal_paths_or_folder(),
+            std::slice::from_ref(&archive)
+        );
+        viewer.mark_all();
+        assert_eq!(viewer.reveal_paths(), [archive]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_replacement_directory_cannot_supply_a_virtual_members_preview_or_inherit_its_mark() {
         use libduscape::preview::{Contents, sniff};
         let fixture = on_disk("archive-replaced");
@@ -2419,6 +2699,7 @@ mod carried_over {
         let assert_stale = |viewer: &mut Viewer| {
             assert!(viewer.open_in_hand().is_none());
             assert!(viewer.reveal_paths().is_empty());
+            assert!(viewer.reveal_paths_or_folder().is_empty());
             assert!(matches!(text.read(), Contents::Info(_)));
             assert!(image.picture_bytes(1024).is_err());
             assert!(image.decode_picture(kind).is_err());
@@ -2590,6 +2871,49 @@ mod carried_over {
         ::std::thread::sleep(PEEK + Duration::from_millis(10));
         assert!(viewer.peek_tick());
         assert_eq!(viewer.shown().expect("shown").0, [name]);
+    }
+
+    #[test]
+    fn a_stationary_pointer_follows_the_new_tile_after_zoom() {
+        let fixture = on_disk("zoom-hover");
+        let dir = fixture.join("sub");
+        fs::create_dir(&dir).unwrap();
+        for (name, size) in [
+            ("first.txt", 8000),
+            ("second.txt", 4000),
+            ("third.txt", 1000),
+        ] {
+            fs::write(dir.join(name), vec![b'x'; size]).unwrap();
+        }
+        let (mut viewer, _) = viewer_on(&dir);
+        viewer.jump(Jump::End, false);
+        let (x, y) = center_of(&viewer, "first.txt");
+        viewer.hover_at(x, y);
+        for (step, expected) in [
+            (Viewer::zoom_in as fn(&mut Viewer), "second.txt"),
+            (Viewer::zoom_out, "first.txt"),
+            (Viewer::zoom_in, "second.txt"),
+            (Viewer::reset_zoom, "first.txt"),
+        ] {
+            viewer.hover_target.as_mut().unwrap().1 -= PEEK;
+            assert!(viewer.peek_tick());
+            assert_ne!(viewer.shown_entry().unwrap().name, expected);
+            step(&mut viewer);
+            assert!(matches!(viewer.hit(x, y), Hit::Tile(name) if name == expected));
+            assert!(viewer.peek.is_none() && viewer.peek_due().is_some());
+            assert_eq!(viewer.hover_target.as_ref().unwrap().0, [expected]);
+        }
+        viewer.hover_target.as_mut().unwrap().1 -= PEEK;
+        assert!(viewer.peek_tick());
+        assert!(
+            viewer
+                .wanted_preview()
+                .unwrap()
+                .1
+                .path()
+                .ends_with("first.txt")
+        );
+        fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]

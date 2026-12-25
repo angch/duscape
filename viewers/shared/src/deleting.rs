@@ -4,6 +4,8 @@
 //! box this lays out once [`SHOW_AFTER`] has passed, with a Cancel button, and hands the
 //! outcome to [`crate::state::Viewer::delete_done`] when the thread reports.
 
+use ::std::collections::HashSet;
+use ::std::ffi::OsString;
 use ::std::path::Path;
 use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,6 +175,9 @@ pub struct Deletion {
     /// Whether the space comes back (deleted for good) or only moves (to a Trash).
     pub freed: bool,
     pub(crate) preparing: bool,
+    /// Rescans that landed before the worker reported. A row in one of
+    /// these listings may already be a replacement at the deleted name.
+    pub(crate) refreshed: HashSet<Vec<OsString>>,
     started: Instant,
     shared: Arc<Shared>,
     /// The entries in all, as the tree counted them.
@@ -217,6 +222,7 @@ impl Deletion {
             files: Vec::new(),
             freed: false,
             preparing: true,
+            refreshed: HashSet::new(),
             started: Instant::now(),
             shared,
             total,
@@ -301,6 +307,7 @@ impl Deletion {
             files,
             freed,
             preparing: false,
+            refreshed: HashSet::new(),
             started: Instant::now(),
             shared,
             total,
@@ -458,6 +465,7 @@ mod tests {
 
     fn file(name: &str, descendants: Option<u64>) -> FileToDelete {
         FileToDelete {
+            scanned_file: None,
             scanned_inode: 0,
             scanned_device: 0,
             inside_archive: false,

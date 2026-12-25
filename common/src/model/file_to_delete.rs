@@ -16,9 +16,11 @@ pub struct FileToDelete {
     pub sizes: Sizes,
     /// A virtual member stays ineligible even if a real directory replaces its archive.
     pub inside_archive: bool,
-    /// Directory file number from the scan, zero when unavailable.
+    /// The scanned leaf's length and any stamp from its opened archive.
+    pub scanned_file: Option<crate::delete::ScannedFile>,
+    /// File number from the scan, zero when unavailable.
     pub scanned_inode: u64,
-    /// Device of the listed directory, zero when unknown.
+    /// Device of the listing, zero when unknown.
     pub scanned_device: u64,
     /// Identity captured before the viewer presents its confirmation. Direct callers can
     /// leave this empty to request deletion of the entry currently at the supplied path.
@@ -48,25 +50,38 @@ impl FileToDelete {
     /// [`crate::delete::prepare`] on a worker before presenting a confirmation.
     #[must_use]
     pub fn unconfirmed(tree: &FileTree, relative: &[OsString]) -> Option<Self> {
-        let entry = tree.get_current_folder().path(relative)?;
-        let (kind, descendants) = match entry {
-            FileOrFolder::File(_) => (FileType::File, None),
-            // A virtual folder represents a single file when deleting it.
-            FileOrFolder::Folder(folder) if folder.is_archive() => (FileType::File, None),
-            FileOrFolder::Folder(folder) => (
-                FileType::Folder,
-                folder.fully_listed().then_some(folder.num_descendants),
+        let (name, parents) = relative.split_last()?;
+        let parent = tree.get_current_folder().folder_at(parents)?;
+        let (entry, scanned) = parent.scanned_entry(name)?;
+        let descendants = match entry {
+            FileOrFolder::Folder(folder) if !folder.is_archive() && folder.fully_listed() => Some(
+                folder
+                    .num_descendants
+                    .saturating_sub(folder.archive_descendants),
             ),
+            _ => None,
         };
         let sizes = entry.sizes();
-        Some(Self::selection(
+        let mut target = Self::selection(
             tree,
             relative,
-            kind,
+            scanned.kind,
             descendants,
             sizes.get(tree.shown),
             sizes,
-        ))
+        );
+        target.scanned_inode = scanned.inode;
+        target.scanned_device = scanned.device;
+        if scanned.kind == FileType::File {
+            target.scanned_file = Some(crate::delete::ScannedFile {
+                len: sizes.apparent as u64,
+                archive: match entry {
+                    FileOrFolder::Folder(folder) => folder.archive_stamp.as_deref().copied(),
+                    FileOrFolder::File(_) => None,
+                },
+            });
+        }
+        Some(target)
     }
 
     fn selection(
@@ -77,9 +92,6 @@ impl FileToDelete {
         size: u128,
         sizes: Sizes,
     ) -> Self {
-        let directory = (file_type == FileType::Folder)
-            .then(|| tree.get_current_folder().folder_at(relative))
-            .flatten();
         let mut path_to_file = Vec::with_capacity(tree.current_folder_names.len() + relative.len());
         path_to_file.extend(tree.current_folder_names.iter().cloned());
         path_to_file.extend(relative.iter().cloned());
@@ -94,8 +106,9 @@ impl FileToDelete {
             size,
             sizes,
             inside_archive,
-            scanned_inode: directory.map_or(0, super::Folder::scanned_inode),
-            scanned_device: directory.map_or(0, |folder| folder.scanned_device),
+            scanned_inode: 0,
+            scanned_device: 0,
+            scanned_file: None,
             identity: None,
         }
     }

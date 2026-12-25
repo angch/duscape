@@ -409,7 +409,7 @@ impl Board {
     }
     pub fn zoom_in(&mut self, folder: &Folder) {
         // The last entry stays: zoomed past a folder's only one, the board was blank.
-        if self.zoom_level < self.files.len() && self.files.len() > 1 {
+        if self.zoom_level < self.listing.len().saturating_sub(1) {
             self.zoom_level += 1;
             self.refile(folder);
             self.fill();

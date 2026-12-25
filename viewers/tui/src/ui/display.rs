@@ -61,7 +61,7 @@ fn draw_modal(frame: &mut Frame, mode: &UiMode, keys: &Keybinds, deleting: bool)
         UiMode::DeleteFiles { files, .. } => {
             frame.render_widget(MessageBox::new(files, deleting, keys), area);
         }
-        UiMode::ErrorMessage(message) => frame.render_widget(ErrorBox::new(message), area),
+        UiMode::ErrorMessage(message) => frame.render_widget(ErrorBox::new(message, keys), area),
         UiMode::Exiting { .. } => frame.render_widget(ConfirmBox(keys), area),
         UiMode::WarningMessage => frame.render_widget(WarningBox::new(), area),
         UiMode::Loading | UiMode::Normal | UiMode::ScreenTooSmall => {}

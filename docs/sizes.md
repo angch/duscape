@@ -31,7 +31,11 @@ Hard links use the filesystem identifier and inode together. In particular, two 
 subvolumes can reuse an inode number even when they share a physical address space.
 On XFS and btrfs the walker probes small, multiply linked candidates before charging
 their inode. It can then recognize a reflink of a hard-linked original in the second
-pass. The serial scan and `--issues` also finish this pass before reporting totals.
+pass. This also applies to hard links under a folder whose snapshots are excluded.
+Singly linked files under that folder still skip extent probing. On XFS the second
+pass checks even files of 2 KiB or less when they occupy at least a 4 KiB block.
+On btrfs the walker skips these short files because they typically live inline.
+The serial scan and `--issues` also finish this pass before reporting totals.
 
 For identical shared extents, each folder counts the allocation once and each distinct
 logical length once. For example, an 8 KiB file and a copy extended to 128 MiB with a

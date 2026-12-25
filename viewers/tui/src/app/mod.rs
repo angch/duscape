@@ -286,16 +286,27 @@ where
             self.render();
         }
     }
-    /// The file to preview: the entry in hand, when it is a file and it is the only one chosen.
+    /// A single mark still takes precedence over the cursor, which may be on
+    /// the entry just unmarked. Use the same target for preview and deletion.
+    fn single_target(&self) -> Option<&OsString> {
+        match self.marked.as_slice() {
+            [] => match self.focus() {
+                Focus::List => Some(&self.board.listing()[self.list_position()?].name),
+                Focus::Treemap => Some(&self.board.currently_selected()?.name),
+            },
+            [path] => path.first(),
+            _ => None,
+        }
+    }
     fn preview_target(&self) -> Option<Target> {
-        if self.marked.len() > 1 {
+        let name = self.single_target()?;
+        let FileOrFolder::File(_) = self.file_tree.item_in_current_folder(name)? else {
             return None;
-        }
-        let entry = self.selected_entry()?;
-        if entry.file_type != libduscape::tiles::FileType::File {
-            return None;
-        }
-        Some(Target::in_tree(&self.file_tree, &[entry.name]))
+        };
+        Some(Target::in_tree(
+            &self.file_tree,
+            ::std::slice::from_ref(name),
+        ))
     }
     /// Ask for a preview if what should be shown has changed since it was last asked for.
     fn update_preview(&mut self) {
@@ -343,17 +354,20 @@ where
                 libduscape::format::DisplaySize(size as f64)
             );
         }
-        let Some(entry) = self.selected_entry() else {
+        let Some(name) = self.single_target() else {
             return String::new();
         };
-        let mut caption = entry.name.to_string_lossy().into_owned();
-        if entry.file_type == libduscape::tiles::FileType::Folder {
+        let Some(entry) = self.file_tree.item_in_current_folder(name) else {
+            return String::new();
+        };
+        let mut caption = name.to_string_lossy().into_owned();
+        if matches!(entry, FileOrFolder::Folder(_)) {
             caption.push('/');
         }
         let _ = write!(
             caption,
             " · {}",
-            libduscape::format::DisplaySize(entry.size as f64)
+            libduscape::format::DisplaySize(entry.size(self.file_tree.shown) as f64)
         );
         if let Some(description) = self.preview.picture_description() {
             let _ = write!(caption, " · {description}");
@@ -498,12 +512,9 @@ where
         self.render();
     }
     pub fn exit(&mut self) {
+        // The instruction loop returns on this flag. Let dropping the app close the
+        // event queue. Sending here could wait on a worker blocked sending back to us.
         self.is_running = false;
-        // here we do a blocking send rather than a try_send
-        // because we want to make sure that if the receiver
-        // is active, it received this event so that the app
-        // would exit cleanly
-        let _ = self.event_sender.send(Event::AppExit);
     }
     pub fn handle_enter(&mut self) {
         if self.focus() == Focus::List {
@@ -620,6 +631,7 @@ where
         };
         // From the anchor towards the cursor, so the copy lists them in the order swept.
         let range = swept(from, to).map(|index| vec![listing[index].name.clone()]);
+        self.last_click = None;
         self.marked.replace(base.into_iter().chain(range));
         self.copy_marked(now);
     }
@@ -656,7 +668,6 @@ where
             return;
         };
         self.mark_from(&anchor, base, to, now);
-        self.last_click = None;
         self.cursor_chosen = true;
         self.select_clicked(clicked_in, tile, name);
         self.render();
@@ -691,6 +702,8 @@ where
         self.render();
     }
     fn clear_marks(&mut self) {
+        // Plain moves and folder changes also end a sequence of mouse clicks.
+        self.last_click = None;
         self.marked.clear();
         self.mark_range = None;
     }
@@ -739,6 +752,7 @@ where
         })
     }
     fn focus_list(&mut self) {
+        self.last_click = None;
         self.focus = Focus::List;
         // Carry over the selected tile even when the list remembered a different entry.
         if let Some(index) = self.board.selected_listing_index() {
@@ -751,6 +765,7 @@ where
         }
     }
     fn focus_treemap(&mut self) {
+        self.last_click = None;
         self.focus = Focus::Treemap;
         // Carry the list's entry over, if it has a tile to select.
         self.sync_board_to_list();
@@ -861,24 +876,22 @@ where
             });
         // A plain click starts over, as in any file manager; a right click copies one path and
         // leaves a multi-selection alone.
-        if button == MouseButton::Left {
-            self.clear_marks();
-        }
-        match (button, double) {
-            (MouseButton::Left, true) => self.enter_named(&name),
-            (MouseButton::Left | MouseButton::Right, _) => {
-                if !double {
-                    self.last_click = Some((button, name.clone(), now));
+        match button {
+            MouseButton::Left => {
+                self.clear_marks();
+                if double && self.enter_named(&name) {
+                    return;
                 }
-                if button == MouseButton::Right {
-                    self.copy_path(&name, double, now);
-                }
-                self.cursor_chosen = true;
-                self.select_clicked(clicked_in, tile, name);
-                self.render();
             }
-            (MouseButton::Middle, _) => {}
+            MouseButton::Right => self.copy_path(&name, double, now),
+            MouseButton::Middle => return,
         }
+        if !double {
+            self.last_click = Some((button, name.clone(), now));
+        }
+        self.cursor_chosen = true;
+        self.select_clicked(clicked_in, tile, name);
+        self.render();
     }
     /// The entry whose row in the side panel is at a screen cell, if the panel is showing.
     fn side_panel_entry_at(&self, column: u16, row: u16) -> Option<OsString> {
@@ -935,22 +948,24 @@ where
     }
     /// Enter the folder `name` in the current folder. A file is not entered, and leaves nothing
     /// for Esc to undo: the place to come back to is recorded only when a folder is entered.
-    fn enter_named(&mut self, name: &OsStr) {
-        if let Some(FileOrFolder::Folder(_)) = self.file_tree.item_in_current_folder(name) {
-            self.clear_marks();
-            self.board.record_zoom_level();
-            self.file_tree.enter_folder(name);
-            self.board.reset_zoom_index();
-            self.board.reset_selected_index();
-            self.list_cursor = ListCursor::Top;
-            self.cursor_chosen = false;
-            self.render_and_update_board();
-            // Arriving with the list in hand, start at its top, so the highlight is visible.
-            if self.focus() == Focus::List && !self.board.listing().is_empty() {
-                self.set_list_cursor(0);
-                self.render();
-            }
+    fn enter_named(&mut self, name: &OsStr) -> bool {
+        let Some(FileOrFolder::Folder(_)) = self.file_tree.item_in_current_folder(name) else {
+            return false;
+        };
+        self.clear_marks();
+        self.board.record_zoom_level();
+        self.file_tree.enter_folder(name);
+        self.board.reset_zoom_index();
+        self.board.reset_selected_index();
+        self.list_cursor = ListCursor::Top;
+        self.cursor_chosen = false;
+        self.render_and_update_board();
+        // Arriving with the list in hand, start at its top, so the highlight is visible.
+        if self.focus() == Focus::List && !self.board.listing().is_empty() {
+            self.set_list_cursor(0);
+            self.render();
         }
+        true
     }
     pub fn go_up(&mut self) {
         self.clear_marks();
@@ -986,11 +1001,11 @@ where
     }
     /// What `d` would delete: every marked entry, in the order marked, or else the one in hand.
     pub fn get_files_to_delete(&self) -> Vec<FileToDelete> {
-        if self.marked.is_empty() {
+        if self.marked.len() <= 1 {
             return self
-                .selected_entry()
-                .and_then(|entry| {
-                    FileToDelete::unconfirmed(&self.file_tree, ::std::slice::from_ref(&entry.name))
+                .single_target()
+                .and_then(|name| {
+                    FileToDelete::unconfirmed(&self.file_tree, ::std::slice::from_ref(name))
                 })
                 .into_iter()
                 .collect();

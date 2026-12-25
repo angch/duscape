@@ -566,6 +566,7 @@ impl FileTree {
         } = rescanned;
         let old = self.base_folder.folder_at(relative)?;
         let old_balance = old.listing_balance;
+        let old_virtual = old.archive_descendants;
         if new_folder.scanned_inode == 0 {
             new_folder.scanned_inode = old.scanned_inode;
         }
@@ -579,6 +580,8 @@ impl FileTree {
         let (last, parents) = relative.split_last()?;
         let folder = self.base_folder.change_along(parents, |folder| {
             folder.listing_balance += new_folder.listing_balance - old_balance;
+            folder.archive_descendants = folder.archive_descendants.saturating_sub(old_virtual)
+                + new_folder.archive_descendants;
             folder.sizes = folder.sizes.saturating_sub(old_size) + new_size;
             folder.num_descendants =
                 folder.num_descendants.saturating_sub(old_descendants) + new_descendants;
@@ -661,18 +664,32 @@ impl FileTree {
             crate::model::drop_later(contents);
             return false;
         };
+        let inode = parent.file_inode(name);
         let Some(entry @ FileOrFolder::File(_)) = parent.contents.get_mut(name) else {
             crate::model::drop_later(contents);
             return false;
         };
+        // The first visibility request can be long after the listing. Never
+        // combine a replacement's index with the old file's accounting.
+        if let Some(stamp) = &contents.0.archive_stamp
+            && (u128::from(stamp.len) != entry.sizes().apparent
+                || (inode != 0 && inode != stamp.id.1)
+                || (parent.scanned_device != 0 && parent.scanned_device != stamp.id.0))
+        {
+            crate::model::drop_later(contents);
+            return false;
+        }
         let ArchiveContents(mut inside) = contents;
         inside.sizes = entry.sizes();
         inside.archive = true;
         self.archives_dirty |= !self.archives.is_empty();
         let added = inside.num_descendants;
+        inside.archive_descendants = added;
         *entry = FileOrFolder::Folder(inside);
-        self.base_folder
-            .change_along(parents, |folder| folder.num_descendants += added);
+        self.base_folder.change_along(parents, |folder| {
+            folder.num_descendants += added;
+            folder.archive_descendants += added;
+        });
         true
     }
 
@@ -757,7 +774,9 @@ impl FileTree {
         let failed = directory.failed != 0;
         let listing = Listing {
             complete: !failed && unlisted.is_zero() && directory.issues.is_empty(),
-            failed,
+            // Exclusion notes are part of the same bounded, whole-tree report
+            // as read failures. A graft cannot subtract or replace either.
+            failed: failed || !directory.issues.is_empty(),
             space: directory.inode_space.unwrap_or(directory.extent_space),
         };
         self.issues.merge(directory.take_issues());
@@ -776,18 +795,25 @@ impl FileTree {
     /// sum they stood in for is taken back from the folder and its ancestors. A folder with
     /// nothing unlisted is left alone. Returns whether the tree changed.
     pub fn fill(&mut self, dir_path: &Path, listing: &DirEntries) -> bool {
+        self.try_fill(dir_path, listing).unwrap_or(false)
+    }
+
+    /// As [`Self::fill`], returning `None` when a retained entry changed and
+    /// the saved rows can no longer be completed by adding only missing files.
+    /// In that case keep the estimate and request a fresh scan.
+    pub fn try_fill(&mut self, dir_path: &Path, listing: &DirEntries) -> Option<bool> {
         let Some(relative) = self.relative_to_root(dir_path) else {
-            return false;
+            return Some(false);
         };
         let names: Vec<OsString> = relative
             .components()
             .map(|c| c.as_os_str().to_os_string())
             .collect();
         let Some(folder) = self.base_folder.folder_at_mut(&names) else {
-            return false;
+            return Some(false);
         };
         if folder.unlisted.is_zero() {
-            return false;
+            return Some(false);
         }
         if listing.failed != 0 {
             // Partial results cannot replace the saved estimate. Keep the folder
@@ -796,15 +822,47 @@ impl FileTree {
             self.issues.merge(listing.issues.clone());
             self.base_folder
                 .change_along(&names, |folder| folder.needs_recount = true);
-            return true;
+            return Some(true);
+        }
+        let space = listing.inode_space.unwrap_or(listing.extent_space);
+        let mut missing = DirEntries::with_capacity(Arc::clone(&listing.path), listing.len(), 0);
+        // A retained file that was renamed looks like a new file to an
+        // additive fill. Check the other direction too, before changing sums.
+        let mut retained = 0;
+        let consistent = listing.iter().all(|(name, meta)| {
+            let Some(entry) = folder.contents.get(name) else {
+                if meta.is_dir {
+                    return false;
+                }
+                missing.push(name, *meta);
+                return true;
+            };
+            retained += 1;
+            let inode = match entry {
+                FileOrFolder::Folder(child) if !child.is_archive() => {
+                    if !meta.is_dir {
+                        return false;
+                    }
+                    child.scanned_inode()
+                }
+                _ => {
+                    if meta.is_dir || entry.sizes() != Sizes::of(meta.size, meta.apparent) {
+                        return false;
+                    }
+                    folder.file_inode(name)
+                }
+            };
+            inode == 0 || inode == meta.inode
+        });
+        if !consistent
+            || retained != folder.contents.len()
+            || (space != 0 && folder.scanned_device != 0 && space != folder.scanned_device)
+        {
+            self.base_folder
+                .change_along(&names, |folder| folder.needs_recount = true);
+            return None;
         }
         let unlisted = ::std::mem::take(&mut folder.unlisted);
-        let mut missing = DirEntries::with_capacity(Arc::clone(&listing.path), listing.len(), 0);
-        for (name, meta) in listing.iter() {
-            if !meta.is_dir && !folder.contents.contains_key(name) {
-                missing.push(name, *meta);
-            }
-        }
         // The sum out, along the path, then the files in.
         let taken = Sizes::of(unlisted.size, unlisted.apparent);
         self.base_folder.change_along(&names, |folder| {
@@ -812,18 +870,22 @@ impl FileTree {
             folder.num_descendants = folder.num_descendants.saturating_sub(unlisted.count);
         });
         let (_, names_buffer, entries) = missing.into_parts();
+        let complete = listing.issues.is_empty();
+        if !complete {
+            self.issues.merge(listing.issues.clone());
+        }
         self.add_relative_dir_entries(
             relative,
             names_buffer,
             entries,
             crate::scan::Unlisted::ZERO,
             Listing {
-                complete: listing.issues.is_empty(),
-                failed: false,
-                space: listing.inode_space.unwrap_or(listing.extent_space),
+                complete,
+                failed: !complete,
+                space,
             },
         );
-        true
+        Some(true)
     }
 
     /// Every folder with files unlisted, as absolute paths, parents before children: what a

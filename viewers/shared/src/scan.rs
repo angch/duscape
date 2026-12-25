@@ -202,7 +202,17 @@ mod tests {
             let (id, report) = reports
                 .recv_timeout(Duration::from_secs(30))
                 .expect("a report");
-            assert_eq!(id, wanted);
+            // Even a tiny file may have a second pass on XFS. Its result
+            // can already be in the queue when the replacement scan starts.
+            if id != wanted {
+                assert_eq!((id, wanted), (1, 2));
+                assert!(matches!(
+                    report,
+                    Report::Refined(..) | Report::Rescanned(..)
+                ));
+                assert!(viewer.current(id, report).is_none());
+                continue;
+            }
             match viewer.current(id, report) {
                 Some(Report::Done(tree, small)) => return viewer.finish_scan_with(*tree, small),
                 Some(Report::Batch(batch)) => viewer.absorb_summaries(batch),

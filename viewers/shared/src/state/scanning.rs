@@ -13,19 +13,22 @@ use super::*;
 
 /// Compare the same row names on either side of a graft. A virtual member
 /// and an ordinary file can have the very same components and file type.
-type Origin = (FileType, Option<usize>);
+#[derive(PartialEq, Eq)]
+struct Origin {
+    entry: libduscape::model::EntryIdentity,
+    archive: Option<usize>,
+}
 
 fn origin(tree: &FileTree, path: &[OsString]) -> Option<Origin> {
-    let kind = match tree.get_current_folder().path(path)? {
-        libduscape::model::FileOrFolder::Folder(_) => FileType::Folder,
-        libduscape::model::FileOrFolder::File(_) => FileType::File,
-    };
+    let (name, parents) = path.split_last()?;
+    let parent = tree.get_current_folder().folder_at(parents)?;
+    let (_, entry) = parent.scanned_entry(name)?;
     let archive = if tree.current_folder_names.is_empty() {
-        tree.archive_depth(path)
+        tree.archive_depth(parents)
     } else {
-        tree.archive_depth(&[tree.current_folder_names.as_slice(), path].concat())
+        tree.archive_depth(&[tree.current_folder_names.as_slice(), parents].concat())
     };
-    Some((kind, archive))
+    Some(Origin { entry, archive })
 }
 
 struct Selection {
@@ -44,8 +47,8 @@ impl Selection {
         }
     }
 
-    /// Whether the cursor's path survived but now denotes a different kind of
-    /// entry. In this case wait for a fresh selection, even if it is row zero.
+    /// Whether the cursor's path survived but now denotes a different entry.
+    /// In this case wait for a fresh selection, even if it is row zero.
     fn reconcile(self, viewer: &mut Viewer) -> bool {
         let tree = &viewer.tree;
         let mut marks = self.marks.into_iter();
@@ -247,8 +250,12 @@ impl Viewer {
             return;
         }
         if finished.changed {
-            if self.deleting().is_some_and(|pending| pending.preparing) {
-                self.cancel_delete();
+            if let Some(deletion) = &mut self.deleting {
+                if deletion.preparing {
+                    deletion.cancel();
+                } else {
+                    deletion.refreshed.insert(finished.relative);
+                }
             }
             self.follow_tree(&navigated_to);
             self.leave_vanished_folders();

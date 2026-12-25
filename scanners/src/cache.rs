@@ -57,8 +57,10 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// inconsistent sizes for hard links or entered an excluded snapshot folder; 7 because
 /// version 6 could record stale totals after losing an alias or gaining a new clone;
 /// 8 adds the directory's inode space and mount exclusions, and discards scans that
-/// could have missed a child-only change or counted an excluded volume.
-const VERSION: u32 = 8;
+/// could have missed a child-only change or counted an excluded volume;
+/// 9 discards stale parent rows recorded after child-only events, including
+/// changes at the depth or snapshot boundary.
+const VERSION: u32 = 9;
 const MAX_HEADER: usize = 64 * 1024;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
@@ -1014,6 +1016,33 @@ impl Saved {
             && !self.omitted.iter().any(|mount| path.starts_with(mount))
     }
 
+    /// A folder outside the walk can still have changed the row its parent
+    /// shows. List the last included parent once, without entering that folder.
+    /// Omitted mounts have a checked mount stamp and stay untouched.
+    pub(crate) fn changes(&self, events: &Changes) -> Changes {
+        let mut listed = HashSet::new();
+        let mut walked = HashSet::new();
+        for (paths, whole) in [(&events.listed, false), (&events.walked, true)] {
+            for path in paths {
+                if self.omitted.iter().any(|mount| path.starts_with(mount)) {
+                    continue;
+                }
+                if let Some(inside) = path.ancestors().find(|p| self.includes(p)) {
+                    if whole && inside == path {
+                        walked.insert(path.clone());
+                    } else {
+                        listed.insert(inside.to_path_buf());
+                    }
+                }
+            }
+        }
+        Changes {
+            listed: listed.into_iter().collect(),
+            walked: walked.into_iter().collect(),
+            events: events.events,
+        }
+    }
+
     /// Read `dir/<key's file>`, checking it is a whole saved scan for `key`.
     pub fn open(dir: &Path, key: &Key) -> Result<Self, Unusable> {
         let path = dir.join(key.file_name());
@@ -1061,10 +1090,9 @@ impl Saved {
                         let mount = Path::new(os_str(fields.bytes()?));
                         omitted.push(mount.strip_prefix(&saved_key.root).ok()?.to_path_buf());
                     } else if *record.get(fields.pos)? != 0 {
-                        let (_, unlisted, count) = listing_counts(&mut fields)?;
-                        if count == 0 && unlisted.is_zero() {
-                            unread.push_back(pos);
-                        }
+                        // A single failed entry beside successful rows may
+                        // recover without an event, just like an empty failure.
+                        unread.push_back(pos);
                     }
                     counted += 1;
                 }
@@ -1267,6 +1295,38 @@ impl Sharing {
     }
 }
 
+/// The rows leading to changed directories. A child-only event may name
+/// another directory now at the same path. Check each ancestor only once,
+/// before listing through it, then compare its file number with the saved
+/// parent row before publishing any part of the replay.
+#[derive(Default)]
+struct Branches(HashMap<PathBuf, HashMap<OsString, u64>>);
+
+impl Branches {
+    fn check(&mut self, root: &Path, relative: &Path) -> Option<()> {
+        let mut parent = PathBuf::new();
+        for part in relative.components() {
+            let std::path::Component::Normal(name) = part else {
+                return None;
+            };
+            let entries = self.0.entry(parent.clone()).or_default();
+            parent.push(name);
+            if !entries.contains_key(name) {
+                let meta = root.join(&parent).symlink_metadata().ok()?;
+                if !meta.is_dir() {
+                    return None;
+                }
+                #[cfg(unix)]
+                let id = std::os::unix::fs::MetadataExt::ino(&meta);
+                #[cfg(not(unix))]
+                let id = 0;
+                entries.insert(name.to_os_string(), id);
+            }
+        }
+        Some(())
+    }
+}
+
 /// The saved stream replayed with the changes applied: a walker like any other.
 pub struct CachedScan<'a> {
     saved: Saved,
@@ -1280,6 +1340,7 @@ pub struct CachedScan<'a> {
     /// Mounts relative to the original scan root. A new subtree walk can
     /// change which volumes are counted, so walk from the root in that case.
     mounts: Vec<PathBuf>,
+    branches: Branches,
     /// Fresh listings of the directories the log named, by relative path; taken as the saved
     /// stream reaches each.
     fresh: HashMap<PathBuf, DirEntries>,
@@ -1315,6 +1376,19 @@ impl<'a> CachedScan<'a> {
         walk: Walker<'a>,
         note: String,
     ) -> Self {
+        let changes = saved.changes(changes);
+        Self::planned(saved, root, changes, list, threads, walk, note)
+    }
+
+    pub(crate) fn planned(
+        saved: Saved,
+        root: &Path,
+        changes: Changes,
+        list: Lister<'_>,
+        threads: usize,
+        walk: Walker<'a>,
+        note: String,
+    ) -> Self {
         let mut fresh = HashMap::new();
         let mut relisted = 0;
         #[cfg(target_os = "macos")]
@@ -1329,22 +1403,14 @@ impl<'a> CachedScan<'a> {
             .filter_map(|mount| nested_mount(root, real_root.as_deref(), &mount.path))
             .map(Path::to_path_buf)
             .collect();
-        let listed: Vec<_> = changes
-            .listed
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|path| saved.includes(path))
-            .collect();
-        let walk_whole = changes
-            .walked
-            .iter()
-            .filter(|path| saved.includes(path))
-            .cloned()
-            .collect();
+        let listed: Vec<_> = changes.listed.iter().map(PathBuf::as_path).collect();
+        let walk_whole: HashSet<_> = changes.walked.into_iter().collect();
         // A direct listing bypasses the mount checks of the original walk.
-        let mut restart = listed
-            .iter()
-            .any(|path| mounts.iter().any(|mount| path.starts_with(mount)));
+        let mut branches = Branches::default();
+        let mut restart = changes.listed.iter().chain(&walk_whole).any(|path| {
+            mounts.iter().any(|mount| path.starts_with(mount))
+                || branches.check(root, path).is_none()
+        });
         if !restart {
             for (relative, listed) in relist_all(root, &listed, list, threads) {
                 let Ok(listing) = listed else {
@@ -1364,6 +1430,7 @@ impl<'a> CachedScan<'a> {
             skip: Vec::new(),
             root: root.to_path_buf(),
             mounts,
+            branches,
             fresh,
             walk_whole,
             dropped: HashSet::new(),
@@ -1448,6 +1515,21 @@ impl<'a> CachedScan<'a> {
                 self.queue_walk(&self.root.join(sub), depth + 1)?;
             }
         } else {
+            // A relisted or rewalked parent already replaced its own rows.
+            // A parent reused from the cache must still name the same children.
+            if let Some(mut expected) = self.branches.0.remove(relative) {
+                let directory = decode_listing(Arc::clone(&path), fields)?;
+                for (name, meta) in directory.iter() {
+                    if let Some(id) = expected.remove(name)
+                        && (!meta.is_dir || id != meta.inode)
+                    {
+                        return None;
+                    }
+                }
+                if !expected.is_empty() {
+                    return None;
+                }
+            }
             self.pending
                 .push_back(Pending::Saved(path, start..self.pos));
         }
@@ -1696,6 +1778,7 @@ impl CachedScan<'_> {
         self.pending = VecDeque::new();
         self.saved.bytes = Vec::new();
         self.paths = Vec::new();
+        self.branches = Branches::default();
         self.fresh = HashMap::new();
         self.walk_whole = HashSet::new();
         self.dropped = HashSet::new();

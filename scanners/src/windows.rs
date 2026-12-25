@@ -716,8 +716,10 @@ fn decode_entry(
             } else {
                 0
             }
-        } else {
+        } else if shared.stable_ids {
             crate::ntfs::fold_file_id(low, high, shared.volume)
+        } else {
+            0
         }
     } else {
         0

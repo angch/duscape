@@ -44,6 +44,9 @@ const MAX_NAME_BYTES: usize = 16 * 1024 * 1024;
 const END: u32 = 0x0605_4b50;
 const ZIP64_LOCATOR: u32 = 0x0706_4b50;
 const ZIP64_END: u32 = 0x0606_4b50;
+/// When a prepended launcher shifted the locator's pointer, search up to 64 KiB of
+/// extensible data before the locator, independently of the classic comment length.
+const MAX_ZIP64_EXTENSION: usize = 64 * 1024;
 const CENTRAL: u32 = 0x0201_4b50;
 const LOCAL: u32 = 0x0403_4b50;
 
@@ -114,8 +117,8 @@ impl Member {
 /// Compare the backing file at use with the handle that supplied the index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
-    id: (u64, u64),
-    len: u64,
+    pub(crate) id: (u64, u64),
+    pub(crate) len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
@@ -215,26 +218,29 @@ fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
             Some((record_offset, record))
         } else {
             // A launcher prepended after writing the ZIP shifts even the locator's
-            // pointer. Try the fixed record immediately before it, plus extensible
-            // records already in the bounded tail. Require the directory and the
-            // locator to imply exactly the same shift.
-            let matches = |record: &[u8], at: u64| {
-                at >= record_offset
-                    && valid(record, at)
-                    && u64_at(record, 40).and_then(|len| len.checked_add(u64_at(record, 48)?))
-                        == Some(record_offset)
-            };
-            if locator < 56 {
-                let at = locator_offset - 56;
-                let candidate = read_at(file, at, 56)?;
-                matches(&candidate, at).then_some((at, candidate))
+            // pointer. Reuse the tail when it covers the search. A long comment
+            // can leave the whole Zip64 record before the start of that read.
+            let window = span.min((56 + MAX_ZIP64_EXTENSION) as u64) as usize;
+            let start = locator_offset - window as u64;
+            let earlier;
+            let bytes = if locator >= window {
+                &tail[locator - window..locator]
             } else {
-                (0..=locator - 56).rev().find_map(|start| {
-                    let at = tail_start + start as u64;
-                    let candidate = &tail[start..start + 56];
-                    matches(candidate, at).then(|| (at, candidate.to_vec()))
+                earlier = read_at(file, start, window)?;
+                &earlier[..]
+            };
+            // Require the directory and the locator to imply exactly the same shift.
+            bytes
+                .windows(56)
+                .enumerate()
+                .rev()
+                .find_map(|(index, record)| {
+                    let at = start + index as u64;
+                    (valid(record, at)
+                        && u64_at(record, 40).and_then(|len| len.checked_add(u64_at(record, 48)?))
+                            == Some(record_offset))
+                    .then(|| (at, record.to_vec()))
                 })
-            }
         };
         if let Some((physical, record)) = found {
             entries = u64_at(&record, 32).unwrap_or(entries);

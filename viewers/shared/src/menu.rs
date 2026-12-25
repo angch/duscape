@@ -101,15 +101,38 @@ impl Viewer {
     /// archive's entry by its archive, which the file manager can select, each once.
     #[must_use]
     pub fn reveal_paths(&self) -> Vec<PathBuf> {
-        // A set beside the list: after Ctrl+A on tens of thousands of entries a `contains` on
-        // the list was billions of comparisons, on the window's thread.
-        let mut seen: ::std::collections::HashSet<PathBuf> = ::std::collections::HashSet::new();
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for row in self.target_rows() {
+        self.resolve_paths(false)
+    }
+
+    /// Finder and Copy default to the current folder only when there was
+    /// no target. A rejected archive member must never trigger the fallback.
+    #[must_use]
+    pub fn reveal_paths_or_folder(&self) -> Vec<PathBuf> {
+        self.resolve_paths(true)
+    }
+
+    fn resolve_paths(&self, or_folder: bool) -> Vec<PathBuf> {
+        // Inside an archive every mark resolves to the current folder's
+        // backing file. Avoid copying thousands of marked paths on Ctrl+A.
+        let mut rows = if !self.marked.is_empty()
+            && self
+                .tree
+                .archive_depth(&self.tree.current_folder_names)
+                .is_some()
+        {
+            vec![Vec::new()]
+        } else {
+            self.target_rows()
+        };
+        if or_folder && rows.is_empty() {
+            // Resolve even this folder through the tree. It may itself be in a ZIP.
+            rows.push(Vec::new());
+        }
+        let mut seen = ::std::collections::HashSet::new();
+        let mut paths = Vec::new();
+        for row in rows {
             let target = libduscape::preview::Target::in_tree(&self.tree, &row);
-            if let Some(path) = target.on_disk()
-                && seen.insert(path.to_path_buf())
-            {
+            if let Some(path) = target.first_on_disk(&mut seen) {
                 paths.push(path.to_path_buf());
             }
         }

@@ -14,7 +14,9 @@ pub use self::windows::{
     set_sparse, size_on_disk_fast, volume_free, volume_id, volume_used,
 };
 #[cfg(windows)]
-pub(crate) use self::windows::{free_and_total, open_file_id, until_nul, volume_root, wide};
+pub(crate) use self::windows::{
+    free_and_total, open_file_id, scan_file_id, until_nul, volume_root, wide,
+};
 
 #[cfg(target_os = "macos")]
 mod purgeable;

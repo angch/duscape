@@ -244,10 +244,14 @@ impl Viewer {
             (Focus::List, Direction::Right) => match self.cursor_entry() {
                 Some(row) if self.tree_view && row.entry.file_type == FileType::Folder => {
                     let index = self.cursor_row().unwrap_or(0);
-                    if row.open {
-                        self.move_list_to(index + 1, false);
-                    } else {
+                    if !row.open {
                         self.toggle_row(index);
+                    } else if self
+                        .rows
+                        .get(index + 1)
+                        .is_some_and(|next| next.depth > row.depth)
+                    {
+                        self.move_list_to(index + 1, false);
                     }
                 }
                 _ => self.focus = Focus::Treemap,
@@ -310,6 +314,12 @@ impl Viewer {
             return;
         }
         let index = index.min(len - 1);
+        // Hitting the edge does not turn a row placed by the viewer into a
+        // choice that the next Ctrl+click would add to the batch.
+        if self.cursor.as_ref() == Some(&self.rows[index].path) {
+            self.scroll_to_selected();
+            return;
+        }
         if extend {
             // A ⇧ range runs over the rows as they are on show, a folder's opened in place
             // with the rest: the marks are the rows'.

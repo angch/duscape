@@ -178,6 +178,7 @@ mod tests {
 
     fn file(name: &str, size: u128) -> FileToDelete {
         FileToDelete {
+            scanned_file: None,
             scanned_inode: 0,
             scanned_device: 0,
             inside_archive: false,

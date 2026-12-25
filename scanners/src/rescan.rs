@@ -898,12 +898,24 @@ impl Rescans {
         let index = self.under_way.iter().position(|rescan| rescan.id == id)?;
         let mut finished = Finished::default();
         // A fill reports batch after batch under its id, and is done when it says so.
-        if let Outcome::Filled(batch, left) = outcome {
+        if let Outcome::Filled(batch, mut left) = outcome {
             let mut done = Vec::with_capacity(batch.len());
             for (path, listing) in batch {
-                if tree.fill(&path, &listing) {
-                    finished.changed = true;
-                    done.push(path);
+                match tree.try_fill(&path, &listing) {
+                    Some(true) => {
+                        finished.changed = true;
+                        done.push(path);
+                    }
+                    Some(false) => {}
+                    None => {
+                        // Both viewers start idle work on the final batch.
+                        // End a stale fill now, even if thousands of folders
+                        // remain, and reject later batches under this id.
+                        self.recount_owed = true;
+                        self.under_way[index].cancel.store(true, Ordering::Release);
+                        left = None;
+                        break;
+                    }
                 }
             }
             if left.is_none() {
@@ -964,10 +976,11 @@ impl Rescans {
             }
             Outcome::Gone => finished.changed = tree.remove_path(&rescan.relative),
             Outcome::Snapshots(None) => {}
-            Outcome::Snapshots(Some(read)) => {
-                // A snapshot that would not mount is counted unreadable, which a graft does not
-                // carry over.
+            Outcome::Snapshots(Some(mut read)) => {
+                // The snapshot folder is a synthetic graft. Carry over both
+                // mount failures and any individual entry failures.
                 tree.failed_to_read += read.failed_to_read;
+                tree.issues.merge(::std::mem::take(&mut read.issues));
                 finished.old = tree.graft(&rescan.relative, *read);
                 finished.changed = finished.old.is_some();
                 if let Some(noted) = &mut tree.snapshots {
@@ -1023,12 +1036,16 @@ impl Rescans {
                     folders.insert(tree.path_in_filesystem.join(folder));
                     above = folder.parent();
                 }
+            } else {
+                // A current request failed the scan identity check. Refresh the
+                // listing and its charges before requesting the new index.
+                self.recount_owed = true;
             }
             pass.wanted.done(&relative);
         }
         finished.filled = Some((
             folders.into_iter().collect(),
-            Some(self.unread_archives.len()),
+            (!self.recount_owed).then_some(self.unread_archives.len()),
         ));
         if self.unread_archives.is_empty() {
             // Nothing left to ask for: the threads go, and a rescan that notes archives again
@@ -1562,6 +1579,57 @@ mod landing_tests {
     }
 
     #[test]
+    fn a_folder_rescan_replaces_exclusion_notes_in_both_directions() {
+        let f = fixture("rescan-notes");
+        let (mut tree, _) = crate::scan_into_tree(&f.root, ScanOptions::default());
+        let path = f.root.join("folder/#snapshot");
+        std::fs::create_dir(&path).unwrap();
+        f.rescan_folder(&mut tree);
+        assert!(!tree.issues.is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        f.rescan_folder(&mut tree);
+        assert!(tree.issues.is_empty());
+    }
+
+    #[test]
+    fn a_replacement_before_first_zip_request_requires_a_fresh_listing() {
+        let f = fixture("zip-before-first-read");
+        let zip = PathBuf::from("folder/app.zip");
+        let path = f.root.join(&zip);
+        std::fs::write(&path, libduscape::archive::stored_zip(&[("old", b"old")])).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&f.root, ScanOptions::default());
+        let mut scans = Rescans::default();
+        scans.start_idle(&f.rescanner, &mut tree, Focus::default());
+        std::fs::rename(&path, f.root.join("previous")).unwrap();
+        std::fs::write(
+            &path,
+            libduscape::archive::stored_zip(&[("new", &[5; 8192])]),
+        )
+        .unwrap();
+        scans.want_archives([zip.clone()]);
+        let (id, outcome) = f.next();
+        assert!(!scans.finish(id, outcome, &mut tree).unwrap().changed);
+        assert!(!has(&tree, "folder/app.zip/new"));
+        assert!(scans.recount_owed);
+        scans.start_idle(&f.rescanner, &mut tree, Focus::default());
+        let (id, outcome) = f.next();
+        assert!(
+            scans
+                .finish(id, outcome, &mut tree)
+                .unwrap()
+                .whole
+                .is_some()
+        );
+        scans.start_idle(&f.rescanner, &mut tree, Focus::default());
+        scans.want_archives([zip]);
+        let (id, outcome) = f.next();
+        assert!(scans.finish(id, outcome, &mut tree).unwrap().changed);
+        assert!(has(&tree, "folder/app.zip/new"));
+        let fresh = crate::scan_into_tree(&f.root, ScanOptions::default()).0;
+        assert_eq!(tree.total_sizes(), fresh.total_sizes());
+    }
+
+    #[test]
     fn a_late_archive_read_cannot_consume_the_request_after_a_folder_rescan() {
         let fixture = fixture("archive-replaced");
         let app = PathBuf::from("folder").join("app.zip");
@@ -1650,6 +1718,82 @@ mod landing_tests {
     }
 
     #[test]
+    fn a_changed_retained_row_during_fill_requests_a_recount_without_double_charging() {
+        for change in ["renamed", "removed", "folder", "resized", "replaced"] {
+            let fixture = fixture(&format!("fill-drift-{change}"));
+            let mut tree = FileTree::new(Folder::new(&fixture.root), &fixture.root);
+            let path = fixture.root.join("folder");
+            let mut saved = DirEntries::new(Arc::from(path.as_path()));
+            let mut retained = EntryMeta {
+                size: 2 << 20,
+                apparent: 2 << 20,
+                inode: 11,
+                links: 1,
+                ..Default::default()
+            };
+            let small = EntryMeta {
+                size: 1024,
+                apparent: 1024,
+                inode: 12,
+                links: 1,
+                ..Default::default()
+            };
+            saved.push("large".as_ref(), retained);
+            saved.unlisted.add(&small);
+            tree.add_dir_entries(saved);
+            let before = tree.total_sizes();
+            let mut current = DirEntries::new(Arc::from(path.as_path()));
+            current.push("tiny".as_ref(), small);
+            match change {
+                "folder" => retained.is_dir = true,
+                "resized" => retained.apparent += 1,
+                "replaced" => retained.inode += 10,
+                _ => {}
+            }
+            if change != "removed" {
+                let name = if change == "renamed" {
+                    "moved"
+                } else {
+                    "large"
+                };
+                current.push(name.as_ref(), retained);
+            }
+            let mut scans = Rescans::default();
+            let (id, cancel) = scans.begin(Kind::Fill, vec![]);
+            let left = (change == "renamed").then_some(1000);
+            let result = scans
+                .finish(
+                    id,
+                    Outcome::Filled(vec![(path.clone(), current)], left),
+                    &mut tree,
+                )
+                .unwrap();
+            assert!(!result.changed && scans.recount_owed, "{change}");
+            assert_eq!(result.filled, Some((vec![], None)));
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(
+                scans
+                    .finish(id, Outcome::Filled(vec![], None), &mut tree)
+                    .is_none()
+            );
+            assert_eq!(tree.total_sizes(), before);
+            assert_eq!(tree.unfilled_folders(), [path]);
+            assert!(tree.needs_recount(&[]));
+            scans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            let (id, fresh) = fixture.next();
+            assert!(scans.finish(id, fresh, &mut tree).unwrap().whole.is_some());
+            assert_eq!(
+                tree.total_sizes(),
+                crate::scan_into_tree(&fixture.root, ScanOptions::default())
+                    .0
+                    .total_sizes()
+            );
+            scans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            assert!(scans.is_empty(), "the recount must not restart the fill");
+        }
+    }
+
+    #[test]
     fn a_failed_final_fill_batch_reports_the_error_and_can_be_retried() {
         let fixture = fixture("fill-failed-last");
         let mut tree = FileTree::new(Folder::new(&fixture.root), &fixture.root);
@@ -1672,6 +1816,8 @@ mod landing_tests {
             )
             .unwrap();
         assert!(finished.changed && rescans.is_empty());
+        rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+        assert!(rescans.is_empty(), "do not keep retrying a failed fill");
         assert_eq!(tree.failed_to_read, 1);
         assert_eq!(tree.issues.total(), 1);
         assert_eq!(tree.get_total_size(), 8192);

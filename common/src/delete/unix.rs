@@ -147,6 +147,10 @@ impl Identity {
         self.entry.location.inode
     }
 
+    pub(super) fn length(&self) -> Option<u64> {
+        self.entry.length
+    }
+
     pub(super) fn is_folder(&self) -> bool {
         self.entry.kind == fs::FileType::Directory
     }
@@ -162,6 +166,7 @@ struct Location {
 struct Entry {
     location: Location,
     kind: fs::FileType,
+    length: Option<u64>,
     generation: Option<(i64, u32)>,
 }
 
@@ -175,9 +180,11 @@ fn location(stat: &fs::Stat) -> Location {
 
 #[allow(clippy::unnecessary_cast)]
 fn entry(stat: &fs::Stat, dir: BorrowedFd<'_>, name: &OsStr) -> Entry {
+    let kind = fs::FileType::from_raw_mode(stat.st_mode as _);
     Entry {
         location: location(stat),
-        kind: fs::FileType::from_raw_mode(stat.st_mode as _),
+        kind,
+        length: (kind == fs::FileType::RegularFile).then_some(stat.st_size as u64),
         generation: generation(stat, dir, name),
     }
 }
@@ -284,6 +291,7 @@ fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
         path_in_filesystem: above.to_path_buf(),
         path_to_file: vec![root.file_name().unwrap_or_default().to_os_string()],
         inside_archive: false,
+        scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,
         identity: None,

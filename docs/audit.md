@@ -435,6 +435,184 @@ ZIPs. Archive stamps cannot detect a rewrite preserving all checked metadata.
 Open and Reveal hand a path to the OS, so changes after handoff remain possible.
 The cross-architecture QEMU suites were not rerun in this round.
 
+## Follow-up after `e25fd99`
+
+### High severity
+
+1. **Replacement before confirmation.** A scanned file now retains its file
+   number alongside the packed name. Preparation compares the number, the
+   listing device where available and the regular file's length. An expanded
+   ZIP also has to match the stamp of the handle used for its index. Tests
+   cover an unchanged file, a growing file, same-length replacements and a
+   replaced archive. The post-confirmation identity checks still apply.
+2. **Unchosen desktop rows.** A blocked arrow or jump leaves an automatically
+   placed cursor unchosen. At both ends of the list, Ctrl-click after a
+   blocked move includes only the requested row in the deletion batch and
+   question.
+
+### Completion order and disk accounting
+
+3. **Desktop removal during a rescan.** The deletion tracks overlapping
+   refreshes. If the fresh listing arrived first, completion credits the
+   successful operation once and preserves any new occupant until another
+   listing resolves the overlap. Tests cover absent and replaced rows,
+   including a nested file with the same size.
+4. **Terminal shutdown.** Quit sets the loop flag without waiting for space
+   in the bounded event channel. The event worker exits on channel closure.
+   The production loop replay returned with both 98 and 99 pending batches
+   behind the answer. Previously the 99-batch case timed out at five seconds.
+5. **Hard links across snapshot exclusions.** Eligible multiply linked
+   files are probed on both sides of the exclusion. The inode and extent
+   ledgers cover prefixes of the same ancestor chain, so the deeper prefix
+   determines which ancestors have already paid. Tests cover both branch
+   orders, 8 KiB and 128 KiB allocations and a clone outside the scan.
+   A model test also drops one name's extent result in both arrival orders,
+   with and without deferred accounting.
+6. **Late refinement.** A queued file carries its device, inode, allocation
+   and length. Before returning a shared extent the worker checks the handle
+   used for FIEMAP, including the link count. Equal-size and larger
+   replacements leave the first pass unchanged until a fresh scan.
+   One regression expands a ZIP while its probe is pending, then replaces it
+   with a clone of the same length.
+7. **Delayed ZIP expansion.** Installation compares the index handle's
+   identity and length with the original listing. A mismatch discards the
+   index and schedules a recount. A worker regression replaces a ZIP before
+   its first visibility request and checks the new listing and totals.
+
+### Saved scans and local snapshots
+
+8. **Replaced directories.** Before publishing a child-only change, replay
+   checks each affected branch against the parent rows, rejecting replacement
+   links and changed directory numbers. A mismatch restarts at the scan root.
+   Version 9 discards older saved scans that could retain stale rows.
+9. **Boundary events.** Changes filtered out by a depth or snapshot boundary
+   request the nearest included parent once. Tests cover both a listing and
+   a subtree event without entering the excluded folder.
+10. **Mixed read failures.** An ordinary saved listing with any failed entry
+    is retried even when other entries succeeded and no new event arrived.
+    The recovered row survives the next recording.
+11. **Renames during fill.** The fresh listing must account for the retained
+    rows before replacing the trimmed estimate. Drift cancels the fill and
+    triggers one recount. Tests cover the final batch and an earlier batch
+    with a late reply still pending.
+12. **Snapshot read failures.** Per-entry failures and issue details survive
+    filtering and the final graft even if no file is retained. A second visit
+    for child discovery does not double-count them.
+13. **Renamed snapshot folders.** An event naming a live folder also marks
+    its historical counterpart by file number before the unchanged-time
+    shortcut. A simulated rename and write now counts the same 700 overwritten
+    bytes as the old-name control.
+
+### Selection, navigation and archives
+
+14. **Single terminal mark.** Preview and caption use the lone marked row
+    even when the cursor is on the file just unmarked. The regression checks
+    the action target too.
+15. **Double-click state.** Keyboard moves, range and folder changes end a
+    pending click sequence. A double-click on a file updates selection and
+    redraws. Tests cover repeated folder names and a cleared range.
+16. **Archive selection on rescan.** Both viewers compare the backing row
+    as a file across expansion, checking available identifiers and keeping
+    the archive boundary for members. An unchanged ZIP keeps its mark and
+    cursor. A replacement with a different identity requires a new choice.
+17. **Finder and Copy.** An empty selection can use the validated current
+    folder. Rejected archive targets cannot fall back to a replacement at
+    the old pathname.
+18. **Repeated Reveal requests.** Each action resolves a backing file once
+    before opening it. The Linux trace of 10,000 marked members went from
+    10,000 opens to one. Five untraced debug runs had a median of 4.75 ms.
+19. **Small XFS clones.** Only btrfs keeps the inline-data shortcut. XFS
+    tests cover one byte and both sides of the 2 KiB cutoff. The filesystem
+    fixture compares the pair with the allocation of one source file.
+20. **Exclusion notes.** A local rescan recounts from the root when either
+    subtree contributes to the bounded issue report. Adding and removing
+    `#snapshot` now matches the notes from a fresh walk in both directions.
+21. **Deletion counts.** Folders track virtual archive rows separately so
+    expanding an archive changes the visible count without changing the
+    physical deletion estimate. Tests include removal and grafting.
+22. **Empty desktop folders.** Right descends from an open row only when
+    the next row is its child. An empty folder keeps the cursor.
+23. **Stationary hover.** Zoom in, zoom out and reset repeat hit testing
+    after layout, refreshing details and preview without pointer motion.
+24. **Zoom limit.** The board checks how many entries remain. Five steps in
+    a six-file folder now leave exactly one entry.
+25. **Shifted bindings.** Explicit Shift plus an ASCII letter accepts either
+    letter case with Shift. Tests cover the displayed confirmation, matching
+    and cancellation precedence.
+26. **Dismissing errors.** The terminal renders the configured dismissal
+    bindings and still accepts Escape.
+27. **ZIP64 extensions.** A shifted locator has a separate bounded search
+    for up to 64 KiB of extensible data before it, independent of comment
+    length. Index and member reads passed the eight combinations of prefix,
+    extension and maximum comment on the Info-ZIP stream.
+
+### Verification
+
+On Linux x86-64, formatting, the locked workspace build, strict all-target
+Clippy and 746 tests passed. Five tests were ignored by default. The musl
+suite passed 735 tests with five ignored. All 11 Shuttle checks passed.
+Clippy and all-feature rustdoc with warnings denied passed on Linux GNU and
+for the Windows GNU x86-64 and macOS arm64 targets. All 20 Kani proofs
+passed across three runs, seven for the common library, twelve for the
+scanner and one for the shared viewer. Spelling and cargo-deny checks
+passed with the existing dependency warnings.
+
+The full Linux filesystem image passed 82 checks, including the new hard
+link and tiny-clone fixtures. The existing limitation remains for unprivileged
+btrfs scans, which see the uncompressed size of compressed blocks. The
+original confirmation probe now needs a fresh scan to reach its separate
+post-confirmation check. The stale selections were refused before the prompt.
+
+The cross-architecture script built the binaries but looked in the wrong
+Cargo output directory. Running them directly under QEMU covered the common
+and scanner suites on 32-bit i686 and ARMv7 and big-endian s390x. On ARMv7
+and s390x the host shell could not re-execute the guest test binary. The
+deep-directory test passed when invoked directly under the same 100-descriptor
+limit. Using the s390x dynamic loader directly kept the emulator's library
+directory from replacing the root used for directory-relative lookups.
+
+### Measurements
+
+The [baseline](benchmarks/angch-noble-20261225-before-round-six.md) was
+rebuilt from `e25fd99` with the same release flags as the
+[updated binary](benchmarks/angch-noble-20261225-after-round-six.md).
+Pipeline, sharded and refined scans of `/usr` agreed on 306,290 entries,
+14,293,610,496 bytes and 19 hard-linked files. Five warm runs averaged
+265.7 and 247.9 ms sharded, 273.0 and 258.4 ms refined, respectively.
+Host load varied substantially. Earlier three-run means under contention
+were 604.2 and 650.1 ms refined. These samples establish no reliable
+speedup. Cold-cache and elevated scans were outside this comparison.
+
+Recording the file number adds eight bytes per packed entry. Ten pairs
+of warm refined scans with alternating execution order and GNU time
+gave median peak resident sizes of 60,908 and 64,486 KiB. Median CPU
+time was 1.23 seconds for both builds, with wall times of 260 and 255 ms.
+
+The release layout test on `/usr/bin` measured a 0.50 ms first pass at
+1600 × 1000 points and 0.44 ms at 2560 × 1400. Five Xvfb pairs on
+`common/src` produced the same two X11 images across both builds. The
+only varying pixels were one elapsed-time digit in the status line.
+Median final paint time was 2.42 ms before and 2.41 ms after.
+
+### Remaining verification gaps
+
+The new tests exercise temporary files, a controlled delivery order, a
+terminal test backend and shared window state. Live key repeat, real OS
+Trash delivery, Finder, Copy, Quick Look, Wayland and native Windows window
+behavior still need interactive verification. Run native Windows checks on
+NTFS and ReFS, including the 128-bit file number path and reparse points.
+The saved-scan cases inject change records on Linux. Check the first version 9
+rebuild, actual FSEvents coalescing, APFS identity and overwritten extents,
+image mounts and the elevated snapshot pass on macOS.
+
+A missing scan-time file number limits replacement detection. A regular
+file rewritten in place at the same length can retain all the identifiers
+we check. Archive stamps add modification time after indexing, but cannot
+detect rewrites preserving every checked field. The existing limits on
+last-moment path changes at unlink and OS handoff still apply. A stale
+refinement is skipped until a rescan. The extra 64 KiB ZIP64 bound applies
+to finding a displaced record, independently of the ZIP comment limit.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

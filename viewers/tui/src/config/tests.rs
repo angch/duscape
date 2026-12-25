@@ -56,6 +56,37 @@ delete = "not-a-real-key-name-here"
 }
 
 #[test]
+fn shifted_letter_bindings_match_both_encodings_and_detect_conflicts() {
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let shifted = KeyBinding::parse("shift+y").unwrap();
+    assert_eq!(shifted.to_string(), "shift+y");
+    for c in ['Y', 'y'] {
+        let evt = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT));
+        assert!(shifted.matches_event(&evt));
+        assert!(!KeyBinding::char('y').matches_event(&evt));
+        assert!(!shifted.matches_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE
+        ))));
+    }
+    for (confirm, cancel) in [
+        (shifted, KeyBinding::char('Y')),
+        (KeyBinding::char('Y'), shifted),
+    ] {
+        let keys = Keybinds {
+            confirm,
+            cancel,
+            ..Default::default()
+        };
+        assert_eq!(keys.effective_confirm(), None);
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::NONE] {
+            let evt = Event::Key(KeyEvent::new(KeyCode::Char('Y'), modifiers));
+            assert!(!keys.is_confirm(&evt));
+        }
+    }
+}
+
+#[test]
 fn rescan_keys_default_to_r_and_shift_r() {
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let kb = DuscapeConfig::default().keybinds().unwrap();

@@ -9,7 +9,6 @@ pub enum Event {
     DeletePrepared(crate::app::PreparedDelete),
     /// Something was copied and is flashing in the title; redraw once it is due to go.
     ClipboardFlash(time::Duration),
-    AppExit,
 }
 
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -18,27 +17,24 @@ pub fn handle_events(
     event_receiver: &Receiver<Event>,
     instruction_sender: &SyncSender<Instruction>,
 ) {
-    loop {
-        let event = event_receiver
-            .recv()
-            .expect("failed to receive event on channel");
-        match event {
+    let flash = |begin, end| {
+        instruction_sender.send(begin)?;
+        instruction_sender.send(Instruction::Render)?;
+        park_timeout(time::Duration::from_millis(250));
+        instruction_sender.send(end)?;
+        instruction_sender.send(Instruction::Render)
+    };
+    for event in event_receiver {
+        let sent = match event {
             Event::DeletePrepared(prepared) => {
-                let _ = instruction_sender.send(Instruction::DeletePrepared(prepared));
+                instruction_sender.send(Instruction::DeletePrepared(prepared))
             }
-            Event::PathError => {
-                let _ = instruction_sender.send(Instruction::SetPathToRed);
-                let _ = instruction_sender.send(Instruction::Render);
-                park_timeout(time::Duration::from_millis(250));
-                let _ = instruction_sender.send(Instruction::ResetCurrentPathColor);
-                let _ = instruction_sender.send(Instruction::Render);
-            }
+            Event::PathError => flash(
+                Instruction::SetPathToRed,
+                Instruction::ResetCurrentPathColor,
+            ),
             Event::FileDeleted => {
-                let _ = instruction_sender.send(Instruction::FlashSpaceFreed);
-                let _ = instruction_sender.send(Instruction::Render);
-                park_timeout(time::Duration::from_millis(250));
-                let _ = instruction_sender.send(Instruction::UnflashSpaceFreed);
-                let _ = instruction_sender.send(Instruction::Render);
+                flash(Instruction::FlashSpaceFreed, Instruction::UnflashSpaceFreed)
             }
             Event::ClipboardFlash(duration) => {
                 // A thread of its own, so that this one is not held for the length of the flash
@@ -51,10 +47,13 @@ pub fn handle_events(
                         ::std::thread::sleep(duration);
                         let _ = instruction_sender.send(Instruction::Render);
                     });
+                continue;
             }
-            Event::AppExit => {
-                break;
-            }
+        };
+        // A pending delete preparation can still hold the event sender after the
+        // UI has stopped receiving instructions. Leave on either disconnection.
+        if sent.is_err() {
+            break;
         }
     }
 }

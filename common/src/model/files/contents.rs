@@ -31,6 +31,9 @@ struct Entry {
     offset: u32,
     len: u32,
     node: FileOrFolder,
+    // Keep the scan's file number beside the name through merges, swap_remove
+    // and expansion into a virtual folder. Its device belongs to the listing.
+    file_inode: u64,
 }
 
 /// A folder's entries, by name.
@@ -101,6 +104,17 @@ impl Contents {
     /// `absent_only` skips the entry if that name is already here, which is what a directory needs:
     /// it may have been created already while resolving a path through it.
     pub fn place(&mut self, offset: u32, len: u32, node: FileOrFolder, absent_only: bool) {
+        self.place_scanned(offset, len, node, absent_only, 0);
+    }
+
+    pub(super) fn place_scanned(
+        &mut self,
+        offset: u32,
+        len: u32,
+        node: FileOrFolder,
+        absent_only: bool,
+        file_inode: u64,
+    ) {
         if absent_only {
             let start = offset as usize;
             // SAFETY: The slice came from `OsStr::as_encoded_bytes()`.
@@ -122,7 +136,12 @@ impl Contents {
             let name: Box<[u8]> = Box::from(&self.names[start..start + len as usize]);
             index.insert(name, self.entries.len() as u32);
         }
-        self.entries.push(Entry { offset, len, node });
+        self.entries.push(Entry {
+            offset,
+            len,
+            node,
+            file_inode,
+        });
         self.index_if_large();
     }
 
@@ -163,6 +182,16 @@ impl Contents {
             .map(|position| &self.entries[position].node)
     }
 
+    pub(super) fn get_scanned(&self, name: &OsStr) -> Option<(&FileOrFolder, u64)> {
+        let entry = &self.entries[self.position(name)?];
+        Some((&entry.node, entry.file_inode))
+    }
+
+    pub(super) fn file_inode(&self, name: &OsStr) -> u64 {
+        self.position(name)
+            .map_or(0, |i| self.entries[i].file_inode)
+    }
+
     pub fn get_mut(&mut self, name: &OsStr) -> Option<&mut FileOrFolder> {
         self.position(name)
             .map(|position| &mut self.entries[position].node)
@@ -174,10 +203,21 @@ impl Contents {
     }
 
     pub fn insert(&mut self, name: &OsStr, node: FileOrFolder) -> Option<FileOrFolder> {
+        self.insert_scanned(name, node, 0)
+    }
+
+    pub(super) fn insert_scanned(
+        &mut self,
+        name: &OsStr,
+        node: FileOrFolder,
+        inode: u64,
+    ) -> Option<FileOrFolder> {
         if let Some(position) = self.position(name) {
+            self.entries[position].file_inode = inode;
             return Some(::std::mem::replace(&mut self.entries[position].node, node));
         }
         self.push(name, node);
+        self.entries.last_mut().expect("just pushed").file_inode = inode;
         None
     }
 
@@ -320,7 +360,9 @@ impl Contents {
                         }
                     }
                 }
-                file @ FileOrFolder::File(_) => self.place(offset, len, file, false),
+                file @ FileOrFolder::File(_) => {
+                    self.place_scanned(offset, len, file, false, entry.file_inode);
+                }
             }
         }
     }

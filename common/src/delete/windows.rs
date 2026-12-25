@@ -28,6 +28,10 @@ impl Identity {
         self.entry.index
     }
 
+    pub(super) fn length(&self) -> Option<u64> {
+        self.entry.length
+    }
+
     pub(super) fn is_folder(&self) -> bool {
         self.entry.directory
     }
@@ -39,6 +43,7 @@ struct FileId {
     index: u64,
     created: u64,
     directory: bool,
+    length: Option<u64>,
 }
 
 fn file_id(file: &File) -> io::Result<FileId> {
@@ -49,13 +54,20 @@ fn file_id(file: &File) -> io::Result<FileId> {
     }
     // SAFETY: the successful call filled the output buffer.
     let info = unsafe { info.assume_init() };
+    let directory = info.dwFileAttributes
+        & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        == FILE_ATTRIBUTE_DIRECTORY;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok(FileId {
-        // Use the same handle and reparse policy as the recursive removal below.
-        directory: info.dwFileAttributes
-            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-            == FILE_ATTRIBUTE_DIRECTORY,
+        directory,
+        length: (!directory && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow)),
         volume: info.dwVolumeSerialNumber,
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        index: if directory {
+            index
+        } else {
+            crate::os::scan_file_id(file.as_raw_handle(), info.dwVolumeSerialNumber, index)
+        },
         created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
             | u64::from(info.ftCreationTime.dwLowDateTime),
     })

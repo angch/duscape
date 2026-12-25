@@ -30,6 +30,27 @@ fn path_error_flashes_title_then_resets() {
         instructions.len()
     );
 
-    event_tx.send(Event::AppExit).expect("send exit");
+    drop(event_tx);
     worker.join().expect("join event handler");
+}
+
+#[test]
+fn the_event_worker_stops_if_the_ui_has_gone_away() {
+    let (event_tx, event_rx) = mpsc::sync_channel(1);
+    let (instruction_tx, instruction_rx) = mpsc::sync_channel(1);
+    let (done, wait) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        handle_events(&event_rx, &instruction_tx);
+        done.send(()).unwrap();
+    });
+    event_tx.send(Event::PathError).unwrap();
+    assert!(matches!(
+        instruction_rx.recv_timeout(Duration::from_secs(3)),
+        Ok(Instruction::SetPathToRed)
+    ));
+    drop(instruction_rx);
+    wait.recv_timeout(Duration::from_secs(3))
+        .expect("worker stuck waiting for another event");
+    drop(event_tx);
+    worker.join().unwrap();
 }
