@@ -132,18 +132,13 @@ impl Viewer {
     }
 
     /// What is owed once nothing else reads the disk (`Rescans::start_idle`): the fill of what
-    /// a saved scan trimmed, the folder in view first, or the volume's local snapshots — whose
-    /// folder, when it is added, is laid out at once.
+    /// a saved scan trimmed, the folder in view first, or the volume's local snapshots.
     pub(super) fn start_idle(&mut self) {
         let Some(rescanner) = &self.rescanner else {
             return;
         };
-        if self
-            .rescans
-            .start_idle(rescanner, &mut self.tree, self.scan_focus.clone())
-        {
-            self.refresh_steady();
-        }
+        self.rescans
+            .start_idle(rescanner, &mut self.tree, self.scan_focus.clone());
         // The archive pass may have just started: what is on screen is what it reads first.
         self.want_visible_archives();
     }

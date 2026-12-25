@@ -2312,9 +2312,17 @@ fn a_folder_that_is_no_volume_has_no_snapshots_folder() {
     let dir = temp_scan_dir("snapshots_none");
     let mut tree = FileTree::new(Folder::new(&dir), dir.clone());
     let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let rescanner = Rescanner::new(ScanOptions::default(), running, |_, _| {});
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rescanner = Rescanner::new(ScanOptions::default(), running, move |id, outcome| {
+        tx.send((id, outcome)).unwrap();
+    });
     let mut rescans = Rescans::default();
-    assert!(!rescans.start_idle(&rescanner, &mut tree, crate::Focus::default()));
+    rescans.start_idle(&rescanner, &mut tree, crate::Focus::default());
+    if cfg!(target_os = "macos") {
+        assert!(tree.snapshots.is_none(), "inventory is still on the worker");
+        let (id, outcome) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(!rescans.finish(id, outcome, &mut tree).unwrap().changed);
+    }
     assert_eq!(
         tree.snapshots,
         Some(libduscape::snapshots::Noted::default()),

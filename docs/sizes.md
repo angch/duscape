@@ -157,13 +157,13 @@ alone keeps:
 
 - Files gone from the disk: a file whose id is nowhere on the live volume (APFS keeps a file's
   id in its snapshots, and never gives it to another file), so one moved or renamed since is not
-  counted. A file several snapshots keep is counted once above them, in each one's folder all
-  the same.
+  counted. When the snapshots retain identical mapped blocks, the pass charges them once
+  above those snapshots and in full within each snapshot's folder.
 - Files written over in place since — a virtual machine's disk, a database, `Docker.raw` —
   which keep their id: the blocks the snapshot keeps of the old contents, found by where they
-  are on the disk (the snapshot file's physical extents less the live file's, less what another
-  snapshot already counted). Likely the bulk of what Time Machine's snapshots hold on a machine
-  with a busy virtual machine — `Docker.raw` there went from 60.8 to 43.5 GB of blocks in an
+  are on the disk. The pass subtracts the live file's extents and accounts for overlap with
+  other written-over files and mapped deleted files at each common folder. Likely the bulk of
+  what Time Machine's snapshots hold on a machine with a busy virtual machine — `Docker.raw` there went from 60.8 to 43.5 GB of blocks in an
   hour — though not yet measured as root: `--issues` says how much each snapshot holds of each
   kind.
 
@@ -185,8 +185,9 @@ What the folders cannot show, so some of a snapshot's space stays unseen:
   are the live one's.
 - Deleted versions that map to the same physical ranges can share a charge. Equal-sized
   versions with different mappings are counted separately. Each logical length contributes
-  once within the same allocation. Files without a mapping are counted in full. Distinct
-  mappings with partial overlap can count some blocks twice.
+  once within the same allocation. Files without a mapping use their known hard-link identity
+  within a snapshot and are counted separately across snapshots. Distinct deleted mappings
+  with partial overlap can count some blocks twice.
 - A live file deleted after the pass ran is held by the snapshots from then on, and shows in
   their folders only after the next scan.
 

@@ -212,10 +212,14 @@ mod on_folders {
         }
     }
 
+    fn written_bytes(found: bool) -> super::super::extents::Ranges {
+        super::super::extents::Ranges::of(if found { &[(100_000, 700)] } else { &[] })
+    }
+
     /// What the tests vary: which folders to read, and what a file written over holds.
     struct Run<'a> {
         scope: Scope,
-        written_over: &'a (dyn Fn(&Path, u64) -> u64 + Sync),
+        written_over: &'a (dyn Fn(&Path, u64) -> super::super::extents::Ranges + Sync),
         keep_going: bool,
     }
 
@@ -223,7 +227,7 @@ mod on_folders {
         fn default() -> Self {
             Self {
                 scope: Scope::Whole("the test".to_string()),
-                written_over: &|_, _| 0,
+                written_over: &|_, _| super::super::extents::Ranges::default(),
                 keep_going: true,
             }
         }
@@ -396,6 +400,112 @@ mod on_folders {
         );
     }
 
+    #[test]
+    fn unmapped_aliases_share_only_within_their_own_snapshot() {
+        use libduscape::scan::{DirEntries, EntryMeta};
+        use std::sync::Arc;
+
+        let fixture = Fixture::new("unmapped-alias");
+        let run = Run::default();
+        with_pass(&fixture, &run, |pass| {
+            let list = |path: &Path| {
+                let mut rows = DirEntries::new(Arc::from(path));
+                if path != pass.live_root {
+                    for name in ["one", "two"] {
+                        rows.push(
+                            name.as_ref(),
+                            EntryMeta {
+                                size: 4096,
+                                apparent: 4096,
+                                inode: 10001,
+                                links: 2,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                Ok(rows)
+            };
+            let lookups = Lookups {
+                list: &list,
+                live: &|_| false,
+                historical_extents: &|_| None,
+                ..*pass.lookups
+            };
+            let pass = Pass {
+                lookups: &lookups,
+                ..*pass
+            };
+            let mount = |name: &OsStr| Ok(Mounted::new(fixture.dir.join(name), || {}));
+            let snapshots = [
+                ("first".into(), run.scope.clone()),
+                ("second".into(), run.scope.clone()),
+            ];
+            let (mut tree, _) =
+                build(&fixture.dir.join("scan"), &snapshots, &mount, &pass).unwrap();
+            assert_eq!(apparent_at(&mut tree, &["first"]), 4096);
+            assert_eq!(apparent_at(&mut tree, &["second"]), 4096);
+            assert_eq!(tree.total_sizes(), libduscape::model::Sizes::of(8192, 8192));
+        });
+    }
+
+    #[test]
+    fn deleted_and_written_ranges_share_disk_totals_at_each_common_ancestor() {
+        use super::super::extents::Ranges;
+        use libduscape::scan::{DirEntries, EntryMeta};
+        use std::sync::Arc;
+
+        let fixture = Fixture::new("written-overlap");
+        let run = Run::default();
+        with_pass(&fixture, &run, |pass| {
+            let list = |path: &Path| {
+                let mut rows = DirEntries::new(Arc::from(path));
+                let file = |inode| EntryMeta {
+                    size: 4096,
+                    apparent: 4096,
+                    inode,
+                    links: 1,
+                    ..Default::default()
+                };
+                rows.push("written".as_ref(), file(10002));
+                if path.ends_with("first") {
+                    rows.push("deleted".as_ref(), file(10003));
+                }
+                Ok(rows)
+            };
+            for (mapped, expected_disk) in [(4096, 6144), (8192, 8192)] {
+                let lookups = Lookups {
+                    list: &list,
+                    live: &|id| id == 10002,
+                    historical_extents: &|_| Some(Ranges::of(&[(8192, mapped)])),
+                    written_over: &|_, _| Ranges::of(&[(10240, 4096)]),
+                    ..*pass.lookups
+                };
+                let pass = Pass {
+                    lookups: &lookups,
+                    ..*pass
+                };
+                let mount = |name: &OsStr| Ok(Mounted::new(fixture.dir.join(name), || {}));
+                for names in [["first", "second"], ["second", "first"]] {
+                    let snapshots = names.map(|name| (name.into(), changed(&[""], &[])));
+                    let (mut tree, _) =
+                        build(&fixture.dir.join("scan"), &snapshots, &mount, &pass).unwrap();
+                    assert_eq!(
+                        tree.total_sizes(),
+                        libduscape::model::Sizes::of(expected_disk, 8192)
+                    );
+                    assert_eq!(apparent_at(&mut tree, &["first"]), 8192);
+                    assert_eq!(
+                        tree.get_current_folder().sizes.disk,
+                        u128::from(expected_disk)
+                    );
+                    assert_eq!(apparent_at(&mut tree, &["second"]), 4096);
+                    assert_eq!(tree.get_current_folder().sizes.disk, 4096);
+                }
+            }
+        });
+    }
+
     fn changed(listed: &[&str], walked: &[&str]) -> Scope {
         Scope::Changed {
             since: 1,
@@ -520,7 +630,7 @@ mod on_folders {
             .modified()
             .unwrap();
         fs::File::open(&old).unwrap().set_modified(time).unwrap();
-        let held = |path: &Path, _: u64| if path == old.join("r.txt") { 700 } else { 0 };
+        let held = |path: &Path, _: u64| written_bytes(path == old.join("r.txt"));
         for event in ["renamed to", "renamed from"] {
             let run = Run {
                 scope: changed(&["", event], &[]),
@@ -591,7 +701,7 @@ mod on_folders {
     fn a_file_written_over_counts_what_the_snapshot_alone_holds() {
         let fixture = Fixture::new("written");
         let a = fixture.dir.join("first/docs/a.txt");
-        let held = |path: &Path, _: u64| if path == a { 700 } else { 0 };
+        let held = |path: &Path, _: u64| written_bytes(path == a);
         let run = Run {
             scope: changed(&["docs"], &[]),
             written_over: &held,

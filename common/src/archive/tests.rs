@@ -115,6 +115,83 @@ fn paths(members: &[Member]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_same_length_archive_rewrite_does_not_keep_old_disk_charges() {
+    use crate::model::{ArchiveContents, FileTree, Folder};
+    use crate::scan::EntryMeta;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Seek, SeekFrom};
+
+    let root = temp("archive-allocation");
+    let path = root.join("sample.zip");
+    let payload = vec![0; 128 * 1024];
+    let zip = super::stored_zip(&[("payload", &payload)]);
+    for valid in [false, true] {
+        fs::write(&path, &zip).unwrap();
+        let original = super::Stamp::of(&File::open(&path).unwrap()).unwrap();
+        let Some(allocated) = original.allocated else {
+            break;
+        };
+        let tree = || {
+            let mut tree = FileTree::new(Folder::new(&root), &root);
+            tree.add_entry(
+                EntryMeta {
+                    size: allocated,
+                    apparent: original.len,
+                    inode: original.id.1,
+                    links: 1,
+                    ..Default::default()
+                },
+                &path,
+            );
+            tree
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(original.len).unwrap();
+        if valid {
+            let mut file = file;
+            let start = 30 + "payload".len();
+            let end = start + payload.len();
+            file.write_all(&zip[..start]).unwrap();
+            file.seek(SeekFrom::Start(end as u64)).unwrap();
+            file.write_all(&zip[end..]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let after = super::Stamp::of(&File::open(&path).unwrap()).unwrap();
+        assert_eq!((after.id, after.len), (original.id, original.len));
+        assert!(after.allocated.unwrap() < allocated);
+        let relative = Path::new("sample.zip");
+        match ArchiveContents::read_checked(&path) {
+            Ok((contents, _)) => {
+                assert!(valid);
+                assert!(!tree().install_archive(relative, contents));
+            }
+            Err((_, failure)) => {
+                assert!(!valid);
+                assert!(tree().archive_changed(relative, failure));
+                let mut refreshed = FileTree::new(Folder::new(&root), &root);
+                refreshed.add_entry(
+                    EntryMeta {
+                        size: after.allocated.unwrap(),
+                        apparent: after.len,
+                        inode: after.id.1,
+                        links: 1,
+                        ..Default::default()
+                    },
+                    &path,
+                );
+                assert!(!refreshed.archive_changed(relative, failure));
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn archives_are_known_by_their_extension_in_any_case() {
     for name in [

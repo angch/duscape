@@ -154,8 +154,8 @@ impl Viewer {
         }
         match report {
             Report::Done(tree, small) => drop_later((tree, small)),
-            Report::Rescanned(_, Outcome::Scanned(tree, ..)) => drop_later(tree),
-            Report::Batch(_) | Report::Refined(..) | Report::Rescanned(..) => {}
+            Report::Rescanned(_, outcome) => drop_later(outcome),
+            Report::Batch(_) | Report::Refined(..) => {}
         }
         None
     }
@@ -232,6 +232,16 @@ mod tests {
         assert!(viewer.showing_apparent() && viewer.tree_view && !viewer.sidebar);
         assert_eq!(viewer.layout, layout);
         assert!(viewer.current(1, Report::Batch(Vec::new())).is_none());
+        for outcome in [
+            Outcome::Snapshots(Some(Box::new(libduscape::FileTree::new(
+                libduscape::Folder::new(&dir),
+                &dir,
+            )))),
+            Outcome::Filled(vec![], None),
+            Outcome::Archives(vec![]),
+        ] {
+            assert!(viewer.current(1, Report::Rescanned(1, outcome)).is_none());
+        }
         finish(&mut viewer, 2);
         let (asked, _) = viewer
             .wanted_preview()

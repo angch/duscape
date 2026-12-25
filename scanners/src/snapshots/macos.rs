@@ -8,14 +8,13 @@ use ::std::os::fd::AsRawFd;
 use ::std::os::unix::fs::MetadataExt;
 use ::std::path::{Path, PathBuf};
 use ::std::process::Command;
-use ::std::sync::Mutex;
 use ::std::sync::atomic::{AtomicUsize, Ordering};
 use ::std::time::{Duration, SystemTime};
 
 use libduscape::model::FileTree;
 use libduscape::scan::ScanOptions;
 
-use super::extents::{Ranges, held_alone, physical};
+use super::extents::{Ranges, physical};
 use super::log::{Named, log_files, on_volume, parse_firmlinks, scopes, since_for};
 use crate::mount::Mount;
 
@@ -250,8 +249,8 @@ fn unmounting(place: PathBuf) -> Mounted {
 }
 
 /// The live volume `volume` asked as the pass asks it, for `run`: folders listed as the walk
-/// lists them, and by id through volfs; a file written over since counted by its extents,
-/// against `counted`, what the pass has counted so far. `None` if the volume cannot be read.
+/// lists them, and by id through volfs. Return historical physical ranges for
+/// the tree builder to account for. `None` if the volume cannot be read.
 pub fn with_lookups<R>(
     volume: &Path,
     options: ScanOptions,
@@ -270,8 +269,7 @@ pub fn with_lookups<R>(
     let same_place = |relative: &Path, id: u64| {
         ::std::fs::symlink_metadata(volume.join(relative)).is_ok_and(|meta| meta.ino() == id)
     };
-    let counted = Mutex::new(Ranges::default());
-    let written_over = |path: &Path, id: u64| written_over(path, &by_id(id), &counted);
+    let written_over = |path: &Path, id: u64| written_over(path, &by_id(id));
     Some(run(&Lookups {
         list: &list,
         live_folder: &live_folder,
@@ -293,10 +291,9 @@ fn historical_extents(path: &Path) -> Option<Ranges> {
     physical(path).ok().map(|extents| Ranges::of(&extents))
 }
 
-/// The bytes the snapshot's file at `snapshot` alone holds against the live file at `live`:
-/// none when the two are alike in size and time, else its extents less the live one's and
-/// less `counted`, which takes them in.
-fn written_over(snapshot: &Path, live: &Path, counted: &Mutex<Ranges>) -> u64 {
+/// The historical ranges no longer in the live file. The snapshot tree
+/// accounts for their overlap with its other entries after the walk.
+fn written_over(snapshot: &Path, live: &Path) -> Ranges {
     // A file whose contents are in iCloud, not on disk (`SF_DATALESS`), is never opened:
     // opening it starts a download, and what is not on disk holds no blocks to count.
     const SF_DATALESS: u32 = 0x4000_0000;
@@ -308,18 +305,22 @@ fn written_over(snapshot: &Path, live: &Path, counted: &Mutex<Ranges>) -> u64 {
             .map(|meta| (meta.len(), meta.mtime(), meta.mtime_nsec()))
     };
     let (Some(then), Some(now)) = (stamp(snapshot), stamp(live)) else {
-        return 0;
+        return Ranges::default();
     };
     if then == now {
-        return 0;
+        return Ranges::default();
     }
     let (Ok(old), Ok(new)) = (physical(snapshot), physical(live)) else {
-        return 0;
+        return Ranges::default();
     };
     let new = Ranges::of(&new);
-    counted
-        .lock()
-        .map_or(0, |mut counted| held_alone(&old, &new, &mut counted))
+    let mut written = Ranges::default();
+    for (start, length) in old {
+        for (first, end) in new.uncovered(start, start.saturating_add(length)) {
+            written.insert(first, end);
+        }
+    }
+    written
 }
 
 /// Where the change log of `volume` is streamed from, and how its paths are taken onto the

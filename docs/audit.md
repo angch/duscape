@@ -952,6 +952,96 @@ Formatting and diff checks passed. Native APFS, Windows and Wayland
 checks remain open. The earlier Windows directory-identity item remains
 open separately.
 
+## Follow-up after `f1083d1`
+
+### Medium severity
+
+1. **ZIP allocation checks.** The index stamp reads allocated bytes from
+   the same handle when the Linux ext4 or XFS walker uses that measure.
+   Both successful and failed index reads compare the result against the
+   old row. The regression preserves inode and logical length across
+   sparse rewrites, covers a valid and an invalid index, and checks that
+   the refreshed invalid row does not trigger another recount.
+2. **Unmapped snapshot aliases.** The snapshot tree preserves known hard
+   links in a separate inode namespace for each snapshot. Two names for
+   the same unmapped 4 KiB file charge 4 KiB within a snapshot. Two
+   snapshots with no physical mapping stay separate.
+3. **Overlapping historical blocks.** Written-over ranges are collected
+   after subtracting the live file's ranges. The builder compares them
+   with mapped deleted files and other written-over rows at each common
+   ancestor. The test injects a partial overlap, reverses snapshot order,
+   and checks the root and each snapshot's disk and apparent totals.
+   An extent map that exceeds a deleted file's recorded charge cannot
+   reduce another entry's charge.
+4. **Worker launch failures.** Walk, saved catch-up, fill, archive and
+   snapshot launch errors now retire the failed request and surface a
+   status message. A failed replacement leaves an existing narrower
+   walk active. Unread archives and pending snapshot work remain
+   available for retry. The regression injects launch failures without
+   exhausting system resources.
+5. **Snapshot discovery.** A worker finds the APFS volume and inventories
+   its snapshots. Only a current reply can publish names, and an empty
+   inventory is remembered until the whole tree is replaced. The test
+   drops an old inventory result and checks that an empty inventory
+   does not start another request.
+6. **Retired scan payloads.** The desktop generation filter sends all
+   stale rescan outcomes to background disposal. A successful whole
+   replacement transfers the old tree, including its ledger and
+   pending archive paths, to the same disposal path. Tests deliver
+   retired snapshot, fill and archive reports, and check the
+   whole-replacement result.
+
+### Low severity
+
+7. **Network volume warnings.** Both volume comparisons suppress
+   diagnostics on network shares. The control checks that the warning
+   still appears when the same size and volume sample are local.
+
+### Verification
+
+The locked workspace build, formatting, strict all-target Clippy and
+all-feature rustdoc passed on x86-64 Linux. GNU and musl each passed
+781 workspace tests with six ignored by default. All 31 Linux viewer
+tests passed under Xvfb. All 20 Kani harnesses and 11 Shuttle checks
+passed. Strict Clippy and rustdoc also passed for Windows GNU x86-64
+and macOS arm64. Spelling passed. Offline cargo-deny passed with the
+existing dependency warnings.
+
+The filesystem matrix passed 86 checks with no failures. The known
+unprivileged btrfs zstd limitation still applies because stat reports
+the uncompressed allocation. The root compression checks passed.
+
+### Measurements
+
+The five-run /usr matrices both counted 306,290 entries and
+14,293,610,496 bytes. Warm sharded and refined means were 313.7 and
+318.6 ms before, and 421.7 and 391.8 ms after. Cold means were 1.414
+and 1.311 seconds before, and 1.534 and 1.801 seconds after. In a
+separate five-run warm comparison that alternated version order, the
+means were 850 and 808 ms before, and 640 and 656 ms after. Build,
+proof and fixture jobs shared the VM. The two comparisons give
+different directions and do not isolate the change.
+[Before](benchmarks/angch-noble-20261225-before-round-nine.md)
+and [after](benchmarks/angch-noble-20261225-after-round-nine.md).
+
+The release layout test on `/usr/bin` at 1.5× took 0.56 ms for the
+first pass at 1600 × 1000 points and 0.59 ms at 2560 × 1400.
+
+### Remaining verification gaps
+
+- Native APFS still needs end-to-end checks for same-size writes,
+  deleted clones, hard links, and files without an extent map. A
+  deleted clone's overlap with a different live file remains outside
+  this accounting. Distinct deleted mappings with partial overlap can
+  also overcount each other. Snapshot inventory latency and range
+  accounting cost have not been measured on a large native volume.
+- The new ZIP allocation comparison is limited to Linux ext4 and XFS.
+  Other filesystems and platforms still use the existing device,
+  file-ID and length comparison for the scanned row.
+- Native Windows and Wayland behavior and the earlier Windows
+  directory-ID check remain open. The automated launch-failure test
+  covers the request's worker launch.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

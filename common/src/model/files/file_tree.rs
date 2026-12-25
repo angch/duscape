@@ -531,25 +531,24 @@ impl FileTree {
     /// Only while sizes on disk are shown: the volume's figure is blocks, and lengths are not
     /// comparable with it.
     pub fn outside_scan(&self) -> Option<u128> {
+        let (used, found) = self.volume_comparison()?;
+        Some(used.saturating_sub(found))
+    }
+    /// Bytes the scan counted beyond what the volume holds: blocks the walker could not see
+    /// were shared between files or compressed. A network share has no comparable volume usage.
+    pub fn counted_beyond_volume(&self) -> Option<u128> {
+        let (used, found) = self.volume_comparison()?;
+        found.checked_sub(used).filter(|&bytes| bytes != 0)
+    }
+
+    fn volume_comparison(&self) -> Option<(u128, u128)> {
         if self.shown != SizeKind::Disk || self.on_network {
             return None;
         }
         let found = self.base_folder.sizes.disk + self.freed_since_scan.disk;
-        self.volume_used.map(|used| used.saturating_sub(found))
+        self.volume_used.map(|used| (used, found))
     }
-    /// Bytes the scan counted beyond what the volume holds: blocks the walker could not see
-    /// were shared between files — a snapshot's with the live file's, hard links, reflinks, as
-    /// a share over the network shows them — or compressed (btrfs's compressed sizes are read
-    /// as root only), and so counted in full. `None` when the volume's usage is not comparable
-    /// (see [`Self::outside_scan`]) or nothing was counted beyond it.
-    pub fn counted_beyond_volume(&self) -> Option<u128> {
-        if self.shown != SizeKind::Disk {
-            return None;
-        }
-        let found = self.base_folder.sizes.disk + self.freed_since_scan.disk;
-        self.volume_used
-            .and_then(|used| (found > used).then(|| found - used))
-    }
+
     /// How many distinct files the scan has seen under more than one name.
     pub fn hard_linked_files(&self) -> usize {
         self.hard_links.tracked()
@@ -611,6 +610,13 @@ impl FileTree {
             || (relative.is_empty() && self.failed_to_read != 0)
     }
 
+    /// Replace the tree while keeping the view and session estimate. The old
+    /// tree includes its ledger and pending paths and can be disposed of together.
+    pub fn replace_whole(&mut self, mut rescanned: Self) -> Self {
+        rescanned.adopt_navigation_from(self);
+        ::std::mem::replace(self, rescanned)
+    }
+
     /// Put a fresh scan of the folder at `relative` — its path from the scan root — in place of
     /// what the tree held for it, and correct every ancestor's size and count by the difference.
     /// Returns what the tree held there, for the caller to dispose of — dropping a large folder
@@ -626,9 +632,10 @@ impl FileTree {
     /// Where the user is navigated to may no longer exist; see [`Self::current_folder_exists`].
     pub fn graft(&mut self, relative: &[OsString], rescanned: Self) -> Option<Folder> {
         if relative.is_empty() {
-            let mut rescanned = rescanned;
-            rescanned.adopt_navigation_from(self);
-            return Some(::std::mem::replace(self, rescanned).base_folder);
+            let mut old = self.replace_whole(rescanned);
+            let folder = ::std::mem::take(&mut old.base_folder);
+            crate::model::drop_later(old);
+            return Some(folder);
         }
         let Self {
             base_folder: mut new_folder,
@@ -779,6 +786,9 @@ impl FileTree {
             return false;
         };
         u128::from(stamp.len) == entry.sizes().apparent
+            && stamp
+                .allocated
+                .is_none_or(|size| u128::from(size) == entry.sizes().disk)
             && (id.inode == 0 || id.inode == stamp.id.1)
             && (id.device == 0 || id.device == stamp.id.0)
     }
@@ -1077,6 +1087,18 @@ impl FileTree {
         }
         out
     }
+    /// Correct a charge at one directory using an external allocation ledger.
+    /// The caller applies its own corrections to the ancestors.
+    pub fn discount_at(&mut self, directory: &Path, sizes: Sizes) {
+        let Some(relative) = self.relative_to_root(directory) else {
+            return;
+        };
+        let names: Vec<OsString> = relative.iter().map(OsStr::to_os_string).collect();
+        if let Some(folder) = self.base_folder.folder_at_mut(&names) {
+            folder.sizes = folder.sizes.saturating_sub(sizes);
+        }
+    }
+
     pub fn add_entry(&mut self, meta: EntryMeta, entry_full_path: &Path) {
         let Some(relative) = self.relative_to_root(entry_full_path) else {
             return;

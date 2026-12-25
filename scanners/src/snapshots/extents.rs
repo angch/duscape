@@ -70,6 +70,38 @@ impl Ranges {
         gaps
     }
 
+    /// The covered runs as start and length.
+    pub fn runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.iter().map(|(&start, &end)| (start, end - start))
+    }
+
+    /// The portion of `other` covered by this set.
+    pub(super) fn intersection(&self, other: &Self) -> Self {
+        let mut overlap = Self::default();
+        for (start, length) in other.runs() {
+            let end = start + length;
+            for (&s, &e) in self.0.range(..end).rev().take_while(|(_, e)| **e > start) {
+                overlap.insert(s.max(start), e.min(end));
+            }
+        }
+        overlap
+    }
+
+    /// Insert every run and return the newly covered bytes.
+    pub(super) fn claim(&mut self, other: &Self) -> u64 {
+        let mut added = 0;
+        for (start, len) in other.runs() {
+            let end = start + len;
+            added += self
+                .uncovered(start, end)
+                .iter()
+                .map(|(s, e)| e - s)
+                .sum::<u64>();
+            self.insert(start, end);
+        }
+        added
+    }
+
     /// Bytes covered in all.
     #[must_use]
     pub fn total(&self) -> u64 {

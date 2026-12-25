@@ -35,6 +35,8 @@ pub enum Outcome {
     /// snapshot's holding what it keeps that the live volume does not; `None` when the volume
     /// could not be read, and the folders stay as they were.
     Snapshots(Option<Box<FileTree>>),
+    /// The worker discovered the volume and current snapshot names.
+    SnapshotInventory(Option<(PathBuf, Vec<OsString>)>),
     /// Archives read by the archive pass, a gathering at a time: each one's path from the root,
     /// and its entries or why it could not be read ([`crate::archives`]). The pass reports
     /// under one id until it is stopped.
@@ -57,6 +59,8 @@ pub struct Rescanner {
     /// Cleared when the program ends, which stops any rescan still walking.
     running: Arc<AtomicBool>,
     done: Arc<dyn Fn(u64, Outcome) + Send + Sync>,
+    #[cfg(test)]
+    fail_launch: bool,
 }
 
 impl Rescanner {
@@ -69,7 +73,17 @@ impl Rescanner {
             options: options.at_root(),
             running,
             done: Arc::new(done),
+            #[cfg(test)]
+            fail_launch: false,
         }
+    }
+
+    fn launch(&self, name: String, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_launch {
+            return Err(std::io::Error::other("injected worker launch failure"));
+        }
+        thread::Builder::new().name(name).spawn(work).map(|_| ())
     }
 
     /// Scan `path` in the background. Setting `cancel` stops the walk, and then nothing is
@@ -90,16 +104,16 @@ impl Rescanner {
         depth: usize,
         cancel: Arc<AtomicBool>,
         job: Job,
-    ) {
+    ) -> std::io::Result<()> {
         if path
             .strip_prefix(&root)
             .map(|relative| relative.components().count())
             != Ok(depth)
         {
             (self.done)(id, Outcome::Recount);
-            return;
+            return Ok(());
         }
-        self.spawn_checked(id, root, path, vec![0; depth], cancel, job);
+        self.spawn_checked(id, root, path, vec![0; depth], cancel, job)
     }
 
     fn spawn_checked(
@@ -110,7 +124,7 @@ impl Rescanner {
         expected: Vec<u64>,
         cancel: Arc<AtomicBool>,
         job: Job,
-    ) {
+    ) -> std::io::Result<()> {
         let depth = expected.len();
         let refine_here = job == Job::Folder;
         let catch_up = job == Job::CatchUp;
@@ -123,59 +137,57 @@ impl Rescanner {
         options.cache = if catch_up { Cache::CatchUp } else { Cache::Off };
         let running = Arc::clone(&self.running);
         let done = Arc::clone(&self.done);
-        let _ = thread::Builder::new()
-            .name(format!("rescan_{id}"))
-            .spawn(move || {
-                // Depth counts from the scan root: a folder the scan reads to depth `max` below
-                // there is read to `max - depth` below itself, and one at `max` not at all.
-                if let Some(max) = options.max_depth {
-                    if depth >= max {
-                        done(id, Outcome::NotWalked);
-                        return;
-                    }
-                    options.max_depth = Some(max - depth);
-                }
-                if let Some(result) = check_path(&root, &path, &expected, options) {
-                    done(id, result);
+        self.launch(format!("rescan_{id}"), move || {
+            // Depth counts from the scan root: a folder the scan reads to depth `max` below
+            // there is read to `max - depth` below itself, and one at `max` not at all.
+            if let Some(max) = options.max_depth {
+                if depth >= max {
+                    done(id, Outcome::NotWalked);
                     return;
                 }
-                let start = Instant::now();
-                // A rescan is of one folder, all of it wanted: nothing to steer toward.
-                let built = parallel::build_tree(
-                    &path,
-                    options,
-                    parallel::SHARDS,
-                    parallel::SHARD_DEPTH,
-                    &Focus::default(),
-                    |_| running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),
-                );
-                if let Some((mut tree, failed, _, mut small)) = built {
-                    tree.failed_to_read = failed;
-                    if refine_here {
-                        let keep_going =
-                            || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
-                        refine(
-                            ::std::mem::take(&mut small),
-                            crate::thread_count(options),
-                            &Focus::default(),
-                            &keep_going,
-                            |found, _| {
-                                tree.apply_found(&found);
-                                true
-                            },
-                        );
-                        if !keep_going() {
-                            return;
-                        }
-                    }
-                    // A rename while the worker walked can also invalidate the graft.
-                    if depth > 0 && check_path(&root, &path, &expected, options).is_some() {
-                        done(id, Outcome::Recount);
+                options.max_depth = Some(max - depth);
+            }
+            if let Some(result) = check_path(&root, &path, &expected, options) {
+                done(id, result);
+                return;
+            }
+            let start = Instant::now();
+            // A rescan is of one folder, all of it wanted: nothing to steer toward.
+            let built = parallel::build_tree(
+                &path,
+                options,
+                parallel::SHARDS,
+                parallel::SHARD_DEPTH,
+                &Focus::default(),
+                |_| running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),
+            );
+            if let Some((mut tree, failed, _, mut small)) = built {
+                tree.failed_to_read = failed;
+                if refine_here {
+                    let keep_going =
+                        || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
+                    refine(
+                        ::std::mem::take(&mut small),
+                        crate::thread_count(options),
+                        &Focus::default(),
+                        &keep_going,
+                        |found, _| {
+                            tree.apply_found(&found);
+                            true
+                        },
+                    );
+                    if !keep_going() {
                         return;
                     }
-                    done(id, Outcome::Scanned(Box::new(tree), start.elapsed(), small));
                 }
-            });
+                // A rename while the worker walked can also invalidate the graft.
+                if depth > 0 && check_path(&root, &path, &expected, options).is_some() {
+                    done(id, Outcome::Recount);
+                    return;
+                }
+                done(id, Outcome::Scanned(Box::new(tree), start.elapsed(), small));
+            }
+        })
     }
 }
 
@@ -282,28 +294,25 @@ impl Rescanner {
         folders: Vec<PathBuf>,
         focus: Focus,
         cancel: Arc<AtomicBool>,
-    ) {
+    ) -> std::io::Result<()> {
         let options = self.options;
         let running = Arc::clone(&self.running);
         let done = Arc::clone(&self.done);
-        let _ = thread::Builder::new()
-            .name(format!("fill_{id}"))
-            .spawn(move || {
-                let keep_going =
-                    || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
-                crate::fill::fill(
-                    &root,
-                    folders,
-                    options,
-                    crate::thread_count(options),
-                    &focus,
-                    &keep_going,
-                    |batch, left| {
-                        done(id, Outcome::Filled(batch, left));
-                        true
-                    },
-                );
-            });
+        self.launch(format!("fill_{id}"), move || {
+            let keep_going = || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
+            crate::fill::fill(
+                &root,
+                folders,
+                options,
+                crate::thread_count(options),
+                &focus,
+                &keep_going,
+                |batch, left| {
+                    done(id, Outcome::Filled(batch, left));
+                    true
+                },
+            );
+        })
     }
 
     /// Read the archives under `root` that `wanted` asks for, as the viewer asks, on a few
@@ -315,20 +324,36 @@ impl Rescanner {
         root: PathBuf,
         wanted: Arc<crate::archives::Wanted>,
         cancel: Arc<AtomicBool>,
-    ) {
+    ) -> std::io::Result<()> {
         let running = Arc::clone(&self.running);
         let done = Arc::clone(&self.done);
-        let _ = thread::Builder::new()
-            .name(format!("archives_{id}"))
-            .spawn(move || {
-                let keep_going =
-                    || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
-                // A few workers suffice for the screen's worth of visible archives.
-                crate::archives::run(&root, &wanted, 4, &keep_going, &mut |batch| {
-                    done(id, Outcome::Archives(batch));
-                    true
-                });
+        self.launch(format!("archives_{id}"), move || {
+            let keep_going = || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
+            // A few workers suffice for the screen's worth of visible archives.
+            crate::archives::run(&root, &wanted, 4, &keep_going, &mut |batch| {
+                done(id, Outcome::Archives(batch));
+                true
             });
+        })
+    }
+
+    fn spawn_snapshot_inventory(
+        &self,
+        id: u64,
+        root: PathBuf,
+        cancel: Arc<AtomicBool>,
+    ) -> std::io::Result<()> {
+        let running = Arc::clone(&self.running);
+        let done = Arc::clone(&self.done);
+        self.launch(format!("snapshot_inventory_{id}"), move || {
+            let inventory = crate::snapshots::volume_for(&root).and_then(|volume| {
+                let names = crate::snapshots::list(&volume).ok()?;
+                Some((volume, names))
+            });
+            if running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                done(id, Outcome::SnapshotInventory(inventory));
+            }
+        })
     }
 
     /// Read `names`, the local snapshots of `volume`, for what each keeps that the live volume
@@ -342,21 +367,18 @@ impl Rescanner {
         volume: PathBuf,
         names: Vec<OsString>,
         cancel: Arc<AtomicBool>,
-    ) {
+    ) -> std::io::Result<()> {
         let options = self.options;
         let running = Arc::clone(&self.running);
         let done = Arc::clone(&self.done);
-        let _ = thread::Builder::new()
-            .name(format!("snapshots_{id}"))
-            .spawn(move || {
-                let keep_going =
-                    || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
-                let read = crate::snapshots::read(&root, &volume, &names, options, &keep_going);
-                // Reported unread too, or the pass would stay under way for good.
-                if keep_going() {
-                    done(id, Outcome::Snapshots(read.map(|(tree, _)| Box::new(tree))));
-                }
-            });
+        self.launch(format!("snapshots_{id}"), move || {
+            let keep_going = || running.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
+            let read = crate::snapshots::read(&root, &volume, &names, options, &keep_going);
+            // Reported unread too, or the pass would stay under way for good.
+            if keep_going() {
+                done(id, Outcome::Snapshots(read.map(|(tree, _)| Box::new(tree))));
+            }
+        })
     }
 }
 
@@ -373,6 +395,9 @@ pub struct Rescans {
     /// Keep the last consistent tree until a whole scan replaces it.
     recount_owed: bool,
     next_id: u64,
+    launch_error: Option<(&'static str, String)>,
+    snapshot_checked: bool,
+    snapshot_pending: Option<(PathBuf, Vec<OsString>)>,
     /// A catch-up's tree has landed and its fill not yet started: owed once, since a folder
     /// that will not list keeps its sum unlisted, and a fill started whenever any were left
     /// would start again for ever.
@@ -480,13 +505,6 @@ impl Rescans {
         if !relative.is_empty() && tree.needs_recount(&relative) {
             relative.clear();
         }
-        self.under_way.retain(|rescan| {
-            let covered = rescan.kind != Kind::Fill && rescan.relative.starts_with(&relative);
-            if covered {
-                rescan.cancel.store(true, Ordering::Release);
-            }
-            !covered
-        });
         let (id, cancel) = self.begin(Kind::Walk, relative.clone());
         let path = relative
             .iter()
@@ -496,7 +514,7 @@ impl Rescans {
         let expected = (1..=relative.len())
             .map(|end| tree.scanned_inode(&relative[..end]).unwrap_or_default())
             .collect();
-        rescanner.spawn_checked(
+        let launched = rescanner.spawn_checked(
             id,
             tree.path_in_filesystem.clone(),
             path,
@@ -508,7 +526,59 @@ impl Rescans {
                 Job::Folder
             },
         );
+        if !self.register_launch(id, "rescan", launched) {
+            return false;
+        }
+        self.under_way.retain(|rescan| {
+            let covered = rescan.id != id
+                && rescan.kind != Kind::Fill
+                && rescan.relative.starts_with(&relative);
+            if covered {
+                rescan.cancel.store(true, Ordering::Release);
+            }
+            !covered
+        });
         true
+    }
+
+    fn check_launch(&mut self, action: &'static str, launched: std::io::Result<()>) -> bool {
+        match launched {
+            Ok(()) => {
+                if self
+                    .launch_error
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == action)
+                {
+                    self.launch_error = None;
+                }
+                true
+            }
+            Err(error) => {
+                self.launch_error = Some((action, format!("Could not start {action}: {error}")));
+                false
+            }
+        }
+    }
+
+    fn register_launch(
+        &mut self,
+        id: u64,
+        action: &'static str,
+        launched: std::io::Result<()>,
+    ) -> bool {
+        if self.check_launch(action, launched) {
+            true
+        } else {
+            self.under_way.retain(|request| request.id != id);
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn launch_error(&self) -> Option<&str> {
+        self.launch_error
+            .as_ref()
+            .map(|(_, message)| message.as_str())
     }
 
     /// A rescan of `relative` under way: its id, and what stops it.
@@ -540,12 +610,8 @@ impl Rescans {
         {
             return false;
         }
-        self.under_way.retain(|rescan| {
-            rescan.cancel.store(true, Ordering::Release);
-            false
-        });
         let (id, cancel) = self.begin(Kind::CatchUp, Vec::new());
-        rescanner.spawn(
+        let launched = rescanner.spawn(
             id,
             tree.path_in_filesystem.clone(),
             tree.path_in_filesystem.clone(),
@@ -553,6 +619,16 @@ impl Rescans {
             cancel,
             Job::CatchUp,
         );
+        if !self.register_launch(id, "saved scan catch-up", launched) {
+            return false;
+        }
+        self.under_way.retain(|rescan| {
+            if rescan.id != id {
+                rescan.cancel.store(true, Ordering::Release);
+                return false;
+            }
+            true
+        });
         true
     }
 
@@ -569,8 +645,9 @@ impl Rescans {
             return false;
         }
         let (id, cancel) = self.begin(Kind::Fill, Vec::new());
-        rescanner.spawn_fill(id, tree.path_in_filesystem.clone(), folders, focus, cancel);
-        true
+        let launched =
+            rescanner.spawn_fill(id, tree.path_in_filesystem.clone(), folders, focus, cancel);
+        self.register_launch(id, "saved scan fill", launched)
     }
 
     /// A long fill need not wait for its last batch to refresh a replacement
@@ -584,53 +661,65 @@ impl Rescans {
     }
 
     /// Whatever is owed once nothing else reads the disk, the last of the passes: the fill, if
-    /// the tree came from a saved scan, and then the volume's local snapshots — their names
-    /// noted in the tree at once ([`FileTree::note_snapshots`]), what they keep read behind
-    /// that as root. Nothing while the tree is being replaced (a whole rescan or a catch-up
-    /// under way, or a saved scan's tree not yet caught up), nor while a fill or the snapshots'
-    /// pass runs; each viewer calls this whenever a tree lands and whenever a rescan reports,
-    /// so it runs when the last of those ends. Returns whether the tree changed.
-    pub fn start_idle(&mut self, rescanner: &Rescanner, tree: &mut FileTree, focus: Focus) -> bool {
+    /// the tree came from a saved scan, followed by snapshot inventory and reading.
+    /// Workers return any rows to publish under the request ID. Each viewer calls
+    /// this when a tree or a batch lands so deferred work can start.
+    pub fn start_idle(&mut self, rescanner: &Rescanner, tree: &mut FileTree, focus: Focus) {
         if ::std::mem::take(&mut self.recount_owed) {
             self.start(rescanner, tree, Vec::new());
-            return false;
+            return;
         }
         let replacing = self
             .under_way
             .iter()
             .any(|rescan| rescan.relative.is_empty() && rescan.kind != Kind::Fill);
         if replacing || tree.from_saved_scan {
-            return false;
+            return;
         }
         for relative in ::std::mem::take(&mut self.after_catch_up) {
             self.start(rescanner, tree, relative);
         }
         self.start_archives(rescanner, tree);
         if ::std::mem::take(&mut self.fill_owed) && self.start_fill(rescanner, tree, focus) {
-            return false;
+            return;
         }
-        if tree.snapshots.is_some()
+        if cfg!(target_os = "macos") {
+            self.start_snapshot_work(rescanner, tree);
+        } else if tree.snapshots.is_none() {
+            tree.note_snapshots(&[], false);
+        }
+    }
+
+    fn start_snapshot_work(&mut self, rescanner: &Rescanner, tree: &FileTree) {
+        if rescanner.options.max_depth.is_some()
             || self.is_under_way(Kind::Fill)
             || self.is_under_way(Kind::Snapshots)
+            || self
+                .under_way
+                .iter()
+                .any(|rescan| rescan.relative.is_empty())
         {
-            return false;
+            return;
         }
-        // With `--max-depth` the tree stops short, and a snapshot's folders would not.
-        let volume = (rescanner.options.max_depth.is_none())
-            .then(|| crate::snapshots::volume_for(&tree.path_in_filesystem))
-            .flatten();
-        let names = volume
-            .as_deref()
-            .and_then(|volume| crate::snapshots::list(volume).ok())
-            .unwrap_or_default();
-        let readable = crate::snapshots::can_read();
-        let changed = tree.note_snapshots(&names, false);
-        if let (true, true, Some(volume)) = (changed, readable, volume) {
-            let folder = vec![OsString::from(libduscape::snapshots::FOLDER)];
-            let (id, cancel) = self.begin(Kind::Snapshots, folder);
-            rescanner.spawn_snapshots(id, tree.path_in_filesystem.clone(), volume, names, cancel);
+        let folder = || vec![OsString::from(libduscape::snapshots::FOLDER)];
+        if let Some((volume, names)) = self.snapshot_pending.clone() {
+            let (id, cancel) = self.begin(Kind::Snapshots, folder());
+            let launched = rescanner.spawn_snapshots(
+                id,
+                tree.path_in_filesystem.clone(),
+                volume,
+                names,
+                cancel,
+            );
+            if self.register_launch(id, "snapshot scan", launched) {
+                self.snapshot_pending = None;
+            }
+        } else if !self.snapshot_checked && tree.snapshots.is_none() {
+            let (id, cancel) = self.begin(Kind::Snapshots, folder());
+            let launched =
+                rescanner.spawn_snapshot_inventory(id, tree.path_in_filesystem.clone(), cancel);
+            self.snapshot_checked = self.register_launch(id, "snapshot inventory", launched);
         }
-        changed
     }
 
     /// Start again every rescan whose folder holds one of `deleted`, and remember them for a
@@ -728,13 +817,15 @@ impl Rescans {
             wanted: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        rescanner.spawn_archives(
+        let launched = rescanner.spawn_archives(
             pass.id,
             tree.path_in_filesystem.clone(),
             Arc::clone(&pass.wanted),
             Arc::clone(&pass.cancel),
         );
-        self.archive_pass = Some(pass);
+        if self.check_launch("archive scan", launched) {
+            self.archive_pass = Some(pass);
+        }
     }
 
     /// The archives on screen, by their paths from the root, the most visible first: those still
@@ -814,6 +905,9 @@ impl Rescans {
     pub fn cancel_all(&mut self) {
         self.stop_archives();
         self.recount_owed = false;
+        self.launch_error = None;
+        self.snapshot_checked = false;
+        self.snapshot_pending = None;
         self.deleted.clear();
         self.after_catch_up.clear();
         for rescan in self.under_way.drain(..) {
@@ -938,23 +1032,37 @@ impl Rescans {
                         !fill
                     });
                 }
-                finished.old = tree.graft(&rescan.relative, *rescanned);
-                finished.changed = finished.old.is_some();
                 if rescan.relative.is_empty() {
+                    libduscape::model::drop_later(tree.replace_whole(*rescanned));
                     self.deleted.clear();
+                    self.snapshot_checked = false;
+                    self.snapshot_pending = None;
+                    finished.changed = true;
                     finished.whole = Some((duration, small));
-                } else if finished.changed {
-                    finished.refined_folder = Some(
+                } else {
+                    finished.old = tree.graft(&rescan.relative, *rescanned);
+                    finished.changed = finished.old.is_some();
+                    finished.refined_folder = finished.changed.then(|| {
                         rescan
                             .relative
                             .iter()
                             .fold(tree.path_in_filesystem.clone(), |path, name| {
                                 path.join(name)
-                            }),
-                    );
+                            })
+                    });
                 }
             }
             Outcome::Gone => finished.changed = tree.remove_path(&rescan.relative),
+            Outcome::SnapshotInventory(inventory) => {
+                self.snapshot_checked = true;
+                let names = inventory
+                    .as_ref()
+                    .map_or(&[][..], |(_, names)| names.as_slice());
+                finished.changed = tree.note_snapshots(names, false);
+                if finished.changed && crate::snapshots::can_read() {
+                    self.snapshot_pending = inventory;
+                }
+            }
             Outcome::Snapshots(None) => {}
             Outcome::Snapshots(Some(mut read)) => {
                 // The snapshot folder is a synthetic graft. Carry over both
@@ -2135,6 +2243,68 @@ mod landing_tests {
             rescans.finish(id, outcome, &mut tree);
         }
         assert!(has(&tree, "folder/new"));
+    }
+
+    #[test]
+    fn a_failed_worker_launch_does_not_cover_other_requests() {
+        let mut fixture = fixture("failed-rescan-launch");
+        fixture.rescanner.fail_launch = true;
+        let mut tree = fixture.tree();
+        let mut scans = Rescans::default();
+        let (existing, cancel) = scans.begin(Kind::Walk, vec!["folder".into()]);
+        assert!(!scans.start(&fixture.rescanner, &tree, vec![]));
+        assert_eq!(scans.iter().next().unwrap().0, existing);
+        assert!(!cancel.load(Ordering::Acquire));
+        assert!(scans.launch_error().unwrap().contains("rescan"));
+        scans.cancel_all();
+
+        assert!(!scans.start_catch_up(&fixture.rescanner, &tree));
+        assert!(scans.is_empty());
+        let mut listing = DirEntries::new(Arc::from(fixture.root.as_path()));
+        listing.unlisted.add(&EntryMeta {
+            size: 4096,
+            ..Default::default()
+        });
+        tree.add_dir_entries(listing);
+        assert!(!scans.start_fill(&fixture.rescanner, &tree, Focus::default()));
+        assert!(scans.is_empty());
+
+        scans.start_snapshot_work(&fixture.rescanner, &tree);
+        assert!(scans.launch_error().unwrap().contains("inventory"));
+        assert!(scans.is_empty());
+        scans.snapshot_pending = Some((fixture.root.clone(), vec!["example".into()]));
+        scans.start_snapshot_work(&fixture.rescanner, &tree);
+        assert!(scans.launch_error().unwrap().contains("snapshot scan"));
+        assert!(scans.is_empty());
+
+        tree.add_entry(EntryMeta::default(), &fixture.root.join("read.zip"));
+        scans.start_archives(&fixture.rescanner, &mut tree);
+        assert!(scans.archive_pass.is_none());
+        assert!(scans.has_unread_archives());
+        assert!(scans.launch_error().unwrap().contains("archive scan"));
+    }
+
+    #[test]
+    fn snapshot_inventory_is_once_per_tree_and_rejects_old_ids() {
+        let fixture = fixture("snapshot-inventory-generation");
+        let mut tree = fixture.tree();
+        let mut scans = Rescans::default();
+        let (old, _) = scans.begin(Kind::Snapshots, vec![libduscape::snapshots::FOLDER.into()]);
+        scans.cancel_all();
+        let stale = Outcome::SnapshotInventory(Some((fixture.root.clone(), vec!["old".into()])));
+        assert!(scans.finish(old, stale, &mut tree).is_none());
+        assert!(tree.snapshots.is_none());
+        scans.start_snapshot_work(&fixture.rescanner, &tree);
+        let (id, outcome) = fixture.next();
+        assert!(matches!(outcome, Outcome::SnapshotInventory(None)));
+        scans.finish(id, outcome, &mut tree).unwrap();
+        scans.start_snapshot_work(&fixture.rescanner, &tree);
+        assert!(scans.is_empty());
+        assert!(tree.snapshots.is_some());
+        let (id, _) = scans.begin(Kind::Walk, Vec::new());
+        let finished = scans.finish(id, whole(fixture.tree()), &mut tree).unwrap();
+        assert!(finished.changed && finished.whole.is_some() && finished.old.is_none());
+        assert!(!scans.snapshot_checked);
     }
 
     #[test]

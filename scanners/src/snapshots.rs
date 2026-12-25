@@ -10,8 +10,9 @@
 //! moved or renamed anywhere — shares its blocks with the live file, except those written over
 //! in place since: a file rewritten in place (a virtual machine's disk, a database) keeps its
 //! id, and the snapshot keeps the blocks it had. Those are counted by where they are on the
-//! disk ([`extents`]): the snapshot file's physical extents less the live file's, less what
-//! another snapshot already counted. The live volume is asked by id through volfs
+//! disk ([`extents`]): the snapshot file's physical extents less the live file's.
+//! The tree combines overlaps with other historical rows at each ancestor.
+//! The live volume is asked by id through volfs
 //! (`/.vol/<device>/<id>`, no privilege needed).
 //!
 //! Which folders to read ([`Scope`]) is the volume's change log's to say ([`log`]): a file
@@ -24,9 +25,8 @@
 //! counted.
 //!
 //! What this cannot see (`docs/sizes.md`, "Local snapshots"): a deleted file that was a clone
-//! of a live one is counted in full, though its blocks are the live one's; a deleted file kept
-//! by several snapshots at different sizes is counted once at each size, since the ledger takes
-//! two sizes for two files.
+//! of a live one is counted in full, though its blocks are the live one's. Deleted
+//! versions with different mappings can still overlap each other in part.
 //!
 //! The walk and the tree are platform-independent ([`gone_from_live`], [`build`]) and tested
 //! with plain folders standing in for a snapshot and its volume; only listing the snapshots,
@@ -40,7 +40,7 @@ use ::std::sync::mpsc::sync_channel;
 use ::std::sync::{Arc, Mutex};
 use ::std::time::{Duration, Instant, SystemTime};
 
-use libduscape::model::{FileTree, Folder};
+use libduscape::model::{FileTree, Folder, Sizes};
 use libduscape::scan::{DirEntries, EntryMeta};
 use libduscape::snapshots::FOLDER;
 
@@ -62,9 +62,8 @@ pub struct Lookups<'a> {
     pub live: &'a (dyn Fn(u64) -> bool + Sync),
     /// Whether the live volume has this id at this path from its root: a folder where it was.
     pub same_place: &'a (dyn Fn(&Path, u64) -> bool + Sync),
-    /// For a file of the snapshot (its path) whose id is still live: the bytes the snapshot
-    /// alone holds of it, written over in the live file since. Zero when it is the same.
-    pub written_over: &'a (dyn Fn(&Path, u64) -> u64 + Sync),
+    /// The snapshot's physical ranges absent from this live version.
+    pub written_over: &'a (dyn Fn(&Path, u64) -> extents::Ranges + Sync),
     /// Physical ranges of a deleted historical file, when the filesystem can map it.
     pub historical_extents: &'a (dyn Fn(&Path) -> Option<extents::Ranges> + Sync),
 }
@@ -166,6 +165,8 @@ struct Walk<'a> {
     into: &'a Path,
     lookups: &'a Lookups<'a>,
     allocations: &'a HistoricalAllocations,
+    snapshot_space: u64,
+    defer_written: bool,
     /// The folders the log named: compared whatever their time, files written over counted.
     named: HashSet<PathBuf>,
     /// A named folder can have another path in the snapshot. The live
@@ -179,18 +180,113 @@ struct Walk<'a> {
     seen: Mutex<HashMap<PathBuf, bool>>,
 }
 
-/// Assign distinct ledger identities to distinct mapped allocations.
+/// Mapped deleted files are charged by exact range identity. Written-over
+/// portions are applied after the walk, when both sets of ranges are known.
 #[derive(Default)]
-struct HistoricalAllocations(Mutex<HashMap<extents::Ranges, u64>>);
+struct HistoricalAllocations(Mutex<HistoricalState>);
+
+#[derive(Default)]
+struct HistoricalState {
+    ids: HashMap<Arc<extents::Ranges>, u64>,
+    deleted: Vec<(Arc<Path>, Arc<extents::Ranges>)>,
+    written: Vec<(PathBuf, extents::Ranges)>,
+}
+
+#[derive(Default)]
+struct WrittenCharges {
+    needed: extents::Ranges,
+    disk: extents::Ranges,
+    apparent: extents::Ranges,
+}
 
 impl HistoricalAllocations {
-    fn identify(&self, ranges: Option<extents::Ranges>) -> u64 {
-        let Some(ranges) = ranges.filter(|ranges| ranges.total() != 0) else {
+    fn identify(&self, parent: &Arc<Path>, size: u64, ranges: Option<extents::Ranges>) -> u64 {
+        let Some(ranges) = ranges else { return 0 };
+        let mapped = ranges.total();
+        if mapped == 0 {
             return 0;
+        }
+        let mut state = self.0.lock().expect("historical ranges");
+        let (ranges, id) = if let Some((prior, &id)) = state.ids.get_key_value(&ranges) {
+            (Arc::clone(prior), id)
+        } else {
+            let ranges = Arc::new(ranges);
+            let id = state.ids.len() as u64 + 1;
+            state.ids.insert(Arc::clone(&ranges), id);
+            (ranges, id)
         };
-        let mut ids = self.0.lock().expect("allocation map is not poisoned");
-        let next = ids.len() as u64 + 1;
-        *ids.entry(ranges).or_insert(next)
+        // The cross-category correction must not assume this row
+        // paid for more bytes than it reported.
+        if mapped <= size {
+            state.deleted.push((Arc::clone(parent), ranges));
+        }
+        id
+    }
+
+    fn written(&self, path: PathBuf, ranges: extents::Ranges) {
+        self.0
+            .lock()
+            .expect("historical ranges")
+            .written
+            .push((path, ranges));
+    }
+
+    fn finish(self, tree: &mut FileTree, keep_going: &dyn Fn() -> bool) -> Option<()> {
+        let HistoricalState {
+            deleted,
+            mut written,
+            ..
+        } = self.0.into_inner().expect("historical ranges");
+        if written.is_empty() {
+            return Some(());
+        }
+        // Only ancestors of a written-over row require a range ledger.
+        let mut charged = HashMap::<PathBuf, WrittenCharges>::new();
+        for (path, ranges) in &written {
+            if !keep_going() {
+                return None;
+            }
+            if let Some(parent) = path.parent() {
+                for dir in parent
+                    .ancestors()
+                    .take_while(|dir| dir.starts_with(&tree.path_in_filesystem))
+                {
+                    charged
+                        .entry(dir.to_path_buf())
+                        .or_default()
+                        .needed
+                        .claim(ranges);
+                }
+            }
+        }
+        for (parent, ranges) in deleted {
+            if !keep_going() {
+                return None;
+            }
+            for dir in parent.ancestors() {
+                if let Some(occupied) = charged.get_mut(dir) {
+                    occupied.disk.claim(&occupied.needed.intersection(&ranges));
+                }
+            }
+        }
+        written.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (path, ranges) in written {
+            if !keep_going() {
+                return None;
+            }
+            let bytes = ranges.total();
+            tree.add_entry(written_over_entry(bytes), &path);
+            if let Some(parent) = path.parent() {
+                for dir in parent.ancestors() {
+                    if let Some(ledger) = charged.get_mut(dir) {
+                        let disk = ledger.disk.claim(&ranges);
+                        let apparent = ledger.apparent.claim(&ranges);
+                        tree.discount_at(dir, Sizes::of(bytes - disk, bytes - apparent));
+                    }
+                }
+            }
+        }
+        Some(())
     }
 }
 
@@ -283,14 +379,7 @@ pub fn gone_from_live(
     pass: &Pass<'_>,
     report: impl FnMut(DirEntries),
 ) -> Walked {
-    walk_snapshot(
-        snapshot,
-        into,
-        scope,
-        pass,
-        &HistoricalAllocations::default(),
-        report,
-    )
+    walk_snapshot(snapshot, into, scope, pass, None, report)
 }
 
 fn walk_snapshot(
@@ -298,9 +387,11 @@ fn walk_snapshot(
     into: &Path,
     scope: &Scope,
     pass: &Pass<'_>,
-    allocations: &HistoricalAllocations,
+    accounting: Option<(&HistoricalAllocations, u64)>,
     mut report: impl FnMut(DirEntries),
 ) -> Walked {
+    let standalone = HistoricalAllocations::default();
+    let (allocations, snapshot_space) = accounting.unwrap_or((&standalone, 1));
     let Pass {
         live_root,
         lookups,
@@ -319,6 +410,8 @@ fn walk_snapshot(
         into,
         lookups,
         allocations,
+        snapshot_space,
+        defer_written: accounting.is_some(),
         named,
         named_live,
         failed: Mutex::new(HashSet::new()),
@@ -410,6 +503,7 @@ impl Walk<'_> {
         walked.compared = 1;
         let kept =
             report.get_or_insert_with(|| DirEntries::new(Arc::from(self.into.join(&job.relative))));
+        kept.inode_space = Some(self.snapshot_space);
         self.compare(job, &listing, live.as_deref(), named, &mut walked, kept);
         (
             walked,
@@ -460,17 +554,20 @@ impl Walk<'_> {
             }
             if here.contains(&meta.inode) || (self.lookups.live)(meta.inode) {
                 walked.live += 1;
-                let bytes = if named {
+                let ranges = if named {
                     (self.lookups.written_over)(&job.path.join(name), meta.inode)
                 } else {
-                    0
+                    extents::Ranges::default()
                 };
+                let bytes = ranges.total();
                 if bytes > 0 {
                     walked.written += 1;
                     walked.written_bytes += bytes;
-                    // Sized to what the snapshot alone holds, which the extents have kept
-                    // apart from every other snapshot's: counted as it is, not by id.
-                    kept.push(name, written_over_entry(bytes));
+                    if self.defer_written {
+                        self.allocations.written(kept.path.join(name), ranges);
+                    } else {
+                        kept.push(name, written_over_entry(bytes));
+                    }
                 }
                 continue;
             }
@@ -485,12 +582,14 @@ impl Walk<'_> {
                 EntryMeta {
                     // A file ID can survive a rewrite. Share the charge only
                     // when the historical physical allocation is known.
-                    links: 1,
                     shared_extent: if meta.size == 0 {
                         0
                     } else {
-                        self.allocations
-                            .identify((self.lookups.historical_extents)(&job.path.join(name)))
+                        self.allocations.identify(
+                            &kept.path,
+                            meta.size,
+                            (self.lookups.historical_extents)(&job.path.join(name)),
+                        )
                     },
                     ..*meta
                 },
@@ -611,8 +710,8 @@ impl Reading {
 
 /// The snapshots' folder for the scan of `scan_root`: a folder per snapshot of `snapshots`
 /// (each with the scope to read), each holding what [`gone_from_live`] found in it, made
-/// readable one at a time by `mount`. One tree, so its ledger counts a file several snapshots
-/// keep once in the folder above them; graft it at [`FOLDER`]. A snapshot that cannot be
+/// readable one at a time by `mount`. The tree reconciles known physical
+/// ranges across snapshots; graft it at [`FOLDER`]. A snapshot that cannot be
 /// mounted is an empty folder, counted in `failed_to_read`. `None` if stopped.
 pub fn build(
     scan_root: &Path,
@@ -635,7 +734,7 @@ pub fn build(
     tree.add_dir_entries(top);
     let mut readings = Vec::with_capacity(snapshots.len());
     let allocations = HistoricalAllocations::default();
-    for (name, scope) in snapshots {
+    for (index, (name, scope)) in snapshots.iter().enumerate() {
         if !keep_going() {
             return None;
         }
@@ -662,7 +761,7 @@ pub fn build(
                     &container.join(name),
                     scope,
                     pass,
-                    &allocations,
+                    Some((&allocations, index as u64 + 1)),
                     |kept| tree.add_dir_entries(kept),
                 );
                 tree.failed_to_read += reading.walked.failed;
@@ -671,6 +770,10 @@ pub fn build(
         reading.took = started.elapsed();
         readings.push(reading);
     }
+    if !keep_going() {
+        return None;
+    }
+    allocations.finish(&mut tree, keep_going)?;
     keep_going().then_some((tree, readings))
 }
 

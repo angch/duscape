@@ -59,7 +59,9 @@ impl<B: Backend> App<B> {
         let Some(rescanner) = &self.rescanner else {
             return;
         };
-        if self.rescans.start(rescanner, &self.file_tree, relative) {
+        if self.rescans.start(rescanner, &self.file_tree, relative)
+            || self.rescans.launch_error().is_some()
+        {
             self.describe_rescans();
             self.render();
         }
@@ -94,7 +96,11 @@ impl<B: Backend> App<B> {
     /// Say in the status line what is being rescanned.
     fn describe_rescans(&mut self) {
         self.ui_effects.rescanning = self.rescans.describe(&self.file_tree.path_in_filesystem);
-        self.ui_effects.archive_notice = self.rescans.archive_notice();
+        self.ui_effects.archive_notice = self
+            .rescans
+            .launch_error()
+            .map(str::to_owned)
+            .or_else(|| self.rescans.archive_notice());
     }
 
     /// Allow the second pass, which `refiner` runs.
@@ -137,9 +143,10 @@ impl<B: Backend> App<B> {
         // immediately, even if the rest of the fill will take minutes.
         if let Some((filled, left)) = finished.filled {
             let here = self.file_tree.get_current_path();
-            let idle =
-                self.rescans.idle_after_batch(&mut self.file_tree, left) && self.start_idle();
-            if filled.iter().any(|folder| folder.starts_with(&here)) || idle {
+            if self.rescans.idle_after_batch(&mut self.file_tree, left) {
+                self.start_idle();
+            }
+            if filled.iter().any(|folder| folder.starts_with(&here)) {
                 self.update_board();
             }
             self.render();
@@ -156,7 +163,8 @@ impl<B: Backend> App<B> {
         }
         // The tree is current now: what the saved scan trimmed is put back behind it, or the
         // volume's snapshots read, if nothing else is under way.
-        if (self.start_idle() || finished.changed)
+        self.start_idle();
+        if finished.changed
             && let Some(selection) = selection
         {
             // Out of a folder that is no longer there, to the nearest one that is.
@@ -359,16 +367,13 @@ impl<B: Backend> App<B> {
 
     /// What is owed once nothing else reads the disk ([`duscape_scan::rescan::Rescans::start_idle`]): the fill of
     /// what a saved scan trimmed, the folder in view first, or the volume's local snapshots.
-    /// Returns whether the tree changed, for the caller to lay out again.
-    fn start_idle(&mut self) -> bool {
+    fn start_idle(&mut self) {
         let Some(rescanner) = &self.rescanner else {
-            return false;
+            return;
         };
-        let changed =
-            self.rescans
-                .start_idle(rescanner, &mut self.file_tree, self.scan_focus.clone());
+        self.rescans
+            .start_idle(rescanner, &mut self.file_tree, self.scan_focus.clone());
         self.describe_rescans();
-        changed
     }
 
     /// Add the outlines of several scanned directories to the live view.

@@ -90,6 +90,9 @@ impl Viewer {
 
     pub(super) fn totals(&self) -> String {
         let mut words = Vec::new();
+        if let Some(error) = self.rescans.launch_error() {
+            words.push(error.to_string());
+        }
         if let Some(notice) = self.rescans.archive_notice() {
             words.push(notice);
         }

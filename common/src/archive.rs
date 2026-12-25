@@ -119,6 +119,7 @@ impl Member {
 pub struct Stamp {
     pub(crate) id: (u64, u64),
     pub(crate) len: u64,
+    pub(crate) allocated: Option<u64>,
     modified: Option<std::time::SystemTime>,
 }
 
@@ -132,9 +133,19 @@ impl Stamp {
         };
         #[cfg(windows)]
         let id = crate::os::open_file_id(file)?;
+        // The Linux ext4 and XFS walkers use the file's allocated block count.
+        // Other walkers may use logical bytes or filesystem-specific accounting.
+        #[cfg(target_os = "linux")]
+        let allocated = rustix::fs::fstatfs(file)
+            .ok()
+            .filter(|fs| matches!(fs.f_type, 0xef53 | 0x5846_5342))
+            .map(|_| crate::os::size_on_disk_fast(&metadata));
+        #[cfg(not(target_os = "linux"))]
+        let allocated = None;
         Ok(Self {
             id,
             len: metadata.len(),
+            allocated,
             modified: metadata.modified().ok(),
         })
     }

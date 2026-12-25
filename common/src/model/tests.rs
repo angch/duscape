@@ -1240,15 +1240,16 @@ fn what_the_scan_counted_beyond_the_volume_is_reported() {
     assert_eq!(tree.counted_beyond_volume(), None);
 }
 
-/// On a share the volume is the server's: what of it the scan did not find is the server's
-/// other shares, said nowhere; what the scan counted beyond it is still said.
+/// The server's volume totals cannot be compared with the scanned share.
 #[test]
-fn on_a_share_the_rest_of_the_volume_is_not_called_missed() {
+fn a_share_hides_both_volume_comparisons() {
     let mut tree = tree_of(&[("live", 600)]);
     tree.on_network = true;
     tree.volume_used = Some(5000);
     assert_eq!(tree.outside_scan(), None);
     tree.volume_used = Some(100);
+    assert_eq!(tree.counted_beyond_volume(), None);
+    tree.on_network = false;
     assert_eq!(tree.counted_beyond_volume(), Some(500));
 }
 
