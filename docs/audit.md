@@ -868,6 +868,90 @@ final paint of five Xvfb snapshots of `common/src` took 3.66 ms.
 - Session deletion credit remains an estimate. The volume comparison
   uses the observed tree charge until a new volume reading replaces it.
 
+## Audit of `65affaf`
+
+This pass reviewed the accumulated fixes through round eight. It focused
+on allocation accounting, saved-scan and rescan handoff, worker
+lifecycle, and platform-specific verification. The findings below remain
+open. This commit records the audit.
+
+### Medium severity
+
+1. **An in-place ZIP rewrite can leave stale allocated bytes.**
+   `FileTree::matches_archive` compares the file ID, device and logical
+   length. It does not compare allocated bytes. In a Linux fixture the
+   ZIP became a sparse regular file without changing its inode or
+   131,186-byte length. The archive reader rejected its index and
+   declined a refresh. The existing tree showed 135,168 bytes on disk
+   and a fresh scan found zero. Check allocated size when the walker and
+   the archive handle report comparable values. Cover both successful
+   and failed index reads, and preserve the no-retry behavior for an
+   unchanged invalid ZIP. See `common/src/model/files/file_tree.rs`,
+   `archive_changed` and `matches_archive`.
+2. **Unmapped hard-link aliases are double-counted within a snapshot.**
+   The historical version path sets `links` to one even when extent
+   mapping returns no result. In the injected snapshot test, two names
+   with the same inode and link count of two each supplied 4 KiB. The
+   tree charged 8 KiB. File identity is sufficient within a single
+   immutable snapshot to account for those two names once. Scope the
+   fallback to the individual snapshot so it cannot merge equal-sized
+   rewrites across snapshots. See `scanners/src/snapshots.rs`, `compare`.
+3. **Deleted clones and overwritten versions use separate block
+   accounting.** The historical allocation map and the macOS
+   written-over range ledger do not share sightings. An injected listing
+   attributed one 4 KiB allocation to both a deleted clone and a
+   written-over version. The builder charged 8 KiB. Coordinate the two
+   accounting paths while preserving the per-snapshot and apparent-size
+   views. The test models the overlap. A native APFS fixture still needs
+   to verify the mapped addresses for both files. See
+   `scanners/src/snapshots.rs`, `compare`, and
+   `scanners/src/snapshots/macos.rs`, `with_lookups`.
+4. **A failed worker launch can leave a pass registered indefinitely.**
+   Walk, fill, archive and snapshot requests register their IDs before
+   spawning a thread. The launch sites discard the spawn error, so a
+   failed launch has no completion to remove the ID or unblock covered
+   requests. Return the launch error, retire the request and surface a
+   message. Add an injected launch failure so the test needs no system
+   resource exhaustion. See `scanners/src/rescan.rs`, `spawn_checked`,
+   `spawn_fill`, `spawn_archives` and `spawn_snapshots`. Source review.
+5. **The macOS snapshot inventory still runs on the drawing thread.**
+   `Rescans::start_idle` calls `snapshots::list` synchronously before
+   dispatching the mount and walk. The list opens the volume and loops
+   over filesystem snapshot records. It can also rerun when the volume
+   has no snapshot rows to remember. Move discovery to the snapshot
+   worker and keep its result scoped to the current tree. Source review.
+   Native I/O latency was not measured.
+6. **Some large rescan payloads still drop on the drawing thread.**
+   Round eight moves stale outcomes off-thread after they reach
+   `Rescans::finish`. The desktop scan-generation filter can discard
+   snapshot trees, archive batches and fill batches before they reach
+   that code. A successful whole-tree graft also returns only the old
+   root folder for background disposal, dropping the old ledger and
+   pending archive paths inline. Move entire retired payloads and old
+   trees through the background disposal path. See
+   `viewers/shared/src/scan.rs`, `current`, and
+   `common/src/model/files/file_tree.rs`, `graft`. Source review.
+
+### Low severity
+
+7. **The over-count warning ignores the network-volume guard.**
+   `outside_scan` hides volume comparisons for a network share.
+   `counted_beyond_volume` can still report an over-count against the
+   same sample and label it shared or compressed blocks. A model check
+   with 135,168 bytes found against a 100,000-byte network-volume sample
+   hid the outside-scan figure but returned a 35,168-byte warning. Use
+   the same comparability guard for both diagnostics. See
+   `common/src/model/files/file_tree.rs`, `counted_beyond_volume`.
+
+### Verification and limits
+
+The locked GNU Linux workspace suite passed 776 tests, with six ignored.
+The audit also ran the ZIP allocation check on a disposable file on
+Linux and used injected listings for both historical allocation cases.
+Formatting and diff checks passed. Native APFS, Windows and Wayland
+checks remain open. The earlier Windows directory-identity item remains
+open separately.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.
