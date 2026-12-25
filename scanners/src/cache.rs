@@ -59,8 +59,10 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// 8 adds the directory's inode space and mount exclusions, and discards scans that
 /// could have missed a child-only change or counted an excluded volume;
 /// 9 discards stale parent rows recorded after child-only events, including
-/// changes at the depth or snapshot boundary.
-const VERSION: u32 = 9;
+/// changes at the depth or snapshot boundary; 10 also checks retries of
+/// failed listings, whose parents could have retained stale folder IDs,
+/// and saves the opened directory's ID where a fill will need it.
+const VERSION: u32 = 10;
 const MAX_HEADER: usize = 64 * 1024;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
@@ -279,6 +281,7 @@ const SHARED: u8 = 8;
 const HAS_DEVICE: u64 = 1;
 const OMITTED_IMAGE: u64 = 2;
 const OMITTED_SNAPSHOT: u64 = 4;
+const RETRY: u64 = 8;
 const OMITTED_MOUNT: u64 = OMITTED_IMAGE | OMITTED_SNAPSHOT;
 
 /// Files smaller than this, with one name and no shared blocks, are not saved one by one: a
@@ -315,12 +318,16 @@ fn encode_directory(out: &mut Vec<u8>, parent: Option<u64>, name: &[u8], directo
         } else {
             OMITTED_SNAPSHOT
         };
+    } else if directory.failed != 0 {
+        flags |= RETRY;
     }
     put_varint(&mut record, flags);
+    if flags & (OMITTED_MOUNT | RETRY) != 0 {
+        // These rare records need paths when planning catch-up, before
+        // relisting anything. Avoid reconstructing the whole tree then.
+        put_bytes(&mut record, directory.path.as_os_str().as_encoded_bytes());
+    }
     if let Some(issue) = omitted {
-        // Only the rare exclusion carries its full path. This lets Saved::parse
-        // filter the log before any relisting without building all the paths.
-        put_bytes(&mut record, issue.path.as_os_str().as_encoded_bytes());
         put_bytes(&mut record, issue.error.as_bytes());
     }
     put_varint(&mut record, directory.failed);
@@ -341,6 +348,11 @@ fn encode_directory(out: &mut Vec<u8>, parent: Option<u64>, name: &[u8], directo
     put_varint(&mut record, kept_count as u64);
     if let Some(device) = directory.inode_space {
         put_varint(&mut record, device);
+    }
+    // A scan root has no parent row. A mount's parent can describe the
+    // directory it covers. Fill needs the identity that supplied the sum.
+    if !unlisted.is_zero() {
+        put_varint(&mut record, directory.directory_inode);
     }
     for (name, meta) in directory.iter().filter(|(_, meta)| kept(meta)) {
         put_bytes(&mut record, name.as_encoded_bytes());
@@ -420,10 +432,10 @@ fn listing_counts(cursor: &mut Cursor<'_>) -> Option<(u64, Unlisted, usize)> {
 
 fn decode_listing(path: Arc<Path>, mut cursor: Cursor<'_>) -> Option<DirEntries> {
     let flags = cursor.varint()?;
+    if flags & (OMITTED_MOUNT | RETRY) != 0 && Path::new(os_str(cursor.bytes()?)) != &*path {
+        return None;
+    }
     let omitted = if flags & OMITTED_MOUNT != 0 {
-        if Path::new(os_str(cursor.bytes()?)) != &*path {
-            return None;
-        }
         let action = if flags & OMITTED_IMAGE != 0 {
             "image"
         } else {
@@ -437,6 +449,9 @@ fn decode_listing(path: Arc<Path>, mut cursor: Cursor<'_>) -> Option<DirEntries>
     let mut directory = DirEntries::with_capacity(path, count.min(1 << 20), 0);
     if flags & HAS_DEVICE != 0 {
         directory.inode_space = Some(cursor.varint()?);
+    }
+    if !unlisted.is_zero() {
+        directory.directory_inode = cursor.varint()?;
     }
     if let Some((action, why)) = omitted {
         directory.note(action, None, why);
@@ -985,9 +1000,8 @@ fn publish(temp: &Path, path: &Path) -> io::Result<()> {
 pub struct Saved {
     /// The inflated records, the footer's included.
     bytes: Vec<u8>,
-    /// End offsets of previously unreadable directories. Even with an empty log a
-    /// newly readable folder can report a hard link in an earlier record.
-    unread: VecDeque<usize>,
+    /// Relative paths of previously unreadable directories, including partial failures.
+    unread: Vec<PathBuf>,
     /// Mounts left empty by the original walk, relative to the scan root.
     omitted: Vec<PathBuf>,
     pub header: Header,
@@ -1036,6 +1050,13 @@ impl Saved {
                 }
             }
         }
+        // A retry without an event needs exactly the branch checks of a
+        // subtree event, before the first saved parent is handed to the viewer.
+        for path in &self.unread {
+            if !listed.contains(path) && self.includes(path) {
+                walked.insert(path.clone());
+            }
+        }
         Changes {
             listed: listed.into_iter().collect(),
             walked: walked.into_iter().collect(),
@@ -1067,7 +1088,7 @@ impl Saved {
         let mut pos = 0usize;
         let mut hash = Fnv::new();
         let mut counted = 0u64;
-        let mut unread = VecDeque::new();
+        let mut unread = Vec::new();
         let mut omitted = Vec::new();
         let footer = loop {
             let tag = *bytes.get(pos)?;
@@ -1086,13 +1107,15 @@ impl Saved {
                         pos: 0,
                     };
                     fields.directory_name()?;
-                    if fields.varint()? & OMITTED_MOUNT != 0 {
-                        let mount = Path::new(os_str(fields.bytes()?));
-                        omitted.push(mount.strip_prefix(&saved_key.root).ok()?.to_path_buf());
-                    } else if *record.get(fields.pos)? != 0 {
-                        // A single failed entry beside successful rows may
-                        // recover without an event, just like an empty failure.
-                        unread.push_back(pos);
+                    let flags = fields.varint()?;
+                    if flags & (OMITTED_MOUNT | RETRY) != 0 {
+                        let path = Path::new(os_str(fields.bytes()?));
+                        let relative = path.strip_prefix(&saved_key.root).ok()?.to_path_buf();
+                        if flags & OMITTED_MOUNT != 0 {
+                            omitted.push(relative);
+                        } else {
+                            unread.push(relative);
+                        }
                     }
                     counted += 1;
                 }
@@ -1470,10 +1493,6 @@ impl<'a> CachedScan<'a> {
             pos: 0,
         };
         let (parent, path) = decode_path(&mut fields, &self.root, &mut self.paths)?;
-        let unread = self.saved.unread.front() == Some(&self.pos);
-        if unread {
-            self.saved.unread.pop_front();
-        }
         let skipped = parent.is_some_and(|index| self.skip[index]);
         self.skip.push(skipped);
         if skipped {
@@ -1481,8 +1500,7 @@ impl<'a> CachedScan<'a> {
         }
 
         let start = self.pos - record.len() + fields.pos;
-        if !unread && self.dropped.is_empty() && self.walk_whole.is_empty() && self.fresh.is_empty()
-        {
+        if self.dropped.is_empty() && self.walk_whole.is_empty() && self.fresh.is_empty() {
             self.pending
                 .push_back(Pending::Saved(path, start..self.pos));
             return Some(());
@@ -1495,8 +1513,7 @@ impl<'a> CachedScan<'a> {
         }
         let depth = relative.components().count();
         let fresh = self.fresh.remove(relative);
-        // A saved folder that was unreadable may now be readable without a log event.
-        if self.walk_whole.remove(relative) || (unread && fresh.is_none()) {
+        if self.walk_whole.remove(relative) {
             *self.skip.last_mut()? = true;
             self.dropped.insert(relative.to_path_buf());
             let saved = decode_listing(Arc::clone(&path), fields)?;
@@ -1693,6 +1710,7 @@ impl Linked {
         let device = saved.inode_space.unwrap_or_else(|| device_of(&saved.path));
         let mut patched = DirEntries::with_capacity(Arc::clone(&saved.path), saved.len(), 0);
         patched.inode_space = saved.inode_space;
+        patched.directory_inode = saved.directory_inode;
         patched.failed = saved.failed;
         patched.unlisted = saved.unlisted;
         for (name, meta) in saved.iter() {
@@ -1727,8 +1745,7 @@ impl Iterator for CachedScan<'_> {
                 || !self.walk_whole.is_empty()
                 || !self.fresh.is_empty()
                 // Dropped descendants can occur anywhere later in the saved stream.
-                || !self.dropped.is_empty()
-                || !self.saved.unread.is_empty())
+                || !self.dropped.is_empty())
         {
             if self.advance().is_none() {
                 return self.restart();

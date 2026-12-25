@@ -19,7 +19,7 @@ use duscape_viewer::menu::{Action, Entry, Platform};
 use duscape_viewer::passes::{Paints, paint_times};
 use duscape_viewer::preview::Previewer;
 use duscape_viewer::scan::{self, Report};
-use duscape_viewer::state::{IDLE, Preview, Rect, Viewer, part_at};
+use duscape_viewer::state::{Hit, IDLE, Preview, Rect, Viewer, part_at};
 use libduscape::model::SizeKind;
 use libduscape::{FileToDelete, ScanOptions};
 
@@ -166,6 +166,43 @@ fn key_hint(action: Action) -> Option<&'static str> {
     })
 }
 
+/// A press belongs to the same double-click only on the same row, tile,
+/// expander or title bar. Row and nested tile indices belong to one layout.
+#[derive(Default)]
+struct WindowClicks {
+    clicks: Clicks,
+    target: Option<(u64, Hit, Mods)>,
+}
+
+impl WindowClicks {
+    fn second(&mut self, viewer: &Viewer, input: Input, received: Instant) -> bool {
+        let Input::Button {
+            button: Button::Left,
+            x,
+            y,
+            mods,
+        } = input
+        else {
+            if !matches!(input, Input::Motion { .. } | Input::Redraw) {
+                *self = Self::default();
+            }
+            return false;
+        };
+        let hit = viewer.hit(x, y);
+        // Only the title bar has a double-click outside the rows and tiles.
+        if hit == Hit::Nothing && y >= viewer.top_inset {
+            *self = Self::default();
+            return false;
+        }
+        let target = (viewer.layout_generation(), hit, mods);
+        if self.target.as_ref() != Some(&target) {
+            self.clicks = Clicks::default();
+        }
+        self.target = Some(target);
+        self.clicks.second(received, x, y)
+    }
+}
+
 pub struct App {
     /// Which layout was last drawn in full, and so whether a frame may hurry.
     paints: Paints,
@@ -193,7 +230,7 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     previewer: Previewer,
-    clicks: Clicks,
+    clicks: WindowClicks,
     focused: bool,
     dirty: bool,
     /// Outline batches taken into the tree and not yet laid out: done once for all that
@@ -259,7 +296,7 @@ impl App {
             tx,
             rx,
             previewer,
-            clicks: Clicks::default(),
+            clicks: WindowClicks::default(),
             focused: true,
             dirty: true,
             paints: Paints::default(),
@@ -564,13 +601,14 @@ impl App {
     }
 
     fn input(&mut self, input: Input, received: Instant) {
+        let second = self.clicks.second(&self.viewer, input, received);
         // While a delete runs, Esc or the box's Cancel stops it and no other key or click is
         // taken: the tree still holds what is going. The window's own events go on.
         if self.viewer.deleting().is_some() {
             let cancel = match input {
                 // The app's own title bar stays the window's: close, minimise, drag.
                 Input::Button { y, .. } if y < self.viewer.top_inset => {
-                    return self.window_input(input);
+                    return self.window_input(input, second);
                 }
                 Input::Key {
                     keysym: keys::ESCAPE,
@@ -586,23 +624,25 @@ impl App {
                     ..
                 } => self.viewer.press_while_deleting(x, y),
                 Input::Key { .. } | Input::Button { .. } | Input::Motion { .. } => false,
-                _ => return self.window_input(input),
+                _ => return self.window_input(input, second),
             };
+            self.clicks = WindowClicks::default();
             self.dirty |= cancel;
             return;
         }
         if !matches!(self.dialog, Dialog::None)
             && matches!(input, Input::Key { .. } | Input::Button { .. })
         {
+            self.clicks = WindowClicks::default();
             if let Some(confirmed) = self.dialog.response(input, received, &self.buttons) {
                 self.answer(confirmed);
             }
             return;
         }
-        self.window_input(input);
+        self.window_input(input, second);
     }
 
-    fn window_input(&mut self, input: Input) {
+    fn window_input(&mut self, input: Input, second: bool) {
         match input {
             Input::Redraw => self.dirty = true,
             Input::Resized {
@@ -628,16 +668,16 @@ impl App {
                         self.viewer.second_pass_owed()
                     );
                 }
-                self.dirty = true;
+                self.changed();
             }
             Input::Decorated(decorated) => {
                 self.viewer.top_inset = if decorated { 0.0 } else { TITLE_BAR };
                 let bounds = self.viewer.layout.bounds;
                 self.viewer.resize(bounds.w, bounds.h);
-                self.dirty = true;
+                self.changed();
             }
             Input::Key { keysym, mods, .. } => self.key(keysym, mods),
-            Input::Button { button, x, y, mods } => self.button(button, x, y, mods),
+            Input::Button { button, x, y, mods } => self.button(button, x, y, mods, second),
             Input::Motion { x, y } if self.popup.is_some() => self.popup_hover(x, y),
             Input::Motion { x, y } if self.chooser.is_some() => {
                 let bounds = self.chooser_bounds();
@@ -703,15 +743,17 @@ impl App {
 
     // ---------------------------------------------------------------- the mouse
 
-    fn button(&mut self, button: Button, x: f64, y: f64, mods: Mods) {
+    fn button(&mut self, button: Button, x: f64, y: f64, mods: Mods, second: bool) {
         if self.popup.is_some() {
+            self.clicks = WindowClicks::default();
             return self.popup_click(button, x, y, mods);
         }
         if y < self.viewer.top_inset {
-            self.title_bar_click(button, x, y);
+            self.title_bar_click(button, x, y, second);
             return;
         }
         if self.chooser.is_some() {
+            self.clicks = WindowClicks::default();
             if button == Button::Left
                 && let Some(index) = part_at(&self.chooser_rows, x, y)
             {
@@ -720,7 +762,7 @@ impl App {
             return;
         }
         match button {
-            Button::Left => self.left_click(x, y, mods),
+            Button::Left => self.left_click(x, y, mods, second),
             Button::Right => self.open_popup(x, y),
             Button::WheelUp | Button::WheelDown => {
                 if self.viewer.wheel(button == Button::WheelUp, x, y) {
@@ -786,8 +828,7 @@ impl App {
         }
     }
 
-    fn left_click(&mut self, x: f64, y: f64, mods: Mods) {
-        let second = self.clicks.second(Instant::now(), x, y);
+    fn left_click(&mut self, x: f64, y: f64, mods: Mods, second: bool) {
         let mods = duscape_viewer::state::Mods {
             toggle: mods.control,
             range: mods.shift,
@@ -800,11 +841,12 @@ impl App {
     }
 
     /// The title bar the app draws: its buttons, a drag to move, a double-click to maximise.
-    fn title_bar_click(&mut self, button: Button, x: f64, y: f64) {
+    fn title_bar_click(&mut self, button: Button, x: f64, y: f64, second: bool) {
         if button != Button::Left {
             return;
         }
         if let Some(which) = part_at(&self.title_buttons, x, y) {
+            self.clicks = WindowClicks::default();
             match which {
                 TitleButton::Close => self.quit = true,
                 TitleButton::Maximize => self.backend.toggle_maximize(),
@@ -812,7 +854,7 @@ impl App {
             }
             return;
         }
-        if self.clicks.second(Instant::now(), x, y) {
+        if second {
             self.backend.toggle_maximize();
         } else {
             self.backend.begin_move();
@@ -1005,7 +1047,7 @@ impl App {
         self.dirty = true;
         match button {
             Button::Right => self.open_popup(x, y),
-            Button::Left => self.button(button, x, y, mods),
+            Button::Left => self.button(button, x, y, mods, false),
             _ => {}
         }
     }
@@ -1169,6 +1211,164 @@ fn shared_key(keysym: u32) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_double_click_requires_two_uninterrupted_presses_on_the_same_target() {
+        use duscape_viewer::state::ROW;
+
+        let root = std::env::temp_dir().join(format!("duscape-clicks-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for (folder, size) in [("big", 3000), ("small", 100)] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("inside"), vec![b'x'; size]).unwrap();
+        }
+        let options = ScanOptions {
+            show_apparent_size: true,
+            parallel: false,
+            ..ScanOptions::default()
+        };
+        let mut viewer = Viewer::new(&root, SizeKind::Apparent, 1);
+        viewer.set_tree_view(true);
+        viewer.resize(1200., 800.);
+        viewer.finish_scan(duscape_scan::scan_into_tree(&root, options).0);
+        let list = viewer.layout.list.unwrap();
+        let (x, y) = (list.x + 80., list.y + ROW - 1.);
+        let click = |y, mods| Input::Button {
+            button: Button::Left,
+            x,
+            y,
+            mods,
+        };
+        let plain = click(y, Mods::default());
+        let first = Instant::now();
+        let next = first + Duration::from_millis(120);
+        for mods in [
+            Mods {
+                control: true,
+                shift: false,
+            },
+            Mods {
+                control: false,
+                shift: true,
+            },
+        ] {
+            let mut clicks = WindowClicks::default();
+            assert!(!clicks.second(&viewer, click(y, mods), first));
+            assert!(!clicks.second(&viewer, plain, next));
+        }
+        let mut clicks = WindowClicks::default();
+        assert!(!clicks.second(&viewer, click(y + 2., Mods::default()), first));
+        assert!(!clicks.second(&viewer, plain, next));
+        let key = Input::Key {
+            keysym: keys::DOWN,
+            mods: Mods::default(),
+            repeat: false,
+        };
+        assert!(!clicks.second(&viewer, key, next));
+        viewer.key(Key::Down, false, false);
+        assert!(!clicks.second(&viewer, plain, next));
+
+        // A rescan changes what occupies row zero without moving the pointer.
+        assert_eq!(viewer.rows()[0].entry.name, "big");
+        std::fs::write(root.join("small/inside"), vec![b'y'; 7000]).unwrap();
+        let (tx, rx) = channel();
+        viewer.enable_rescans(duscape_scan::rescan::Rescanner::new(
+            options,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            move |id, result| {
+                let _ = tx.send((id, result));
+            },
+        ));
+        viewer.rescan_all();
+        let (id, result) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        viewer.rescan_done(id, result);
+        assert_eq!(viewer.rows()[0].entry.name, "small");
+        let second = clicks.second(&viewer, plain, next + Duration::from_millis(120));
+        assert!(!second);
+        viewer.press(x, y, Default::default(), second, &[]);
+        assert!(viewer.tree.current_folder_names.is_empty());
+
+        // Queued presses can be processed together long after their receipt.
+        let late = next + Duration::from_secs(1);
+        assert!(!clicks.second(&viewer, plain, late));
+        assert!(!clicks.second(&viewer, Input::Motion { x, y }, late));
+        assert!(!clicks.second(&viewer, Input::Redraw, late));
+        let second = clicks.second(&viewer, plain, late + Duration::from_millis(120));
+        assert!(second);
+        viewer.press(x, y, Default::default(), second, &[]);
+        assert_eq!(viewer.tree.current_folder_names, ["small"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a private display, e.g. xvfb-run -a"]
+    fn resizing_away_from_a_hover_requests_the_new_captions_preview() {
+        let root = std::env::temp_dir().join(format!("duscape-resize-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("base.txt"), "base".repeat(1000)).unwrap();
+        std::fs::write(root.join("other.txt"), "other".repeat(400)).unwrap();
+        let options = ScanOptions {
+            show_apparent_size: true,
+            parallel: false,
+            ..ScanOptions::default()
+        };
+        for defer in [false, true] {
+            let mut app = App::new(Some(&root), options).unwrap();
+            app.viewer.defer_to_second_pass(defer);
+            app.viewer
+                .finish_scan(duscape_scan::scan_into_tree(&root, options).0);
+            app.viewer.resize(1180., 760.);
+            app.input(Input::Motion { x: 1050., y: 300. }, Instant::now());
+            std::thread::sleep(app.viewer.peek_due().unwrap() + Duration::from_millis(10));
+            assert!(app.viewer.peek_tick());
+            let (old, target) = app.viewer.wanted_preview().unwrap();
+            assert_eq!(target.path().file_name().unwrap(), "other.txt");
+            assert!(
+                app.viewer
+                    .preview_ready(old, Preview::Text(vec!["other".into()]))
+            );
+
+            app.render().unwrap();
+            app.input(
+                Input::Resized {
+                    width: 850.,
+                    height: 650.,
+                    scale: 1.,
+                },
+                Instant::now(),
+            );
+            assert_eq!(app.viewer.second_pass_owed(), defer);
+            assert_eq!(app.viewer.shown_entry().unwrap().name, "base.txt");
+            assert_eq!(app.viewer.preview, Preview::Loading);
+            assert!(
+                !app.viewer
+                    .preview_ready(old, Preview::Text(vec!["stale".into()]))
+            );
+            app.render().unwrap();
+            if defer {
+                app.paints.second_pass(&mut app.viewer);
+                app.changed();
+                assert_eq!(app.viewer.shown_entry().unwrap().name, "base.txt");
+            }
+            app.input(Input::Leave, Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let msg = app
+                    .rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if matches!(msg, Msg::Preview(..)) {
+                    app.handle(msg);
+                    break;
+                }
+            }
+            assert!(
+                matches!(&app.viewer.preview, Preview::Text(lines) if lines[0].starts_with("base"))
+            );
+            app.render().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_popup_cannot_act_on_a_fallback_selection() {

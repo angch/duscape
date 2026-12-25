@@ -316,17 +316,17 @@ impl Viewer {
         let index = index.min(len - 1);
         // Hitting the edge does not turn a row placed by the viewer into a
         // choice that the next Ctrl+click would add to the batch.
-        if self.cursor.as_ref() == Some(&self.rows[index].path) {
-            self.scroll_to_selected();
-            return;
-        }
-        if extend {
+        let moved = self.cursor.as_ref() != Some(&self.rows[index].path);
+        if !extend {
+            // A plain jump still ends a range, even at the first or last row.
+            self.clear_marks();
+            self.select_row(self.rows[index].path.clone(), moved || self.chosen);
+        } else if moved {
             // A ⇧ range runs over the rows as they are on show, a folder's opened in place
             // with the rest: the marks are the rows'.
             self.extend_to(index);
         } else {
-            self.clear_marks();
-            self.select_row(self.rows[index].path.clone(), true);
+            self.scroll_to_selected();
         }
     }
 

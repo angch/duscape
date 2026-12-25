@@ -5,7 +5,7 @@ use ::ratatui::widgets::Widget;
 use ::std::path::{Path, PathBuf};
 use ::std::time::{Duration, Instant};
 
-use libduscape::format::{DisplayCount, DisplaySize, truncate_middle};
+use libduscape::format::{DisplayCount, DisplaySize, printable, truncate_middle};
 use libduscape::tiles::{FileMetadata, FileType};
 
 use crate::config::Keybinds;
@@ -17,7 +17,7 @@ fn render_currently_selected(
     max_len: u16,
     y: u16,
 ) {
-    let file_name = currently_selected.name.to_string_lossy();
+    let file_name = printable(&currently_selected.name.to_string_lossy());
     let size = DisplaySize(currently_selected.size as f64);
     let descendants = currently_selected.descendants;
     let (style, mut lines) = match currently_selected.file_type {
@@ -26,7 +26,7 @@ fn render_currently_selected(
             vec![
                 format!("SELECTED: {} ({})", file_name, size),
                 format!("SELECTED: {}", file_name),
-                format!("{}", file_name),
+                file_name,
             ],
         ),
         FileType::Folder => (
@@ -42,7 +42,7 @@ fn render_currently_selected(
                 ),
                 format!("SELECTED: {} ({})", file_name, size),
                 format!("SELECTED: {}", file_name),
-                format!("{}", file_name),
+                file_name,
             ],
         ),
     };
@@ -61,7 +61,7 @@ fn render_currently_selected(
 }
 
 fn render_last_read_path(buf: &mut Buffer, last_read_path: &Path, max_len: u16, y: u16) {
-    let last_read_path = libduscape::format::shown_path(last_read_path);
+    let last_read_path = printable(&libduscape::format::shown_path(last_read_path));
     if (last_read_path.chars().count() as u16) < max_len {
         buf.set_string(1, y, last_read_path, Style::default());
     } else {
@@ -393,7 +393,7 @@ impl<'a> Widget for BottomLine<'a> {
         let status_line_y = area.y + area.height - 2;
         let controls_line_y = status_line_y + 1;
         if let Some(rescanning) = self.rescanning {
-            let line = format!("RESCANNING: {rescanning}");
+            let line = format!("RESCANNING: {}", printable(rescanning));
             buf.set_string(
                 1,
                 status_line_y,

@@ -613,6 +613,174 @@ last-moment path changes at unlink and OS handoff still apply. A stale
 refinement is skipped until a rescan. The extra 64 KiB ZIP64 bound applies
 to finding a displaced record, independently of the ZIP comment limit.
 
+## Follow-up after `43a5566`
+
+### High severity
+
+1. **Permanent deletion after confirmation.** A directory confirmed empty
+   is removed with an empty-directory operation. A new child makes removal
+   fail without touching that child. The permanent path checks an indexed
+   ZIP's stamp again through an open file, relative to the verified parent on
+   Unix and through the deletion handle on Windows. Tests cover a new child,
+   an equal-length ZIP rewrite with a changed timestamp and both unchanged
+   controls. Neither refusal increments the removal tally.
+2. **Virtual snapshot paths.** Each target records whether it came from the
+   tree's virtual snapshot branch. Both the container and a snapshot below
+   it stay read-only if a real directory later appears there. A directory
+   already present when scanned remains an ordinary target.
+3. **Terminal resize.** The board lays out before the list resolves its
+   highlight, preview and scroll position. Hit testing uses the frame's
+   dimensions. A resize during drawing retries the frame before marking
+   a question as presented. The regression shrinks a 100-row view from
+   240 × 80 to 80 × 20 cells and checks the first visible row through the
+   delete question.
+
+### Selection and previews
+
+4. **Blocked desktop jumps.** A plain Home or End clears the previous
+   range even at the boundary. An automatically positioned cursor stays
+   unchosen on a blocked jump.
+5. **Terminal marks.** Status and folder rescan use the same lone mark as
+   the preview and deletion. A worker test changes two folders and checks
+   which one the rescan updates.
+6. **Desktop marks.** When the pointer has no active preview, the caption
+   and preview follow the sole effective mark, including a marked folder
+   containing another mark. The existing cached mark count tracks that row.
+7. **Duplicate basenames.** Both desktop confirmation formats show
+   scan-relative paths for batches. Equal-sized files named `item` in
+   different directories now give distinct questions.
+8. **Linux resize.** Resizing or changing decorations synchronizes the
+   preview after hit testing changes. The X11 regression checks immediate
+   and deferred layouts and discards the old file's delayed reply.
+
+### Disk accounting and refreshes
+
+9. **Removing hard links.** The ledger counts names within each folder.
+   An unlink changes entry counts everywhere along its path and releases
+   bytes only below the last ancestor that still holds an alias. Tests
+   cover small and indexed link groups, repeated names in one directory,
+   untracked aliases and unrelated files. Removing a subtree with shared
+   charges or a file in a potentially shared extent group also schedules
+   a whole recount. Session credit for freed bytes remains an estimate.
+10. **Volume readings.** A successful removal already reflected in a
+    whole scan adds to the session total without changing the comparison
+    against that scan's volume reading. Controlled readings cover both
+    delivery orders, replacement occupants and partial rescans.
+11. **Partial extent information.** When a hard link connects two previously
+    independent charges, the ledger merges their locations and corrects
+    every ancestor charged twice. Later aliases inherit the extent even
+    when their own probe fails. Tests cover all six orders in inline and
+    merged builds, including aliases and a clone under the same parent,
+    and a logical length changed by a trailing hole.
+12. **Snapshot lookalikes.** Linux checks the type of a matching name
+    without following links before suppressing extent probes. The XFS and
+    btrfs fixtures account for the marker's own blocks and verify that
+    an ordinary file or symlink named `#snapshot` leaves clone accounting
+    intact.
+13. **Vanished exclusions.** A rescan of a missing snapshot placeholder
+    rechecks the parent policy through a whole scan. Tests compare issues
+    and totals with a fresh scan, including the small-file refinement pass.
+14. **Failed ZIP reads.** The worker distinguishes a disappeared path,
+    a new directory, a changed file and an invalid index. A failed index
+    read can still supply the file stamp for comparison. Changed listings
+    trigger a recount. An unchanged invalid ZIP stays a file without
+    starting a retry loop.
+
+### Saved scans and local snapshots
+
+15. **New sharing during fill.** Fill accepts a new hard-link group only
+    when all its names are among the additions. An alias of a retained
+    file, a link across folders or a newly shared extent requires a recount.
+16. **Replaced fill directories.** The saved estimate retains the opened
+    directory's own ID, including at the scan root and where a mount
+    covers a different parent row. Fill checks that ID and the device
+    before publishing additions.
+17. **Retries without events.** Failed listings carry their paths into
+    catch-up planning and get the same branch checks as event-driven
+    changes. Tests replace a failed directory and inspect both the
+    recovered tree and the next recording. Cache version 10 discards
+    earlier saved scans once to rebuild potentially stale rows.
+18. **Deletion followed by recreation.** A name that exists again when
+    a delayed result arrives triggers a parent refresh. Requests in a
+    batch are combined under their common ancestor. Tests deliver old
+    2 MiB rows after recreation as 4 MiB during catch-up and during both
+    intermediate and final fill batches.
+19. **Historical versions.** The snapshot tree groups deleted versions by
+    file ID and allocation, counting each logical length within a group
+    once. The 4, 8 and 8 KiB sequence now costs 12 KiB in either order.
+    Two lengths of 4,000 and 1,000 bytes in the same allocation contribute
+    5,000 apparent bytes in both orders.
+
+### Input and labels
+
+20. **Linux double-clicks.** Pair presses only for the same hit target,
+    modifiers and layout generation. Intervening keyboard input and
+    rescan changes break the sequence.
+21. **Terminal double-clicks.** Use input receipt times and require the
+    same panel. Two queued presses two seconds apart stay separate, as
+    do a row click and a tile click on the same entry.
+22. **Terminal filename spelling.** Rows, captions and status use the same
+    printable representation. A newline in `ab` followed by `cd` becomes
+    `ab?cd`, keeping it distinct from a sibling named `abcd`.
+
+### Verification
+
+The locked workspace build, formatting, strict all-target Clippy and
+all-feature rustdoc with warnings denied passed on Linux x86-64. GNU and
+musl each passed 770 workspace tests with six ignored by default. All
+31 Linux viewer tests passed under Xvfb, including the opt-in preview
+test. All 20 Kani harnesses and 11 Shuttle checks passed. Clippy and
+rustdoc also passed for Windows GNU x86-64 and macOS arm64. Spelling
+passed, and offline cargo-deny passed with the existing dependency
+warnings.
+
+The filesystem matrix passed 86 checks with no failures. The one known
+limitation is unprivileged btrfs zstd accounting, where stat reports the
+uncompressed allocation. The root compression checks passed. Under QEMU,
+i686, ARMv7 and big-endian s390x each passed 202 common and 188 scanner
+tests. The deep-tree helper ran directly under each emulator with a low
+descriptor limit because the guest cannot re-execute itself here.
+
+### Measurements
+
+The five-run /usr matrices
+[before](benchmarks/angch-noble-20261225-before-round-seven.md) and
+[after](benchmarks/angch-noble-20261225-after-round-seven.md) both counted
+306,290 entries and 14,293,610,496 bytes. Warm sharded and refined means
+changed from 315.5 and 281.0 ms to 202.9 and 224.8 ms. Cold means rose
+from 940.6 and 841.7 ms to 1,097.3 and 971.2 ms. The VM also ran proofs
+during these measurements, so these comparisons do not isolate the code
+change.
+
+For a separate tree-only run, four directories held links to the same
+5,000 files of 4 KiB each. Another 500 directories each held a link to
+the first file. The mean of ten builds per version rose from 4.76 to
+5.14 ms for 21,004 entries. Both charged 20,480,000 bytes. The ledger
+now retains enough information to account for individual unlinks.
+
+The release layout test on `/usr/bin` at 1.5× took 0.52 ms for the first
+pass at 1600 × 1000 points and 0.53 ms at 2560 × 1400. The median final
+paint of five Xvfb snapshots of `common/src` was 1.92 ms.
+
+### Remaining verification gaps
+
+- The Linux tests use disposable fixtures, controlled volume readings,
+  simulated event ordering and a terminal test backend. Check physical
+  keyboard and pointer input, rapid interactive resizing and Wayland.
+  Control-character replacement with `?` is lossy.
+- Check native macOS cache rebuilding, FSEvents, APFS mounts, snapshot
+  IDs and the elevated snapshot walk. The saved-scan and snapshot tests
+  inject listings and events on Linux. Native Trash delivery remains
+  unverified.
+- Verify Windows deletion handles, reparse points and NTFS and ReFS IDs
+  on Windows. The separate static review item W1 remains open. Replace
+  an ordinary NTFS directory at the same path and compare its ID after
+  a folder rescan and a whole scan.
+- Files without useful scan-time IDs, rewrites preserving the entire
+  checked archive stamp and last-moment changes at Unix unlink or OS
+  handoff remain subject to the previous limits. A failed archive open
+  without evidence of replacement leaves the row for a later rescan.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

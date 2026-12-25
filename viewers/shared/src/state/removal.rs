@@ -8,7 +8,6 @@ use ::std::path::PathBuf;
 use libduscape::delete::Tally;
 use libduscape::{DisplayCount, DisplaySize, FileToDelete};
 
-use super::words::last_name;
 use super::*;
 
 impl Viewer {
@@ -70,7 +69,7 @@ impl Viewer {
                 let mut names: Vec<String> = many
                     .iter()
                     .take(SHOWN)
-                    .map(|file| format!("  {}", last_name(file)))
+                    .map(|file| format!("  {}", crate::deleting::relative_name(file)))
                     .collect();
                 if many.len() > SHOWN {
                     names.push(format!(
@@ -251,6 +250,7 @@ impl Viewer {
         let at = self.cursor_row();
         let had = self.cursor.clone();
         let mut retry = HashSet::new();
+        let whole_refreshed = refreshed.contains(&[] as &[OsString]);
         for file in files {
             let path = &file.path_to_file;
             // A rescan may have observed the successful removal before the
@@ -269,7 +269,13 @@ impl Viewer {
                 continue;
             }
             if freed {
-                self.tree.note_freed(file.sizes);
+                // A whole scan has its own volume reading. Keep the session
+                // credit without applying the removal to that reading again.
+                if whole_refreshed {
+                    self.tree.note_freed_before_scan(file.sizes);
+                } else {
+                    self.tree.note_freed(file.sizes);
+                }
             }
         }
         if !files.is_empty()

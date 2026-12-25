@@ -243,8 +243,7 @@ impl Viewer {
             if filled.iter().any(|folder| folder.starts_with(&here)) {
                 self.refresh_steady();
             }
-            // A fill can take minutes. Hand new ZIPs to the reader as they appear.
-            if left.is_none() || !self.tree.archives().is_empty() {
+            if self.rescans.idle_after_batch(&mut self.tree, left) {
                 self.start_idle();
             }
             return;

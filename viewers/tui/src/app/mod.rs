@@ -1,5 +1,4 @@
 use ::ratatui::backend::Backend;
-use ::ratatui::layout::Rect;
 use ::std::ffi::{OsStr, OsString};
 use ::std::fmt::Write as _;
 use ::std::mem::ManuallyDrop;
@@ -11,7 +10,7 @@ use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicBool, Ordering};
 
 use libduscape::delete::Tally;
-use libduscape::format::{DisplayCount, copied_path};
+use libduscape::format::{DisplayCount, copied_path, printable};
 use libduscape::model::SizeKind;
 use libduscape::preview::Target;
 use libduscape::tiles::{Board, Direction, FileMetadata, Marks, swept};
@@ -105,9 +104,9 @@ where
     /// how long the scan took once it completed. The title shows the elapsed time when done.
     scan_start: Instant,
     scan_duration: Option<Duration>,
-    /// The entry last clicked — on its tile or its row in the side panel — with which button and
-    /// when, so that a second click on it soon after counts as a double click.
-    last_click: Option<(MouseButton, OsString, Instant)>,
+    /// Double clicks must land on the same row or the same tile. Use the time
+    /// the input thread saw the press, even if drawing delayed both clicks.
+    last_click: Option<(MouseButton, Focus, OsString, Instant)>,
     /// Which panel the keyboard is on. Only [`Focus::List`] while the side panel is showing.
     focus: Focus,
     /// The list's highlighted entry, by name: the list re-sorts as a scan adds to it, and a
@@ -136,9 +135,6 @@ where
     /// Counts requests, so an answer to one the selection has since moved past is dropped.
     preview_generation: u64,
     preview: Preview,
-    /// The screen size the last frame was drawn at: a new one clears the screen, and with it any
-    /// picture the terminal drew.
-    screen_size: Option<Rect>,
     /// Where copied paths go: the system clipboard, or a recorder in tests.
     clipboard: Box<dyn Clipboard>,
     /// The directory duscape was started from, resolved, which copied relative paths start
@@ -216,7 +212,6 @@ where
             graphics: Box::new(NoGraphics),
             preview_key: None,
             preview_generation: 0,
-            screen_size: None,
             preview: Preview::None,
             clipboard: Box::new(SystemClipboard),
             // Resolved like the scan root, so that `..` counts real directories on both sides.
@@ -286,8 +281,8 @@ where
             self.render();
         }
     }
-    /// A single mark still takes precedence over the cursor, which may be on
-    /// the entry just unmarked. Use the same target for preview and deletion.
+    /// A single mark takes precedence over the cursor, which may be on the
+    /// entry just unmarked. Preview, status, rescan and deletion agree on it.
     fn single_target(&self) -> Option<&OsString> {
         match self.marked.as_slice() {
             [] => match self.focus() {
@@ -360,7 +355,7 @@ where
         let Some(entry) = self.file_tree.item_in_current_folder(name) else {
             return String::new();
         };
-        let mut caption = name.to_string_lossy().into_owned();
+        let mut caption = printable(&name.to_string_lossy());
         if matches!(entry, FileOrFolder::Folder(_)) {
             caption.push('/');
         }
@@ -421,6 +416,12 @@ where
         self.ui_effects.increment_loading_progress_indicator();
     }
     pub fn render(&mut self) {
+        // A second resize during layout invalidates the frame, including any
+        // confirmation we were about to show.
+        while !self.try_render() {}
+    }
+    fn try_render(&mut self) -> bool {
+        let resized = self.display.prepare_frame(&mut self.board);
         let full_screen_size = self.display.size();
         if full_screen_size.width < 50 || full_screen_size.height < 15 {
             self.cancel_preparation();
@@ -432,12 +433,9 @@ where
             self.sync_board_to_list();
         }
         self.want_visible_archives();
-        // Measured before the preview is asked for, so the very first request is sized for the
-        // real cells and is not superseded by a second one as soon as the frame is drawn.
-        self.display.refresh_cell_pixels();
         self.update_preview();
         // A new size clears the screen as the frame is drawn.
-        if self.screen_size.replace(full_screen_size) != Some(full_screen_size) {
+        if resized {
             self.graphics.cleared();
         }
         let placement = self.picture_placement();
@@ -450,9 +448,9 @@ where
             preview: self.preview.clone(),
             caption: self.preview_caption(),
         };
-        self.display.render(
+        if !self.display.render(
             &self.file_tree,
-            &mut self.board,
+            &self.board,
             &self.ui_mode,
             &self.ui_effects,
             &self.keybinds,
@@ -464,12 +462,15 @@ where
                 },
                 panel: panel_state,
             },
-        );
+        ) {
+            return false;
+        }
         // Drawn over the frame just drawn, or taken away.
         self.graphics.show(placement);
         if let UiMode::DeleteFiles { presented_at, .. } = &mut self.ui_mode {
             presented_at.get_or_insert_with(Instant::now);
         }
+        true
     }
     pub fn flash_space_freed(&mut self) {
         self.ui_effects.flash_space_freed = true;
@@ -824,14 +825,8 @@ where
         self.set_list_cursor(next);
         Some(next) != current
     }
-    /// A mouse press at a screen cell, on the tile there. A press on no tile does nothing.
-    ///
-    /// - Left: select the tile; a second left click on it within [`DOUBLE_CLICK`] enters it, as
-    ///   Enter would.
-    /// - Right: select the tile and copy its path, relative to the directory duscape was started
-    ///   from, to the clipboard; a second right click on it within [`DOUBLE_CLICK`] copies its
-    ///   absolute path instead.
-    pub fn click(&mut self, button: MouseButton, column: u16, row: u16) {
+    #[cfg(test)]
+    fn click(&mut self, button: MouseButton, column: u16, row: u16) {
         self.click_at(button, column, row, Instant::now());
     }
     /// What is under a screen cell: a tile, or a row of the list beside the board — either names
@@ -859,21 +854,32 @@ where
             None => self.board.reset_selected_index(),
         }
     }
-    fn click_at(&mut self, button: MouseButton, column: u16, row: u16, now: Instant) {
+    /// Left selects, double left enters. Right copies a relative path, double
+    /// right an absolute one. A press outside the list and tiles breaks a pair.
+    pub(crate) fn click_at(
+        &mut self,
+        button: MouseButton,
+        column: u16,
+        row: u16,
+        received: Instant,
+    ) {
         let Some((clicked_in, tile, name)) = self.target_at(column, row) else {
             self.last_click = None;
             return;
         };
         // Keyed on the name, not the tile index: the board is laid out again when the finished
         // tree replaces the scan's outline, and the same index can then be a different entry.
-        let double = self
-            .last_click
-            .take()
-            .is_some_and(|(last_button, last_name, at)| {
-                last_button == button
-                    && last_name == name
-                    && now.saturating_duration_since(at) <= DOUBLE_CLICK
-            });
+        let double =
+            self.last_click
+                .take()
+                .is_some_and(|(last_button, last_panel, last_name, at)| {
+                    last_button == button
+                        && last_panel == clicked_in
+                        && last_name == name
+                        && received
+                            .checked_duration_since(at)
+                            .is_some_and(|elapsed| elapsed <= DOUBLE_CLICK)
+                });
         // A plain click starts over, as in any file manager; a right click copies one path and
         // leaves a multi-selection alone.
         match button {
@@ -883,11 +889,11 @@ where
                     return;
                 }
             }
-            MouseButton::Right => self.copy_path(&name, double, now),
+            MouseButton::Right => self.copy_path(&name, double, Instant::now()),
             MouseButton::Middle => return,
         }
         if !double {
-            self.last_click = Some((button, name.clone(), now));
+            self.last_click = Some((button, clicked_in, name.clone(), received));
         }
         self.cursor_chosen = true;
         self.select_clicked(clicked_in, tile, name);
@@ -986,9 +992,18 @@ where
             let _ = self.event_sender.try_send(Event::PathError);
         }
     }
-    /// The entry in hand, whichever panel it is in: the list's highlighted entry — which may
-    /// have no tile — or the treemap's selected tile.
+    /// The lone mark, even if zoom has hidden its tile, otherwise the highlighted
+    /// row or tile. Keep the cursor separate so arrows still move from that row.
     pub fn selected_entry(&self) -> Option<FileMetadata> {
+        if self.marked.len() == 1 {
+            let name = self.single_target()?;
+            return self
+                .board
+                .listing()
+                .iter()
+                .find(|entry| &entry.name == name)
+                .cloned();
+        }
         match self.focus() {
             Focus::List => self
                 .list_position()

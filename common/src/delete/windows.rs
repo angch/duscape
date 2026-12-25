@@ -137,9 +137,13 @@ pub(super) fn remove(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
     let handle = open_for_delete(&path)?;
     let current = identity_of(root, &ancestors, &handle)?;
     check_identity(file, &current)?;
-    if current.is_folder() {
+    // Disposition on the directory alone fails if it acquired any children.
+    if current.is_folder() && file.num_descendants != Some(0) {
         remove_tree(path, handle, tally)
     } else {
+        if let Some(expected) = file.scanned_file.and_then(|scan| scan.archive) {
+            super::check_archive(expected, &handle)?;
+        }
         delete(&handle)?;
         tally.add(1);
         Ok(())

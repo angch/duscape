@@ -138,7 +138,7 @@ impl<B: Backend> App<B> {
         if let Some((filled, left)) = finished.filled {
             let here = self.file_tree.get_current_path();
             let idle =
-                (left.is_none() || !self.file_tree.archives().is_empty()) && self.start_idle();
+                self.rescans.idle_after_batch(&mut self.file_tree, left) && self.start_idle();
             if filled.iter().any(|folder| folder.starts_with(&here)) || idle {
                 self.update_board();
             }

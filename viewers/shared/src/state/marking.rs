@@ -8,6 +8,15 @@ use libduscape::tiles::swept;
 
 use super::*;
 
+/// Keep a single target's row with the totals so the details panel can find
+/// it without searching all the marks or all the rows on every paint.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MarkedRows {
+    count: usize,
+    size: u128,
+    sole: Option<usize>,
+}
+
 impl Viewer {
     /// Keep the marks to rows on show: one under a folder just closed goes with its row, as a
     /// tree view deselects what it hides — a delete never takes what the user cannot see is
@@ -88,37 +97,42 @@ impl Viewer {
     /// How many entries the marks are — a folder marked with rows inside it once — and what
     /// they weigh, as shown: kept until the marks or the rows change. Every mark is a row on
     /// show (`retain_shown_marks`), so one pass over the rows finds them all.
-    pub(super) fn marks_weighed(&self) -> (usize, u128) {
+    fn marks_weighed(&self) -> MarkedRows {
         let key = (self.marked.generation(), self.rows_generation);
-        if let Some((marks, rows, count, size)) = self.marks_weighed.get()
+        if let Some((marks, rows, weighed)) = self.marks_weighed.get()
             && (marks, rows) == key
         {
-            return (count, size);
+            return weighed;
         }
-        let (mut count, mut size) = (0, 0u128);
+        let mut weighed = MarkedRows::default();
         if !self.marked.is_empty() {
-            for row in &self.rows {
+            for (index, row) in self.rows.iter().enumerate() {
                 if self.marked.is_outermost(&row.path) {
-                    count += 1;
-                    size += row.entry.size;
+                    weighed.count += 1;
+                    weighed.size += row.entry.size;
+                    weighed.sole = (weighed.count == 1).then_some(index);
                 }
             }
         }
-        self.marks_weighed.set(Some((key.0, key.1, count, size)));
-        (count, size)
+        self.marks_weighed.set(Some((key.0, key.1, weighed)));
+        weighed
+    }
+
+    pub(super) fn sole_marked_row(&self) -> Option<&Row> {
+        self.marks_weighed().sole.map(|index| &self.rows[index])
     }
 
     /// How many entries a delete or a copy of the marks acts on: a folder marked with rows
     /// inside it counts once, as it goes once.
     #[must_use]
     pub fn marked_count(&self) -> usize {
-        self.marks_weighed().0
+        self.marks_weighed().count
     }
 
     /// What the marks weigh, as shown: a mark inside another marked folder counted once, in it.
     #[must_use]
     pub fn marked_size(&self) -> u128 {
-        self.marks_weighed().1
+        self.marks_weighed().size
     }
 
     /// Take every mark off, and with them the ⇧ run they were part of — a later ⇧ move starts a

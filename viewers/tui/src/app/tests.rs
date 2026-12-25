@@ -411,24 +411,57 @@ fn a_click_outside_every_tile_changes_nothing() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The full path a real click takes: a crossterm mouse press through the normal-mode handler.
 #[test]
-fn a_mouse_press_event_reaches_the_board() {
-    use ratatui::crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+fn queued_mouse_presses_use_their_receipt_times_for_double_clicks() {
+    use crate::messages::{Instruction, handle_instructions};
+    use ::std::time::{Duration, Instant};
+    use ratatui::crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
-    let (dir, mut app) = app_with_two_folders("mouse_event");
-    let (column, row) = centre_of(&app, "small");
-    let press = Event::Mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    });
-    crate::input::handle_keypress_board(&press, &mut app);
-    assert_eq!(selected_name(&app), Some(OsString::from("small")));
-    crate::input::handle_keypress_board(&press, &mut app);
-    assert_eq!(app.file_tree.get_current_path(), dir.join("small"));
-    let _ = fs::remove_dir_all(&dir);
+    for (delay, enter) in [(2000, false), (100, true)] {
+        let (dir, mut app) = app_with_two_folders("mouse_event");
+        let (column, row) = centre_of(&app, "small");
+        let press = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let (send, receive) = mpsc::sync_channel(2);
+        let start = Instant::now();
+        for received in [start, start + Duration::from_millis(delay)] {
+            send.send(Instruction::Keypress(press.clone(), received))
+                .unwrap();
+        }
+        // Dispatch one press at a time, both already queued.
+        app.is_running = false;
+        handle_instructions(&mut app, &receive);
+        assert_eq!(selected_name(&app), Some("small".into()));
+        handle_instructions(&mut app, &receive);
+        let expected = if enter {
+            dir.join("small")
+        } else {
+            dir.clone()
+        };
+        assert_eq!(app.file_tree.get_current_path(), expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn clicks_on_a_row_and_its_tile_are_separate_clicks() {
+    use ::std::time::{Duration, Instant};
+    let (dir, mut app) = app_with_two_folders("mouse_between_panels");
+    let recorder = recording(&mut app, &dir);
+    for button in [MouseButton::Left, MouseButton::Right] {
+        let start = Instant::now();
+        let (x, y) = list_row_of(&app, "small");
+        app.click_at(button, x, y, start);
+        let (x, y) = centre_of(&app, "small");
+        app.click_at(button, x, y, start + Duration::from_millis(100));
+        assert_eq!(app.file_tree.get_current_path(), dir);
+    }
+    assert_eq!(recorder.copied(), ["small", "small"]);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A double click needs both clicks on the same tile. If the board is laid out again between
@@ -690,6 +723,38 @@ fn list_row_of(app: &App<TestBackend>, name: &str) -> (u16, u16) {
     assert!(window.contains(&index), "{name} is scrolled out of view");
     let offset = u16::try_from(index - window.start).expect("row");
     (panel.x + 2, panel.y + HEADER_ROWS + offset)
+}
+
+#[test]
+fn the_first_frame_after_a_resize_hits_and_confirms_the_row_it_draws() {
+    let dir = temp_app_dir("resize_list_target");
+    for i in 0..100 {
+        fs::write(dir.join(format!("f{i:03}")), vec![0; 1000 - i]).unwrap();
+    }
+    let mut app = app_with_scanned_dir(&dir, 240, 80);
+    let (x, y) = centre_of(&app, "f099");
+    app.click(MouseButton::Left, x, y);
+    let row = app.display.areas().side_panel.unwrap().y + crate::ui::side_panel::HEADER_ROWS;
+    let before = app.side_panel_entry_at(2, row);
+
+    // Until a frame is drawn, the list still uses the old window.
+    app.display.resize(80, 20);
+    assert_eq!(app.side_panel_entry_at(2, row), before);
+    app.reset_ui_mode();
+    app.render();
+
+    // The tile is gone, so the list, status and preview must all reflect that.
+    let screen = app.display.screen_text();
+    assert!(screen[usize::from(row)].starts_with("f000"));
+    assert!(!screen[18].contains("f099"));
+    assert!(app.preview_key.is_none());
+    app.click(MouseButton::Left, 2, row);
+    prompt_delete(&mut app);
+    let UiMode::DeleteFiles { files, .. } = &app.ui_mode else {
+        panic!("expected a delete question");
+    };
+    assert_eq!(files[0].path_to_file, [OsString::from("f000")]);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1009,6 +1074,26 @@ fn delete_targets(app: &App<TestBackend>) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn control_characters_are_visible_in_the_row_caption_status_and_confirmation() {
+    let dir = temp_app_dir("printable_selection");
+    fs::write(dir.join("ab\ncd"), [0; 100]).unwrap();
+    fs::write(dir.join("abcd"), [0; 60]).unwrap();
+    let mut app = app_with_scanned_dir(&dir, 100, 30);
+    let (x, row) = list_row_of(&app, "ab\ncd");
+    app.click(MouseButton::Left, x, row);
+    let screen = app.display.screen_text();
+    let caption = app.display.areas().preview.unwrap().y;
+    assert!(screen[usize::from(row)].starts_with("ab?cd"));
+    assert!(screen[usize::from(caption)].starts_with("ab?cd"));
+    assert!(screen[28].contains("SELECTED: ab?cd"));
+    assert_eq!(delete_targets(&app), ["ab\ncd"]);
+    prompt_delete(&mut app);
+    assert!(app.display.screen_text()[15].contains("ab?cd"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_preview_follows_a_lone_mark_after_unmarking_another_file() {
     let dir = temp_app_dir("preview_one_mark");
@@ -1033,6 +1118,26 @@ fn the_preview_follows_a_lone_mark_after_unmarking_another_file() {
             assert_eq!(app.preview_target().unwrap().path(), dir.join(name));
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_status_names_the_lone_mark_when_zoom_hides_it_and_there_is_no_list() {
+    let dir = temp_app_dir("one_mark_status");
+    fs::write(dir.join("first"), [0; 256]).unwrap();
+    fs::write(dir.join("next"), [0; 192]).unwrap();
+    let mut app = app_with_scanned_dir(&dir, 75, 28);
+    recording(&mut app, &dir);
+    for name in ["first", "next", "next"] {
+        let (x, y) = centre_of(&app, name);
+        app.ctrl_click(x, y);
+    }
+    app.ui_effects.clipboard_flash = None;
+    app.zoom_in();
+    assert!(app.display.areas().side_panel.is_none());
+    assert_eq!(selected_name(&app), Some("next".into()));
+    assert!(app.display.screen_text()[26].contains("SELECTED: first"));
+    assert_eq!(delete_targets(&app), ["first"]);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1262,11 +1367,13 @@ fn ctrl_click_and_shift_arrow_events_reach_the_app() {
             row,
             modifiers: KeyModifiers::CONTROL,
         }),
+        std::time::Instant::now(),
         &mut app,
     );
     assert_eq!(marked(&app), vec!["loose.txt"]);
     crate::input::handle_keypress_board(
         &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+        std::time::Instant::now(),
         &mut app,
     );
     assert_eq!(marked(&app), vec!["loose.txt", "small"]);
@@ -1289,6 +1396,7 @@ fn a_shift_click_marks_the_range_from_the_entry_in_hand() {
                 row,
                 modifiers: KeyModifiers::SHIFT,
             }),
+            std::time::Instant::now(),
             app,
         );
     };
@@ -1313,7 +1421,7 @@ fn press(app: &mut App<TestBackend>, c: char) {
         UiMode::PreparingDelete(_) | UiMode::DeleteFiles { .. } => {
             crate::input::handle_keypress_delete_file_mode(&evt, std::time::Instant::now(), app);
         }
-        _ => crate::input::handle_keypress_board(&evt, app),
+        _ => crate::input::handle_keypress_board(&evt, std::time::Instant::now(), app),
     }
 }
 
@@ -1996,6 +2104,35 @@ mod rescans {
             .item_in_current_folder(OsStr::new(name))
             .expect("entry is in the tree")
             .size(app.file_tree.shown)
+    }
+
+    #[test]
+    fn r_rescans_the_lone_mark_even_when_the_cursor_is_on_another_folder() {
+        let dir = temp_app_dir("one_mark_rescan");
+        for (folder, bytes) in [("big", 100), ("small", 50)] {
+            fs::create_dir(dir.join(folder)).unwrap();
+            write(&dir.join(folder).join("data"), bytes);
+        }
+        let (mut app, rx) = app_with_rescans(&dir);
+        recording(&mut app, &dir);
+        for name in ["big", "small", "small"] {
+            let (x, y) = list_row_of(&app, name);
+            app.ctrl_click(x, y);
+        }
+        assert_eq!(selected_name(&app), Some("small".into()));
+        assert_eq!(delete_targets(&app), ["big"]);
+        for name in ["big", "small"] {
+            write(&dir.join(name).join("extra"), 20);
+        }
+
+        press(&mut app, 'r');
+        finish(&mut app, &rx);
+        assert!(app.file_tree.contains_path(&["big".into(), "extra".into()]));
+        assert!(
+            !app.file_tree
+                .contains_path(&["small".into(), "extra".into()])
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

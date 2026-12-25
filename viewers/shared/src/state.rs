@@ -171,7 +171,7 @@ pub struct Viewer {
     /// How many outermost marks there are and what they weigh ([`Viewer::marked_count`],
     /// [`Viewer::marked_size`]), for the marks' and the rows' generations: the status bar asks
     /// on every paint, and worked out afresh it was a pass over the rows each time.
-    marks_weighed: ::std::cell::Cell<Option<(u64, u64, usize, u128)>>,
+    marks_weighed: ::std::cell::Cell<Option<(u64, u64, marking::MarkedRows)>>,
     /// Counts the rows rebuilt, so what is kept from them knows when it is stale.
     rows_generation: u64,
     /// Where a ⇧ range starts: a row's path.

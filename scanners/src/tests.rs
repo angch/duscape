@@ -83,6 +83,74 @@ fn preparation_checks_scanned_files_before_the_first_prompt() {
 }
 
 #[test]
+fn permanent_removal_respects_the_confirmed_empty_folder_and_index() {
+    use libduscape::{FileToDelete, archive::stored_zip, delete, model::ArchiveContents};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    let dir = temp_scan_dir("after_confirmation");
+    for name in ["changed", "empty"] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    for name in ["changed.zip", "same.zip"] {
+        fs::write(dir.join(name), stored_zip(&[("data", b"old")])).unwrap();
+    }
+    let (mut tree, _) = scan_into_tree(&dir, ScanOptions::default());
+    for name in ["changed.zip", "same.zip"] {
+        let (contents, _) = ArchiveContents::read(&dir.join(name)).unwrap();
+        assert!(tree.install_archive(name.as_ref(), contents));
+    }
+    for name in ["changed", "changed.zip", "empty", "same.zip"] {
+        let path = dir.join(name);
+        let mut items = [FileToDelete::unconfirmed(&tree, &[name.into()]).unwrap()];
+        assert_eq!(delete::prepare(&mut items, || false), Ok(true));
+        if name == "changed" {
+            assert_eq!(items[0].num_descendants, Some(0));
+            fs::write(path.join("keep"), "new").unwrap();
+        } else if name == "changed.zip" {
+            fs::write(&path, stored_zip(&[("data", b"new")])).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(12))
+                .unwrap();
+        }
+        let tally = delete::Tally::default();
+        let changed = name.starts_with("changed");
+        assert_eq!(delete::verify_target(&items[0]).is_err(), changed);
+        assert_eq!(delete::remove_counting(&items[0], &tally).is_err(), changed);
+        assert_eq!(tally.removed(), u64::from(!changed));
+        assert_eq!(path.exists(), changed);
+    }
+    assert_eq!(fs::read(dir.join("changed/keep")).unwrap(), b"new");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn virtual_snapshots_never_turn_into_on_disk_targets() {
+    use libduscape::{FileToDelete, delete, snapshots::FOLDER};
+    use std::fs;
+    let dir = temp_scan_dir("snapshot_collision");
+    let (mut tree, _) = scan_into_tree(&dir, ScanOptions::default());
+    assert!(tree.note_snapshots(&["example".into()], false));
+    fs::create_dir_all(dir.join(FOLDER).join("example")).unwrap();
+    fs::write(dir.join(FOLDER).join("keep"), "real").unwrap();
+    for path in [vec![FOLDER.into()], vec![FOLDER.into(), "example".into()]] {
+        let mut target = [FileToDelete::unconfirmed(&tree, &path).unwrap()];
+        assert!(delete::prepare(&mut target, || false).is_err());
+        assert!(delete::verify_target(&target[0]).is_err());
+        assert!(delete::remove(&target[0]).is_err());
+    }
+    assert!(dir.join(FOLDER).join("keep").exists());
+    let (mut real, _) = scan_into_tree(&dir, ScanOptions::default());
+    assert!(!real.note_snapshots(&["example".into()], false));
+    let mut target = [FileToDelete::unconfirmed(&real, &[FOLDER.into()]).unwrap()];
+    assert_eq!(delete::prepare(&mut target, || false), Ok(true));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn scan_folder_finds_files() {
     let dir = temp_scan_dir("finds_files");
     let file_path = dir.join("a.txt");
@@ -489,6 +557,7 @@ fn deleting_every_link_in_a_folder_does_not_underflow() {
     for name in ["one", "two"] {
         tree.delete_file(&libduscape::FileToDelete {
             inside_archive: false,
+            inside_snapshot: false,
             scanned_file: None,
             scanned_inode: 0,
             scanned_device: 0,
@@ -1803,6 +1872,7 @@ fn outside_scan_is_recorded_for_volume_roots_and_holds_across_deletes() {
     assert_eq!(tree.outside_scan(), Some(500));
     tree.delete_file(&libduscape::FileToDelete {
         inside_archive: false,
+        inside_snapshot: false,
         scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,

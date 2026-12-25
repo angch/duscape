@@ -44,14 +44,39 @@ pub struct ArchiveContents(Box<Folder>);
 impl ArchiveContents {
     /// Keep the backing file number from the same handle that supplied the index.
     pub fn read(path: &Path) -> std::io::Result<(Self, bool)> {
-        let mut file = crate::os::open_archive(path)?;
-        let stamp = crate::archive::Stamp::of(&file)?;
-        let index = crate::archive::index_from(&mut file)?;
-        if crate::archive::Stamp::of(&file)? != stamp {
-            return Err(std::io::Error::other(
-                "archive changed while reading its index",
+        Self::read_checked(path).map_err(|(error, _)| error)
+    }
+
+    /// Even an invalid index may have come from a new occupant of this path.
+    /// Preserve the opened file's stamp so the viewer need not do I/O.
+    pub fn read_checked(
+        path: &Path,
+    ) -> Result<(Self, bool), (std::io::Error, crate::archive::FailedRead)> {
+        use crate::archive::{FailedRead, Stamp};
+        let mut file = crate::os::open_archive(path).map_err(|error| {
+            let status = match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => FailedRead::Changed,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    FailedRead::Changed
+                }
+                _ => FailedRead::Unavailable,
+            };
+            (error, status)
+        })?;
+        let stamp = Stamp::of(&file).map_err(|e| (e, FailedRead::Unavailable))?;
+        let index = crate::archive::index_from(&mut file);
+        if Stamp::of(&file).map_err(|e| (e, FailedRead::Unavailable))? != stamp {
+            return Err((
+                std::io::Error::other("archive changed while reading its index"),
+                FailedRead::Changed,
             ));
         }
+        let index = index.map_err(|e| (e, FailedRead::Invalid(stamp)))?;
         let mut contents = Self::new(&index.members);
         contents.0.archive_stamp = Some(Box::new(stamp));
         Ok((contents, index.truncated))
@@ -110,6 +135,21 @@ struct Listing {
     complete: bool,
     failed: bool,
     space: u64,
+    opened_inode: u64,
+}
+
+impl Listing {
+    fn record(self, folder: &mut Folder, unlisted: crate::scan::Unlisted) {
+        if self.space != 0 {
+            folder.scanned_device = self.space;
+        }
+        if !unlisted.is_zero() {
+            folder.fill_inode = self.opened_inode;
+            folder.unlisted.size += unlisted.size;
+            folder.unlisted.apparent += unlisted.apparent;
+            folder.unlisted.count += unlisted.count;
+        }
+    }
 }
 
 pub struct FileTree {
@@ -142,6 +182,7 @@ pub struct FileTree {
     /// second look at the paths. See [`Self::archives`].
     archives: Vec<PathBuf>,
     archives_dirty: bool,
+    recount_after_removal: bool,
     /// What the system says it could free on the volume a scan of its root covered — its
     /// snapshots and purgeable files ([`crate::os::volume_purgeable`]), asked when the tree was
     /// built, off the thread that draws: a bound on the unseen space snapshots hold.
@@ -183,6 +224,7 @@ impl FileTree {
             snapshots: None,
             archives: Vec::new(),
             archives_dirty: false,
+            recount_after_removal: false,
             purgeable: None,
             hard_links: HardLinks::default(),
             size_at_depth: Vec::new(),
@@ -284,6 +326,7 @@ impl FileTree {
         }
         let charged = started.map(|started| started.elapsed());
         self.base_folder.take_back(&amounts);
+        self.hard_links.refund_duplicates(&mut self.base_folder);
         if let (Some(profile), Some(started), Some(charged)) = (&mut self.profile, started, charged)
         {
             profile.replay += started.elapsed();
@@ -438,9 +481,14 @@ impl FileTree {
         // true => succeeded, false => at base folder
         self.current_folder_names.pop().is_some()
     }
-    /// Count `sizes` as freed by a delete.
-    pub fn note_freed(&mut self, sizes: Sizes) {
+    /// A whole scan already reflects the removal in its volume reading.
+    pub fn note_freed_before_scan(&mut self, sizes: Sizes) {
         self.space_freed += sizes;
+    }
+
+    /// Count `sizes` as freed by a delete since the volume reading.
+    pub fn note_freed(&mut self, sizes: Sizes) {
+        self.note_freed_before_scan(sizes);
         self.freed_since_scan += sizes;
     }
     pub fn delete_file(&mut self, file_to_delete: &FileToDelete) {
@@ -601,11 +649,42 @@ impl FileTree {
     /// Take the entry at `relative` out of the tree, as a delete would, when it has gone from
     /// disk. Returns whether there was one to take out.
     pub fn remove_path(&mut self, relative: &[OsString]) -> bool {
-        if self.base_folder.delete_path(relative).is_none() {
+        let Some((name, parents)) = relative.split_last() else {
+            return false;
+        };
+        let Some(parent) = self.base_folder.folder_at(parents) else {
+            return false;
+        };
+        let Some((entry, id)) = parent.scanned_entry(name) else {
+            return false;
+        };
+        let kept = match entry {
+            FileOrFolder::Folder(child) if !child.is_archive() => {
+                // Removing a subtree also removes its sightings in other
+                // folders' ledgers. Rebuild them together off the UI thread.
+                self.recount_after_removal |= child.needs_recount;
+                0
+            }
+            _ => {
+                // Extent identities are not stored on every row. A fresh
+                // walk resolves shared clones when their folder loses a file.
+                self.recount_after_removal |=
+                    parent.needs_recount && self.hard_links.tracked_reflinks() != 0;
+                self.hard_links
+                    .unlink(id.device, id.inode, entry.sizes(), parent.dir)
+            }
+        };
+        if self.base_folder.delete_below(relative, kept).is_none() {
             return false;
         }
         self.archives_dirty |= !self.archives.is_empty();
         true
+    }
+
+    /// A removed subtree or shared extent requires new whole-tree charges.
+    #[must_use]
+    pub fn recount_after_removal(&self) -> bool {
+        self.recount_after_removal
     }
 
     /// Paths from the root of archives awaiting the reader. A catch-up or fill can
@@ -650,8 +729,45 @@ impl FileTree {
         self.install_archive(relative, ArchiveContents::new(members))
     }
 
+    /// Recount a failed archive read only when it reveals a stale row.
+    #[must_use]
+    pub fn archive_changed(&self, relative: &Path, failure: crate::archive::FailedRead) -> bool {
+        use crate::archive::FailedRead;
+        match failure {
+            FailedRead::Changed => true,
+            FailedRead::Unavailable => false,
+            FailedRead::Invalid(stamp) => !self.matches_archive(relative, stamp),
+        }
+    }
+
+    fn matches_archive(&self, relative: &Path, stamp: crate::archive::Stamp) -> bool {
+        let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+            return false;
+        };
+        let mut folder = &self.base_folder;
+        for part in parent {
+            let Some(FileOrFolder::Folder(child)) = folder.contents.get(part) else {
+                return false;
+            };
+            folder = child;
+        }
+        let Some((FileOrFolder::File(entry), id)) = folder.scanned_entry(name) else {
+            return false;
+        };
+        u128::from(stamp.len) == entry.sizes().apparent
+            && (id.inode == 0 || id.inode == stamp.id.1)
+            && (id.device == 0 || id.device == stamp.id.0)
+    }
+
     /// Install a subtree prepared by the archive worker. Keep the live file's sizes.
     pub fn install_archive(&mut self, relative: &Path, contents: ArchiveContents) -> bool {
+        // Never combine a replacement's index with the old file's accounting.
+        if let Some(stamp) = &contents.0.archive_stamp
+            && !self.matches_archive(relative, **stamp)
+        {
+            crate::model::drop_later(contents);
+            return false;
+        }
         let names: Vec<OsString> = relative
             .components()
             .map(|c| c.as_os_str().to_os_string())
@@ -664,21 +780,10 @@ impl FileTree {
             crate::model::drop_later(contents);
             return false;
         };
-        let inode = parent.file_inode(name);
         let Some(entry @ FileOrFolder::File(_)) = parent.contents.get_mut(name) else {
             crate::model::drop_later(contents);
             return false;
         };
-        // The first visibility request can be long after the listing. Never
-        // combine a replacement's index with the old file's accounting.
-        if let Some(stamp) = &contents.0.archive_stamp
-            && (u128::from(stamp.len) != entry.sizes().apparent
-                || (inode != 0 && inode != stamp.id.1)
-                || (parent.scanned_device != 0 && parent.scanned_device != stamp.id.0))
-        {
-            crate::model::drop_later(contents);
-            return false;
-        }
         let ArchiveContents(mut inside) = contents;
         inside.sizes = entry.sizes();
         inside.archive = true;
@@ -778,6 +883,7 @@ impl FileTree {
             // as read failures. A graft cannot subtract or replace either.
             failed: failed || !directory.issues.is_empty(),
             space: directory.inode_space.unwrap_or(directory.extent_space),
+            opened_inode: directory.directory_inode,
         };
         self.issues.merge(directory.take_issues());
         let (dir_path, names, entries) = directory.into_parts();
@@ -787,6 +893,27 @@ impl FileTree {
             return;
         };
         self.add_relative_dir_entries(relative, names, entries, unlisted, listing);
+    }
+
+    /// A retained row was charged using its old sharing information. A new
+    /// alias can now refer to that row here or in another folder. Only a whole
+    /// group of hard links within the additions is safe to charge locally.
+    fn fill_sharing_is_local(missing: &DirEntries) -> bool {
+        let mut groups = ::std::collections::HashMap::new();
+        for (_, meta) in missing.iter() {
+            if meta.shared_extent != 0 {
+                // A clone has no link count telling us where its other copies are.
+                return false;
+            }
+            if meta.is_hardlinked() {
+                let (links, count) = groups.entry(meta.inode).or_insert((meta.links, 0u64));
+                if meta.inode == 0 || *links != meta.links {
+                    return false;
+                }
+                *count += 1;
+            }
+        }
+        groups.values().all(|(links, count)| links == count)
     }
 
     /// Put the files of the folder at `dir_path` (absolute, under the root) that a saved scan
@@ -854,8 +981,15 @@ impl FileTree {
             };
             inode == 0 || inode == meta.inode
         });
+        let expected = if folder.fill_inode == 0 {
+            folder.scanned_inode
+        } else {
+            folder.fill_inode
+        };
         if !consistent
             || retained != folder.contents.len()
+            || (expected != 0 && expected != listing.directory_inode)
+            || !Self::fill_sharing_is_local(&missing)
             || (space != 0 && folder.scanned_device != 0 && space != folder.scanned_device)
         {
             self.base_folder
@@ -863,6 +997,7 @@ impl FileTree {
             return None;
         }
         let unlisted = ::std::mem::take(&mut folder.unlisted);
+        folder.fill_inode = 0;
         // The sum out, along the path, then the files in.
         let taken = Sizes::of(unlisted.size, unlisted.apparent);
         self.base_folder.change_along(&names, |folder| {
@@ -883,6 +1018,7 @@ impl FileTree {
                 complete,
                 failed: !complete,
                 space,
+                opened_inode: listing.directory_inode,
             },
         );
         Some(true)
@@ -1025,13 +1161,11 @@ impl FileTree {
             listing.failed || sightings != 0,
             balance,
         );
-        if space != 0 {
-            folder.scanned_device = space;
-        }
-        folder.unlisted.size += unlisted.size;
-        folder.unlisted.apparent += unlisted.apparent;
-        folder.unlisted.count += unlisted.count;
+        listing.record(folder, unlisted);
         folder.place_entries(names, entries);
+        if sightings != 0 && deferred.is_none() {
+            hard_links.refund_duplicates(base_folder);
+        }
 
         if let (Some(profile), Some(started), Some(resolved), Some(ledgered)) =
             (profile, started, resolved, ledgered)

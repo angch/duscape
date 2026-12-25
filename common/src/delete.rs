@@ -106,13 +106,15 @@ fn is_plain(name: &OsStr) -> bool {
         && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
 }
 
-/// Whether `file` is in the snapshots' folder: under its name at the root, and not on disk (a
-/// real folder of the name keeps the name, and the tree adds no snapshots there).
+/// A tree selection knows it is virtual. Keep the missing-path fallback for
+/// direct callers that did not select from a tree.
 fn in_snapshot(file: &FileToDelete) -> bool {
-    file.path_to_file
-        .first()
-        .is_some_and(|name| name == crate::snapshots::FOLDER)
-        && ::std::fs::symlink_metadata(file.full_path()).is_err()
+    file.inside_snapshot
+        || file
+            .path_to_file
+            .first()
+            .is_some_and(|name| name == crate::snapshots::FOLDER)
+            && ::std::fs::symlink_metadata(file.full_path()).is_err()
 }
 
 /// What a delete under way has done, for whoever shows it, and a way to stop it: shared between
@@ -230,9 +232,7 @@ pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
         // An indexed archive can be rewritten in place without changing length.
         if let Some(expected) = scanned.archive {
             let opened = crate::os::open_archive(&file.full_path())?;
-            if crate::archive::Stamp::of(&opened)? != expected {
-                return Err(changed());
-            }
+            check_archive(expected, &opened)?;
         }
     }
     // The scan may already be stale when the worker first reaches disk. A prompt
@@ -246,6 +246,15 @@ pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
         return Err(changed());
     }
     Ok(current)
+}
+
+// Permanent deletion checks the indexed file through the handle it is removing
+// (on Unix, opened relative to the verified parent). A pathname may have moved.
+fn check_archive(expected: crate::archive::Stamp, opened: &std::fs::File) -> io::Result<()> {
+    if crate::archive::Stamp::of(opened)? != expected {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 /// Revalidate a confirmation before handing its pathname to an operating system Trash API.
@@ -286,6 +295,7 @@ mod tests {
     fn to_delete(root: PathBuf, path: &[&str], file_type: FileType) -> FileToDelete {
         FileToDelete {
             inside_archive: false,
+            inside_snapshot: false,
             scanned_file: None,
             scanned_inode: 0,
             scanned_device: 0,

@@ -103,7 +103,7 @@ where
                 app.note_input();
                 match &app.ui_mode {
                     UiMode::Loading | UiMode::Normal => {
-                        handle_keypress_board(&evt, app);
+                        handle_keypress_board(&evt, received, app);
                     }
                     UiMode::ScreenTooSmall => {
                         handle_keypress_screen_too_small(&evt, app);

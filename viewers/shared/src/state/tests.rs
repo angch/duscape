@@ -2406,6 +2406,16 @@ mod carried_over {
                 &folder
             };
             let (mut viewer, rescans) = with_rescans(dir);
+            // The post-removal volume reports 1 KiB outside the scan. Whole
+            // rescans replace this sample, folder rescans leave it alone.
+            viewer.tree.shown = SizeKind::Disk;
+            let with_volume = |mut reply: Outcome| {
+                if let Outcome::Scanned(tree, ..) = &mut reply {
+                    tree.volume_used = Some(tree.total_sizes().disk + 1024);
+                    tree.on_network = false;
+                }
+                reply
+            };
             viewer.start_rescan(target.clone());
             target.push(OsString::from("inside"));
             viewer.reveal(target.clone(), true);
@@ -2413,6 +2423,7 @@ mod carried_over {
             let (tx, rx) = mpsc::channel();
             let moved = fixture.join("moved");
             let files = viewer.targets();
+            let removed = files[0].sizes;
             viewer
                 .start_delete(
                     files,
@@ -2445,8 +2456,9 @@ mod carried_over {
                     let (fresh, _) = scan_into_tree(&folder, options());
                     Outcome::Scanned(Box::new(fresh), Duration::ZERO, Default::default())
                 };
-                viewer.rescan_done(id, reply);
+                viewer.rescan_done(id, with_volume(reply));
                 assert!(viewer.delete_done(delete_id, &ended).is_none());
+                assert_eq!(viewer.tree.space_freed, removed, "{order}");
                 if order == "replacement" {
                     assert!(viewer.tree.contains_path(&["inside".into(), "new".into()]));
                 } else if order == "nested" {
@@ -2457,7 +2469,7 @@ mod carried_over {
             if order != "absent" {
                 let (next, result) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert_ne!(next, id);
-                viewer.rescan_done(next, result);
+                viewer.rescan_done(next, with_volume(result));
             }
             assert_eq!(
                 viewer.tree.contains_path(&target),
@@ -2468,9 +2480,80 @@ mod carried_over {
                 scan_into_tree(dir, options()).0.total_sizes()
             );
             assert!(viewer.delete_done(delete_id, &ended).is_none());
+            assert_eq!(viewer.tree.space_freed, removed, "{order}");
             assert_eq!(viewer.tree.space_freed.apparent, 3000);
+            if order == "nested" {
+                // Here the original volume sample still includes the removed file.
+                viewer.tree.volume_used =
+                    Some(viewer.tree.total_sizes().disk + removed.disk + 1024);
+                viewer.tree.on_network = false;
+            }
+            assert_eq!(viewer.tree.outside_scan(), Some(1024), "{order}");
+            assert_eq!(viewer.tree.counted_beyond_volume(), None, "{order}");
             fs::remove_dir_all(fixture).unwrap();
         }
+    }
+
+    #[test]
+    fn plain_jumps_end_a_selection_even_at_the_edge() {
+        for (jump, name) in [
+            (Jump::Home, "big"),
+            (Jump::PageUp, "big"),
+            (Jump::End, "tiny.bin"),
+            (Jump::PageDown, "tiny.bin"),
+        ] {
+            let mut viewer = viewer();
+            viewer.select_row(vec![name.into()], false);
+            viewer.mark_all();
+            assert_eq!(viewer.target_rows().len(), 4);
+            viewer.jump(jump, true);
+            assert_eq!(viewer.target_rows().len(), 4);
+            viewer.jump(jump, false);
+            assert_eq!(viewer.marked_count(), 0);
+            assert_eq!(viewer.target_rows(), [[name]]);
+            assert!(!viewer.chosen);
+            ctrl_click(&mut viewer, "medium.txt");
+            assert_eq!(viewer.target_rows(), [["medium.txt"]]);
+        }
+    }
+
+    #[test]
+    fn toggling_off_one_of_two_marks_previews_the_remaining_target() {
+        let mut viewer = viewer();
+        ctrl_click(&mut viewer, "medium.txt");
+        ctrl_click(&mut viewer, "tiny.bin");
+        let (old, _) = viewer.wanted_preview().unwrap();
+        ctrl_click(&mut viewer, "tiny.bin");
+        assert_eq!(viewer.cursor_entry().unwrap().entry.name, "tiny.bin");
+        assert_eq!(viewer.target_rows(), [["medium.txt"]]);
+        assert_eq!(viewer.shown_entry().unwrap().name, "medium.txt");
+        let (_, request) = viewer.wanted_preview().unwrap();
+        assert_eq!(request.path(), viewer.target_paths()[0]);
+        assert!(!viewer.preview_ready(old, Preview::Text(vec!["stale".into()])));
+
+        peek_at(&mut viewer, "tiny.bin");
+        let (_, request) = viewer.wanted_preview().unwrap();
+        assert_eq!(request.path(), Path::new(ROOT).join("tiny.bin"));
+        viewer.drop_peek();
+        assert_eq!(
+            viewer.wanted_preview().unwrap().1.path(),
+            viewer.target_paths()[0]
+        );
+    }
+
+    #[test]
+    fn a_marked_folder_and_a_marked_child_show_the_folder_as_the_only_target() {
+        let mut viewer = viewer();
+        viewer.set_tree_view(true);
+        viewer.toggle_row(0);
+        viewer.arrow(Direction::Down, true);
+        assert_eq!(viewer.cursor_entry().unwrap().path, ["big", "a"]);
+        assert_eq!(viewer.target_rows(), [["big"]]);
+        assert_eq!(viewer.shown_entry().unwrap().name, "big");
+        assert_eq!(viewer.wanted_preview(), None);
+        viewer.arrow(Direction::Down, false);
+        assert_eq!(viewer.shown_entry().unwrap().name, "b");
+        assert!(viewer.wanted_preview().is_some());
     }
 
     #[test]
@@ -3286,6 +3369,11 @@ mod properties {
         prop_assert_eq!(selected, first.as_ref().filter(|_| has_tile));
         if let Some((path, _)) = viewer.shown() {
             prop_assert!(folder.path(path).is_some(), "{path:?} shown and gone");
+        }
+        if viewer.peek.is_none()
+            && let [only] = viewer.target_rows().as_slice()
+        {
+            prop_assert_eq!(viewer.shown().map(|(path, _)| path), Some(only.as_slice()));
         }
         for path in viewer.marked.iter() {
             prop_assert!(viewer.rows.iter().any(|row| &row.path == path));

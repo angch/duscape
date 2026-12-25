@@ -89,7 +89,7 @@ fn shift_arrow(evt: &Event) -> Option<isize> {
 
 /// Act on a mouse press in a mode that shows the board. Returns whether `evt` was one, so the
 /// caller can stop there.
-fn handle_mouse<B: Backend>(evt: &Event, app: &mut App<B>) -> bool {
+fn handle_mouse<B: Backend>(evt: &Event, received: Instant, app: &mut App<B>) -> bool {
     let Event::Mouse(MouseEvent {
         kind,
         column,
@@ -106,7 +106,7 @@ fn handle_mouse<B: Backend>(evt: &Event, app: &mut App<B>) -> bool {
         MouseEventKind::Down(MouseButton::Left) if modifiers.contains(KeyModifiers::SHIFT) => {
             app.shift_click(column, row);
         }
-        MouseEventKind::Down(button) => app.click(button, column, row),
+        MouseEventKind::Down(button) => app.click_at(button, column, row, received),
         _ => {}
     }
     true
@@ -114,8 +114,8 @@ fn handle_mouse<B: Backend>(evt: &Event, app: &mut App<B>) -> bool {
 
 /// The keys of a mode that shows the board, during the scan ([`UiMode::Loading`]) or after it:
 /// all the same but what would change the tree, which waits for the finished one.
-pub fn handle_keypress_board<B: Backend>(evt: &Event, app: &mut App<B>) {
-    if handle_mouse(evt, app) {
+pub fn handle_keypress_board<B: Backend>(evt: &Event, received: Instant, app: &mut App<B>) {
+    if handle_mouse(evt, received, app) {
         return;
     }
     if let Some(delta) = shift_arrow(evt) {

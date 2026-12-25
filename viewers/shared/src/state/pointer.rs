@@ -222,15 +222,16 @@ impl Viewer {
         self.hover_target = None;
     }
 
-    /// The entry the details panel is about: the one the pointer rests on, else the row in
-    /// hand, with its path from the listed folder.
+    /// The details follow the resting pointer, then a lone mark, then the cursor.
+    /// Toggling a mark off leaves the cursor on the row just unmarked.
     #[must_use]
     pub fn shown(&self) -> Option<(&[OsString], &FileMetadata)> {
         self.peek
             .as_ref()
             .map(|(path, entry)| (path.as_slice(), entry))
             .or_else(|| {
-                self.cursor_entry()
+                self.sole_marked_row()
+                    .or_else(|| self.cursor_entry())
                     .map(|row| (row.path.as_slice(), &row.entry))
             })
     }

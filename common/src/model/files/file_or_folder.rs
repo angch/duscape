@@ -202,6 +202,9 @@ pub struct Folder {
     /// what a saved scan trimmed away (`crate::scan::Unlisted`), until the folder is listed
     /// again and they are put in one by one (`FileTree::fill`).
     pub unlisted: crate::scan::Unlisted,
+    /// Opened directory supplying the trimmed sum, where available. At
+    /// mounts this can differ from the inode in the parent listing.
+    pub(super) fill_inode: u64,
     /// This folder in the tree's hard-link ledger, given when a directory's entries are first
     /// resolved to it, or [`DirRef::NONE`] until then. Links found in it are charged under this
     /// id, so a folder never has to be named to the ledger by path.
@@ -225,6 +228,7 @@ impl Default for Folder {
             scanned_device: 0,
             listing_balance: 0,
             unlisted: crate::scan::Unlisted::ZERO,
+            fill_inode: 0,
             dir: DirRef::NONE,
             needs_recount: false,
             archive: false,
@@ -546,6 +550,9 @@ impl Folder {
         self.unlisted.size += other.unlisted.size;
         self.unlisted.apparent += other.unlisted.apparent;
         self.unlisted.count += other.unlisted.count;
+        if other.fill_inode != 0 {
+            self.fill_inode = other.fill_inode;
+        }
         if other.dir != DirRef::NONE {
             if self.dir == DirRef::NONE && parent != DirRef::NONE {
                 self.dir = ledger.child(parent);
@@ -626,6 +633,10 @@ impl Folder {
     /// Returns its sizes, or `None`, changing nothing, where there is no such entry: it can have
     /// gone from the tree while a person was asked about it.
     pub fn delete_path(&mut self, names: &[OsString]) -> Option<Sizes> {
+        self.delete_below(names, 0)
+    }
+
+    pub(super) fn delete_below(&mut self, names: &[OsString], mut kept: usize) -> Option<Sizes> {
         let (last, parents) = names.split_last()?;
         let removed = self.folder_at_mut(parents)?.contents.remove(last)?;
         let sizes = removed.sizes();
@@ -636,9 +647,12 @@ impl Folder {
             FileOrFolder::File(_) => 1,
         };
         self.change_along(parents, |folder| {
-            // Saturating because a hard-linked file's size was charged to a folder only once
-            // however many links it has there, so removing each link would otherwise underflow.
-            folder.sizes = folder.sizes.saturating_sub(sizes);
+            // Every name leaves the count, even above a surviving alias.
+            if kept != 0 {
+                kept -= 1;
+            } else {
+                folder.sizes = folder.sizes.saturating_sub(sizes);
+            }
             folder.num_descendants = folder.num_descendants.saturating_sub(count);
             if let FileOrFolder::Folder(child) = &removed {
                 folder.archive_descendants = folder

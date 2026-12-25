@@ -21,6 +21,11 @@ fn temp_dir(name: &str) -> PathBuf {
 /// their block size and length.
 fn list_std(path: &Path) -> io::Result<DirEntries> {
     let mut directory = DirEntries::new(Arc::from(path));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        directory.directory_inode = path.symlink_metadata()?.ino();
+    }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let meta = entry.metadata()?;
@@ -571,6 +576,54 @@ fn a_change_at_a_boundary_relists_only_its_parent() {
             assert_eq!(scan.relisted(), 1);
             for pass in replay_and_record(scan, &dir.join(format!("next-{whole}"))) {
                 assert_eq!(listing_map(&pass), expected);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retry_without_an_event_checks_the_saved_parent_before_walking() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    for link in [false, true] {
+        let dir = temp_dir("retry-replaced");
+        let root = dir.join("tree");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        write(&sub.join("partial"), 1024);
+        let mut listings = walk_std(&root);
+        listings[1].fail("stat", None, "temporary");
+        let cache = dir.join("cache");
+        Recorder::new(listings.into_iter(), &cache, key(&root), stamp()).count();
+        settle(|| cache.join(key(&root).file_name()).exists());
+        let saved = Saved::open(&cache, &key(&root)).unwrap();
+
+        let old = dir.join("old");
+        fs::rename(&sub, &old).unwrap();
+        if link {
+            symlink(&old, &sub).unwrap();
+        } else {
+            fs::create_dir(&sub).unwrap();
+            write(&sub.join("new"), 2 << 20);
+        }
+        let now = sub.symlink_metadata().unwrap().ino();
+        let scan = CachedScan::new(
+            saved,
+            &root,
+            &Changes::default(),
+            &lister,
+            2,
+            Box::new(|path, _| {
+                assert_eq!(path, root, "check the parent before retrying the subtree");
+                Box::new(walk_std(path).into_iter())
+            }),
+            "note".into(),
+        );
+        for pass in replay_and_record(scan, &dir.join("next")) {
+            assert_eq!(listing_map(&pass), listing_map(&walk_std(&root)));
+            if !link {
+                assert_eq!(pass[0].iter().next().unwrap().1.inode, now);
             }
         }
         fs::remove_dir_all(dir).unwrap();
@@ -1238,6 +1291,103 @@ fn varints_round_trip() {
         pos: 0,
     };
     assert_eq!(cursor.varint(), None, "an endless varint is not a number");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fill_cannot_add_a_link_to_an_already_charged_file() {
+    use libduscape::model::{FileTree, Folder};
+    for same_folder in [true, false] {
+        let dir = temp_dir("fill-link");
+        let root = dir.join("tree");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let source = if same_folder { &sub } else { &root }.join("large");
+        write(&source, 2 << 20);
+        write(&sub.join("small"), 1);
+        let saved = save(&root, &dir.join("cache"));
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        for listing in saved.directories(&root) {
+            tree.add_dir_entries(listing);
+        }
+        let before = tree.total_sizes();
+        fs::hard_link(&source, sub.join("new")).unwrap();
+        let listing = crate::fill::list_for_tests(&sub).unwrap();
+        assert_eq!(tree.try_fill(&sub, &listing), None);
+        assert_eq!(tree.total_sizes(), before);
+        assert_eq!(tree.unfilled_folders(), [sub]);
+        assert!(tree.needs_recount(&[]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trimmed_only_folder_still_checks_its_own_identity_on_fill() {
+    use libduscape::model::{FileTree, Folder};
+    for at_root in [false, true] {
+        let dir = temp_dir("fill-replaced");
+        let root = dir.join("tree");
+        let sub = if at_root {
+            root.clone()
+        } else {
+            root.join("sub")
+        };
+        fs::create_dir_all(&sub).unwrap();
+        write(&sub.join("small"), 1);
+        let saved = save(&root, &dir.join("cache"));
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        for listing in saved.directories(&root) {
+            tree.add_dir_entries(listing);
+        }
+        let before = tree.total_sizes();
+        fs::rename(&sub, dir.join("old")).unwrap();
+        fs::create_dir(&sub).unwrap();
+        write(&sub.join("new"), 2 << 20);
+        let listing = crate::fill::list_for_tests(&sub).unwrap();
+        assert_eq!(tree.try_fill(&sub, &listing), None);
+        assert_eq!(tree.total_sizes(), before);
+        assert_eq!(tree.unfilled_folders(), [sub]);
+        assert!(tree.needs_recount(&[]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_fill_checks_the_open_mount_not_the_directory_it_covers() {
+    use libduscape::model::{FileTree, Folder};
+    let dir = temp_dir("fill-mount");
+    let root = dir.join("tree");
+    let mount = root.join("mount");
+    fs::create_dir_all(&mount).unwrap();
+    write(&mount.join("small"), 1);
+    let mut parent = DirEntries::new(Arc::from(root.as_path()));
+    parent.push(
+        "mount".as_ref(),
+        EntryMeta {
+            inode: 11,
+            is_dir: true,
+            ..Default::default()
+        },
+    );
+    let mut opened = list_std(&mount).unwrap();
+    opened.directory_inode = 22;
+    opened.inode_space = Some(222);
+    let cache = dir.join("cache");
+    Recorder::new([parent, opened].into_iter(), &cache, key(&root), stamp()).count();
+    settle(|| cache.join(key(&root).file_name()).exists());
+    let saved = Saved::open(&cache, &key(&root)).unwrap();
+    for id in [11, 22, 33] {
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        for listing in saved.directories(&root) {
+            tree.add_dir_entries(listing);
+        }
+        let mut fresh = list_std(&mount).unwrap();
+        fresh.directory_inode = id;
+        fresh.inode_space = Some(222);
+        assert_eq!(tree.try_fill(&mount, &fresh), (id == 22).then_some(true));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

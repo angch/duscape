@@ -6,7 +6,7 @@
 
 use ::std::collections::HashSet;
 use ::std::ffi::OsString;
-use ::std::path::Path;
+use ::std::path::{Path, PathBuf};
 use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicUsize, Ordering};
 use ::std::time::{Duration, Instant};
@@ -91,6 +91,12 @@ pub(crate) fn estimate(files: &[FileToDelete]) -> String {
     }
 }
 
+/// An expanded list can have identically named rows in different folders.
+pub(crate) fn relative_name(file: &FileToDelete) -> String {
+    let path: PathBuf = file.path_to_file.iter().collect();
+    libduscape::format::shown_path(&path)
+}
+
 /// What to ask before `files` go: to the Trash, or `permanently`.
 #[must_use]
 pub fn confirmation(files: &[FileToDelete], permanently: bool) -> Question {
@@ -103,7 +109,7 @@ pub fn confirmation(files: &[FileToDelete], permanently: bool) -> Question {
             format!("{summary}\n{path}"),
         )
     } else {
-        let names: Vec<String> = files.iter().take(NAMED).map(last_name).collect();
+        let names: Vec<String> = files.iter().take(NAMED).map(relative_name).collect();
         let more = match files.len().saturating_sub(NAMED) {
             0 => String::new(),
             more => format!(" and {} more", DisplayCount(more as u64)),
@@ -469,6 +475,7 @@ mod tests {
             scanned_inode: 0,
             scanned_device: 0,
             inside_archive: false,
+            inside_snapshot: false,
             identity: None,
             path_in_filesystem: "/data".into(),
             path_to_file: vec![name.into()],
@@ -503,6 +510,30 @@ mod tests {
             many.detail,
             "Scan estimate: 7.0K\nf0, f1, f2, f3, f4 and 2 more\n\nThis can’t be undone."
         );
+    }
+
+    #[test]
+    fn batch_questions_distinguish_identical_names_in_different_folders() {
+        let questions = |parent: &str| {
+            let files = ["fixed", parent].map(|dir| {
+                let mut entry = file("item", None);
+                entry.path_to_file.insert(0, dir.into());
+                entry
+            });
+            [
+                confirmation(&files, false).detail,
+                confirmation(&files, true).detail,
+                crate::state::Viewer::delete_prompt(&files),
+            ]
+        };
+        for (first, second) in questions("first").into_iter().zip(questions("second")) {
+            assert_ne!(first, second);
+            for (text, parent) in [(first, "first"), (second, "second")] {
+                for dir in ["fixed", parent] {
+                    assert!(text.contains(Path::new(dir).join("item").to_str().unwrap()));
+                }
+            }
+        }
     }
 
     #[test]

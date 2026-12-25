@@ -153,6 +153,9 @@ where
     B: Backend,
 {
     terminal: Terminal<B>,
+    /// Use the size we drew at for hit testing until the next frame, even if the
+    /// backend has already reported a resize.
+    frame_size: Rect,
     /// The terminal's cell size in pixels, from the last frame; it sizes the 16:9 preview.
     cell_pixels: (u16, u16),
     /// The treemap nested inside the board's folder tiles, and the board's layout it was
@@ -207,6 +210,7 @@ where
         terminal.clear().expect("failed to clear terminal");
         terminal.hide_cursor().expect("failed to hide cursor");
         Self {
+            frame_size: terminal.get_frame().area(),
             terminal,
             cell_pixels: DEFAULT_CELL_PIXELS,
             nested: None,
@@ -233,27 +237,38 @@ where
     pub fn cell_pixels(&self) -> (u16, u16) {
         self.cell_pixels
     }
-    /// Measure the cell size now, so what is worked out before the next frame uses the real one.
-    pub fn refresh_cell_pixels(&mut self) {
+    /// Lay out the board before resolving the selection for the list, preview
+    /// and status line. A resize may have taken away the selected tile.
+    pub fn prepare_frame(&mut self, board: &mut Board) -> bool {
+        let size = self.terminal.size().expect("could not get terminal size");
+        let previous = self.frame_size;
+        self.frame_size = Rect::new(0, 0, size.width, size.height);
         self.cell_pixels = self.measure_cell_pixels();
+        let grid = self.areas().grid;
+        board.change_area(&Area {
+            x: grid.x,
+            y: grid.y,
+            width: grid.width,
+            height: grid.height,
+        });
+        self.frame_size != previous
     }
-    /// Where everything goes on the screen as it now is.
     pub fn areas(&self) -> ScreenAreas {
-        screen_areas(self.size(), self.cell_pixels)
+        screen_areas(self.frame_size, self.cell_pixels)
     }
     pub fn size(&self) -> Rect {
-        let size = self.terminal.size().expect("could not get terminal size");
-        Rect::new(0, 0, size.width, size.height)
+        self.frame_size
     }
+    /// Return false if the terminal resized again between layout and drawing.
     pub fn render(
         &mut self,
         file_tree: &FileTree,
-        board: &mut Board,
+        board: &Board,
         ui_mode: &UiMode,
         ui_effects: &UiEffects,
         keybinds: &Keybinds,
         status: ViewStatus,
-    ) {
+    ) -> bool {
         let ViewStatus {
             title:
                 TitleStatus {
@@ -264,19 +279,16 @@ where
             panel: panel_state,
         } = status;
         let clipboard_flash = ui_effects.clipboard_flash_at(::std::time::Instant::now());
-        self.cell_pixels = self.measure_cell_pixels();
-        let cell_pixels = self.cell_pixels;
+        let areas = self.areas();
+        let mut resized = false;
         let cache = &mut self.nested;
         self.terminal
             .draw(|f| {
                 let full_screen = f.area();
-                let areas = screen_areas(full_screen, cell_pixels);
-                board.change_area(&Area {
-                    x: areas.grid.x,
-                    y: areas.grid.y,
-                    width: areas.grid.width,
-                    height: areas.grid.height,
-                });
+                if full_screen != self.frame_size {
+                    resized = true;
+                    return;
+                }
                 if matches!(ui_mode, UiMode::ScreenTooSmall) {
                     f.render_widget(TermTooSmall::new(), full_screen);
                     return;
@@ -342,6 +354,7 @@ where
                 draw_modal(f, ui_mode, keybinds, ui_effects.deletion_in_progress);
             })
             .expect("failed to draw");
+        !resized
     }
     pub fn clear(&mut self) {
         self.terminal.clear().expect("failed to clear terminal");
@@ -351,6 +364,10 @@ where
 
 #[cfg(test)]
 impl Display<::ratatui::backend::TestBackend> {
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.terminal.backend_mut().resize(width, height);
+    }
+
     /// The last frame drawn, as text, one line per row.
     pub fn screen_text(&self) -> Vec<String> {
         let buffer = self.terminal.backend().buffer();

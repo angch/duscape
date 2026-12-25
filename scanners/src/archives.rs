@@ -25,7 +25,10 @@ use libduscape::model::ArchiveContents;
 
 /// An archive read: its path from the scan root, and its entries, or why it could not be read
 /// (it is no zip, or not readable), when it stays a file.
-pub type Read = (PathBuf, Result<(ArchiveContents, bool), String>);
+pub type Read = (
+    PathBuf,
+    Result<(ArchiveContents, bool), libduscape::archive::FailedRead>,
+);
 
 /// What the viewer wants read, most wanted first, and what is being read.
 #[derive(Default)]
@@ -197,8 +200,8 @@ pub fn run(
                     let Some(relative) = wanted.next(Duration::from_secs(1)) else {
                         continue;
                     };
-                    let read = ArchiveContents::read(&root.join(&relative))
-                        .map_err(|error| error.to_string());
+                    let read = ArchiveContents::read_checked(&root.join(&relative))
+                        .map_err(|(_, status)| status);
                     if sender.send((relative, read)).is_err() {
                         return;
                     }

@@ -16,6 +16,8 @@ pub struct FileToDelete {
     pub sizes: Sizes,
     /// A virtual member stays ineligible even if a real directory replaces its archive.
     pub inside_archive: bool,
+    /// Virtual snapshot paths never become disk targets, even after a name collision.
+    pub inside_snapshot: bool,
     /// The scanned leaf's length and any stamp from its opened archive.
     pub scanned_file: Option<crate::delete::ScannedFile>,
     /// File number from the scan, zero when unavailable.
@@ -100,6 +102,7 @@ impl FileToDelete {
         });
         Self {
             path_in_filesystem: tree.path_in_filesystem.clone(),
+            inside_snapshot: tree.is_snapshot_path(&path_to_file),
             path_to_file,
             file_type,
             num_descendants,

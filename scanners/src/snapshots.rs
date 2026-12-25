@@ -41,7 +41,7 @@ use ::std::sync::{Arc, Mutex};
 use ::std::time::{Duration, Instant, SystemTime};
 
 use libduscape::model::{FileTree, Folder};
-use libduscape::scan::{DirEntries, EntryMeta, LINKS_UNKNOWN};
+use libduscape::scan::{DirEntries, EntryMeta};
 use libduscape::snapshots::FOLDER;
 
 use crate::queue::SharedQueue;
@@ -257,8 +257,8 @@ fn start(snapshot: &Path, live_root: &Path, scope: &Scope) -> Vec<Job> {
 
 /// Read the snapshot mounted at `snapshot` where `scope` says, and hand `report` a
 /// [`DirEntries`] for each folder holding what the snapshot alone keeps, at its place under
-/// `into`: files gone from the live volume, each with [`LINKS_UNKNOWN`] so the tree's ledger
-/// counts one kept by several snapshots once above them, and files written over since, each
+/// `into`: files gone from the live volume, grouped by file ID and allocation
+/// across snapshots, and files written over since, each
 /// sized to the bytes the snapshot alone holds of it.
 pub fn gone_from_live(
     snapshot: &Path,
@@ -448,10 +448,12 @@ impl Walk<'_> {
             kept.push(
                 name,
                 EntryMeta {
-                    links: LINKS_UNKNOWN,
-                    // A clone's identity is its mount's device and clone id, which differ from
-                    // one snapshot's mount to the next: the file id is what the snapshots share.
-                    shared_extent: 0,
+                    // This private tree has no live extent IDs. Group historical
+                    // allocations by APFS file ID, stable across mounts. The extent
+                    // ledger counts each allocation size and each logical length
+                    // within it once, independent of snapshot traversal order.
+                    links: 1,
+                    shared_extent: meta.inode,
                     ..*meta
                 },
             );

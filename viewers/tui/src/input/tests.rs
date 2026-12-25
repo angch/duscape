@@ -32,7 +32,7 @@ fn test_app(width: u16, height: u16) -> App<TestBackend> {
 fn loading_mode_q_prompts_exit() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Loading;
-    handle_keypress_board(&key_char('q'), &mut app);
+    handle_keypress_board(&key_char('q'), std::time::Instant::now(), &mut app);
     assert!(matches!(app.ui_mode, UiMode::Exiting { .. }));
 }
 
@@ -41,7 +41,7 @@ fn normal_mode_d_opens_delete_flow() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Normal;
     app.loaded = true;
-    handle_keypress_board(&key_char('d'), &mut app);
+    handle_keypress_board(&key_char('d'), std::time::Instant::now(), &mut app);
     // Without a selected tile, mode stays normal.
     assert!(matches!(app.ui_mode, UiMode::Normal));
 }
@@ -74,6 +74,7 @@ fn delete_mode_n_returns_to_normal() {
         scanned_inode: 0,
         scanned_device: 0,
         inside_archive: false,
+        inside_snapshot: false,
         identity: None,
         path_in_filesystem: PathBuf::from("/tmp"),
         path_to_file: vec!["file".into()],
@@ -161,7 +162,7 @@ fn an_error_dismissed_during_the_scan_goes_back_to_loading() {
 fn the_scan_ending_keeps_a_question_or_an_error_on_screen() {
     let mut app = test_app(80, 24);
     app.ui_mode = UiMode::Loading;
-    handle_keypress_board(&key_char('q'), &mut app);
+    handle_keypress_board(&key_char('q'), std::time::Instant::now(), &mut app);
     app.start_ui();
     assert!(matches!(app.ui_mode, UiMode::Exiting { app_loaded: true }));
     handle_keypress_exiting_mode(&key_char('n'), &mut app);

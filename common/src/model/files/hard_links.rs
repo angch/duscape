@@ -2,8 +2,8 @@ use ::std::collections::hash_map::Entry;
 use ::std::ffi::OsStr;
 use ::std::path::{Path, PathBuf};
 
-use super::Sizes;
-use super::hash::{FastMap, FastSet};
+use super::hash::FastMap;
+use super::{Folder, Sizes};
 use crate::scan::SharedBlocks;
 
 /// A directory known to the ledger, addressed by its position in `HardLinks::dirs`.
@@ -30,8 +30,8 @@ struct Dir {
     chain: u32,
 }
 
-/// Folders holding links to one file, past which [`LinkedFile`] keeps the folders they charge as
-/// a set instead.
+/// Folders holding links to one file, past which [`LinkedFile`] indexes the number of names
+/// under each ancestor.
 ///
 /// Charging a link against a list compares it with every folder already holding one, so a file
 /// linked from N folders costs O(N² · depth) to build. A few files are linked from thousands of
@@ -42,16 +42,19 @@ const INDEXED_AT: usize = 32;
 /// A file reachable by more than one path, and where those paths were.
 ///
 /// Kept small on purpose: there is one per hard-linked file in a hash map that every sighting
-/// looks up, and on a tree with 170k of them the lookups miss cache. Forty bytes with the
-/// first three folders inline, where it was eighty with a `Vec` and a set in every entry.
+/// looks up, and on a tree with 170k of them the lookups miss cache. The
+/// first three names fit inline, without a heap allocation per inode.
+#[derive(Clone)]
 struct LinkedFile {
     size: u64,
-    /// One entry per distinct folder holding a link, in the order they were found. Emptied when
+    /// The length that was actually charged before a later probe linked us to a clone.
+    apparent: u64,
+    /// One entry per name, including repeated folders, in the order they were found. Emptied when
     /// `charged` takes over.
     directories: Dirs,
-    /// Every folder already charged for this file — each folder holding a link, and all of its
+    /// The number of names below each charged folder and all its
     /// ancestors — once `directories` outgrows [`INDEXED_AT`].
-    charged: Option<Box<FastSet<DirRef>>>,
+    charged: Option<Box<FastMap<DirRef, Names>>>,
     /// Whether a second name has been seen. A file whose link count was not known
     /// ([`crate::scan::LINKS_UNKNOWN`]) is tracked from its first name, and may have no other.
     linked: bool,
@@ -59,7 +62,7 @@ struct LinkedFile {
 
 /// The folders holding links to one file: up to three in place, more on the heap. Most
 /// hard-linked files have two or three names.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Dirs {
     Few(u8, [DirRef; 3]),
     // Boxed so the enum stays sixteen bytes; the extra allocation is paid by the few files
@@ -102,6 +105,20 @@ impl Dirs {
         }
     }
 
+    fn remove(&mut self, dir: DirRef) -> Option<()> {
+        let index = self.as_slice().iter().position(|&entry| entry == dir)?;
+        match self {
+            Self::Few(n, dirs) => {
+                *n -= 1;
+                dirs[index] = dirs[*n as usize];
+            }
+            Self::Many(dirs) => {
+                dirs.swap_remove(index);
+            }
+        }
+        Some(())
+    }
+
     fn take(&mut self) -> Vec<DirRef> {
         let taken = self.as_slice().to_vec();
         *self = Self::Few(0, [DirRef::NONE; 3]);
@@ -122,10 +139,15 @@ pub struct HardLinks {
     /// The same ledger keyed on physical extent, for copy-on-write reflinks. Kept apart from
     /// `files` because an inode number and a block offset are unrelated numbers that would
     /// otherwise collide.
-    reflinks: FastMap<u64, LinkedFile>,
+    reflinks: FastMap<(u64, u64), LinkedFile>,
     /// Equal physical runs can have different logical lengths (a trailing hole).
     /// Each distinct length contributes once per folder in apparent mode.
-    lengths: FastMap<(u64, u128), LinkedFile>,
+    lengths: FastMap<(u64, u64, u128), LinkedFile>,
+    /// Once one alias reveals an extent, even names whose own probe failed
+    /// must reach that extent in every containing directory.
+    extents_by_inode: FastMap<(u64, u64, u64), u64>,
+    /// Charges previously made independently for an inode and its clone.
+    refunds: FastMap<DirRef, Sizes>,
     /// Interned directories; index 0 is the scan root (the empty relative path).
     dirs: Vec<Dir>,
     /// Every interned directory's ancestors, end to end; see `Dir::chain`.
@@ -146,6 +168,8 @@ impl Default for HardLinks {
             files: FastMap::default(),
             reflinks: FastMap::default(),
             lengths: FastMap::default(),
+            extents_by_inode: FastMap::default(),
+            refunds: FastMap::default(),
             dirs: vec![Dir {
                 parent: ROOT,
                 depth: 0,
@@ -181,18 +205,34 @@ fn shared_depth(dirs: &[Dir], chains: &[DirRef], left: DirRef, right: DirRef) ->
     shared as u32
 }
 
-/// Mark `directory` and its ancestors as charged, returning the depth of the deepest of them that
-/// already was.
-///
-/// That is the answer the list gives: a folder is already charged exactly when it is an ancestor
-/// of some earlier link, so the deepest folder `directory` shares with any of them is the first
-/// charged one found walking up. The root is charged by the first link, so the walk always stops.
-fn charge_ancestors(dirs: &[Dir], charged: &mut FastSet<DirRef>, mut directory: DirRef) -> u32 {
-    while charged.insert(directory) {
+/// An untracked alias can sit directly above tracked aliases on Windows.
+/// A subtree count alone cannot tell whether the name being removed was charged.
+#[derive(Clone, Copy, Default)]
+struct Names {
+    here: usize,
+    subtree: usize,
+}
+
+/// Count every ancestor so a later unlink knows which still contain a name.
+fn charge_ancestors(
+    dirs: &[Dir],
+    charged: &mut FastMap<DirRef, Names>,
+    mut directory: DirRef,
+) -> u32 {
+    let mut depth = None;
+    charged.entry(directory).or_default().here += 1;
+    loop {
+        let count = charged.entry(directory).or_default();
+        if count.subtree != 0 && depth.is_none() {
+            depth = Some(dirs[directory.0 as usize].depth);
+        }
+        count.subtree += 1;
+        if directory == ROOT {
+            return depth.unwrap_or_default();
+        }
         directory = dirs[directory.0 as usize].parent;
         super::profile::count(&super::profile::ANCESTOR_STEPS, 1);
     }
-    dirs[directory.0 as usize].depth
 }
 
 impl HardLinks {
@@ -292,25 +332,24 @@ impl HardLinks {
         size: u64,
         directory: DirRef,
     ) -> Option<usize> {
-        self.charge_disk(shared, 0, size, directory).0
+        self.charge_disk(shared, 0, Sizes::of(size, size), directory)
     }
 
     /// The two ledgers each describe a prefix of the same ancestry. Their union
-    /// is the deeper prefix. Return the inode prefix separately because copies
-    /// with different apparent lengths can share all their physical blocks.
+    /// is the deeper prefix. The length ledger is independent of both.
     fn charge_disk(
         &mut self,
         shared: SharedBlocks,
         space: u64,
-        size: u64,
+        sizes: Sizes,
         directory: DirRef,
-    ) -> (Option<usize>, Option<usize>) {
+    ) -> Option<usize> {
         let inode = match shared {
             SharedBlocks::Inode(inode) | SharedBlocks::LinkedExtent { inode, .. } => Self::record(
                 self.files.entry((space, inode)),
                 &self.dirs,
                 &self.chains,
-                size,
+                sizes,
                 directory,
             ),
             SharedBlocks::Extent(_) => None,
@@ -318,16 +357,64 @@ impl HardLinks {
         let extent = match shared {
             SharedBlocks::Extent(physical) | SharedBlocks::LinkedExtent { physical, .. } => {
                 Self::record(
-                    self.reflinks.entry(physical),
+                    self.reflinks.entry((physical, sizes.disk as u64)),
                     &self.dirs,
                     &self.chains,
-                    size,
+                    sizes,
                     directory,
                 )
             }
             SharedBlocks::Inode(_) => None,
         };
-        (inode.max(extent), inode)
+        inode.max(extent)
+    }
+
+    /// Number of leading folders, including the root, still holding another
+    /// name for this file. Removing the last name releases its full path.
+    pub(super) fn unlink(&mut self, space: u64, inode: u64, sizes: Sizes, dir: DirRef) -> usize {
+        let key = (space, inode);
+        let Some(file) = self.files.get_mut(&key) else {
+            return 0;
+        };
+        if u128::from(file.size) != sizes.disk || dir == DirRef::NONE {
+            return 0;
+        }
+        let mut kept = 0;
+        if let Some(counts) = &mut file.charged {
+            let Some(names) = counts.get_mut(&dir).filter(|names| names.here != 0) else {
+                return 0;
+            };
+            names.here -= 1;
+            let mut at = dir;
+            loop {
+                let Some(count) = counts.get_mut(&at) else {
+                    return 0;
+                };
+                count.subtree -= 1;
+                if count.subtree == 0 {
+                    counts.remove(&at);
+                } else if kept == 0 {
+                    kept = self.dirs[at.0 as usize].depth as usize + 1;
+                }
+                if at == ROOT {
+                    break;
+                }
+                at = self.dirs[at.0 as usize].parent;
+            }
+            file.linked = counts.get(&ROOT).is_some_and(|count| count.subtree > 1);
+        } else {
+            if file.directories.remove(dir).is_none() {
+                return 0;
+            }
+            for &other in file.directories.as_slice() {
+                kept = kept.max(shared_depth(&self.dirs, &self.chains, dir, other) as usize + 1);
+            }
+            file.linked = file.directories.len() > 1;
+        }
+        if kept == 0 {
+            self.files.remove(&key);
+        }
+        kept
     }
 
     /// Immediate accounting charges only the previously uncharged path suffix.
@@ -348,6 +435,111 @@ impl HardLinks {
         }
     }
 
+    // A late successful probe can connect two groups already charged. Import
+    // the inode's prior locations into both extent ledgers. Their intersections
+    // are exactly the folders that have already paid twice.
+    fn resolve_extent(&mut self, shared: SharedBlocks, space: u64, sizes: Sizes) -> SharedBlocks {
+        let allocation = sizes.disk as u64;
+        let (inode, physical) = match shared {
+            SharedBlocks::Extent(_) => return shared,
+            SharedBlocks::Inode(inode) => {
+                return self
+                    .extents_by_inode
+                    .get(&(space, inode, allocation))
+                    .map_or(shared, |&physical| SharedBlocks::LinkedExtent {
+                        inode,
+                        physical,
+                    });
+            }
+            SharedBlocks::LinkedExtent { inode, physical } => (inode, physical),
+        };
+        let Entry::Vacant(slot) = self.extents_by_inode.entry((space, inode, allocation)) else {
+            return shared;
+        };
+        slot.insert(physical);
+        let Some(prior) = self
+            .files
+            .get(&(space, inode))
+            .filter(|file| file.size == allocation)
+        else {
+            return shared;
+        };
+        Self::connect(
+            self.reflinks.entry((physical, allocation)),
+            prior,
+            Sizes::new(sizes.disk, 0),
+            &self.dirs,
+            &mut self.refunds,
+        );
+        // A trailing hole may have grown between the failed and successful
+        // probes. Only refund a duplicate of the earlier logical length.
+        let apparent = u128::from(prior.apparent);
+        Self::connect(
+            self.lengths.entry((physical, allocation, apparent)),
+            prior,
+            Sizes::new(0, apparent),
+            &self.dirs,
+            &mut self.refunds,
+        );
+        shared
+    }
+
+    fn connect<K>(
+        entry: Entry<'_, K, LinkedFile>,
+        prior: &LinkedFile,
+        amount: Sizes,
+        dirs: &[Dir],
+        refunds: &mut FastMap<DirRef, Sizes>,
+    ) {
+        match entry {
+            Entry::Vacant(slot) => {
+                slot.insert(prior.clone());
+            }
+            Entry::Occupied(mut slot) => {
+                let current = slot.get_mut();
+                let mut paid = current.charged.take().unwrap_or_default();
+                for dir in current.directories.take() {
+                    charge_ancestors(dirs, &mut paid, dir);
+                }
+                let mut incoming = FastMap::default();
+                let also_paid = prior.charged.as_deref().unwrap_or_else(|| {
+                    for &dir in prior.directories.as_slice() {
+                        charge_ancestors(dirs, &mut incoming, dir);
+                    }
+                    &incoming
+                });
+                for (&dir, &count) in also_paid {
+                    let names = paid.entry(dir).or_default();
+                    if names.subtree != 0 {
+                        *refunds.entry(dir).or_insert(Sizes::ZERO) += amount;
+                    }
+                    names.subtree += count.subtree;
+                    names.here += count.here;
+                }
+                current.charged = Some(paid);
+            }
+        }
+    }
+
+    /// Each affected path contains its ancestors. Stop at the first unaffected
+    /// directory, and avoid a tree traversal for a root-only correction.
+    pub(super) fn refund_duplicates(&mut self, folder: &mut Folder) {
+        if self.refunds.is_empty() {
+            return;
+        }
+        if let Some(amount) = self.refunds.remove(&folder.dir) {
+            folder.sizes = folder.sizes.saturating_sub(amount);
+            if !self.refunds.is_empty() {
+                for child in folder.contents.folders_mut() {
+                    self.refund_duplicates(child);
+                    if self.refunds.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Give each size the depth through which that size was already counted.
     /// Most entries agree on a single depth and need only one walk of the path.
     pub(super) fn charge_sizes(
@@ -358,17 +550,17 @@ impl HardLinks {
         directory: DirRef,
     ) -> [(Option<usize>, Sizes); 2] {
         let allocation = u64::try_from(sizes.disk).unwrap_or(u64::MAX);
-        let (disk, inode) = self.charge_disk(shared, space, allocation, directory);
+        let shared = self.resolve_extent(shared, space, sizes);
+        let disk = self.charge_disk(shared, space, sizes, directory);
         if let SharedBlocks::Extent(physical) | SharedBlocks::LinkedExtent { physical, .. } = shared
         {
             let apparent = Self::record(
-                self.lengths.entry((physical, sizes.apparent)),
+                self.lengths.entry((physical, allocation, sizes.apparent)),
                 &self.dirs,
                 &self.chains,
-                allocation,
+                sizes,
                 directory,
-            )
-            .max(inode);
+            );
             if apparent != disk {
                 return [
                     (disk, Sizes::new(sizes.disk, 0)),
@@ -383,9 +575,10 @@ impl HardLinks {
         entry: Entry<'_, K, LinkedFile>,
         dirs: &[Dir],
         chains: &[DirRef],
-        size: u64,
+        sizes: Sizes,
         directory: DirRef,
     ) -> Option<usize> {
+        let size = sizes.disk as u64;
         match entry {
             Entry::Occupied(mut seen) => {
                 let seen = seen.get_mut();
@@ -410,15 +603,16 @@ impl HardLinks {
                 );
                 for &existing in seen.directories.as_slice() {
                     if existing == directory {
-                        // This folder already holds a link, so it and everything above it have
-                        // been charged.
-                        return Some(dirs[directory.0 as usize].depth as usize);
+                        // Still record this name. One unlink must leave the
+                        // charge in place while any other name survives.
+                        deepest = dirs[directory.0 as usize].depth;
+                        break;
                     }
                     deepest = deepest.max(shared_depth(dirs, chains, existing, directory));
                 }
                 seen.directories.push(directory);
                 if seen.directories.len() > INDEXED_AT {
-                    let mut charged = FastSet::default();
+                    let mut charged = FastMap::default();
                     for existing in seen.directories.take() {
                         charge_ancestors(dirs, &mut charged, existing);
                     }
@@ -429,6 +623,7 @@ impl HardLinks {
             Entry::Vacant(slot) => {
                 slot.insert(LinkedFile {
                     size,
+                    apparent: sizes.apparent as u64,
                     directories: Dirs::one(directory),
                     charged: None,
                     linked: false,

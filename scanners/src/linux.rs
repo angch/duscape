@@ -456,12 +456,22 @@ fn read_directory(
     let unprobed_job;
     let job = if job.on.reflinks
         && !job.on.skip_single_links
-        && let Some(known) = libduscape::nas::snapshots_left_out_among(
-            listed
-                .iter()
-                .map(|l| OsStr::from_bytes(name_of(l).to_bytes())),
-            options.snapshots,
-        ) {
+        && !options.snapshots
+        && let Some(known) = listed.iter().find_map(|entry| {
+            let name = name_of(entry);
+            let known = libduscape::nas::left_out(OsStr::from_bytes(name.to_bytes()), false)?;
+            // Only the few matching names need a type check. Directory entries
+            // can report DT_UNKNOWN, and a link must not change probing policy.
+            let mode = statx(
+                &dir,
+                name,
+                AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+                StatxFlags::TYPE,
+            )
+            .ok()?
+            .stx_mode;
+            (FileType::from_raw_mode(mode.into()) == FileType::Directory).then_some(known)
+        }) {
         directory.note(
             "not probed",
             None,

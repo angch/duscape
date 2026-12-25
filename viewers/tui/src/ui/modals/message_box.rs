@@ -182,6 +182,7 @@ mod tests {
             scanned_inode: 0,
             scanned_device: 0,
             inside_archive: false,
+            inside_snapshot: false,
             identity: None,
             path_in_filesystem: PathBuf::from("/data"),
             path_to_file: vec![name.into()],

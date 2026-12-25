@@ -57,6 +57,7 @@ fn file_tree_delete_path() {
 
     let to_delete = crate::FileToDelete {
         inside_archive: false,
+        inside_snapshot: false,
         scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,
@@ -1147,6 +1148,7 @@ fn a_whole_rescan_does_not_count_earlier_frees_against_the_volume_again() {
     tree.volume_used = Some(1010);
     tree.delete_file(&crate::FileToDelete {
         inside_archive: false,
+        inside_snapshot: false,
         scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,
@@ -1600,6 +1602,43 @@ fn hard_links_are_scoped_to_their_device_including_merge_and_fill() {
 }
 
 #[test]
+fn removing_aliases_keeps_every_unrelated_charge() {
+    use crate::model::Sizes;
+    use crate::scan::EntryMeta;
+    for names in [2, 40] {
+        let mut tree = tree_of(&[("a/other", 128), ("b/other", 256)]);
+        let root = tree.path_in_filesystem.clone();
+        let unrelated = tree.total_sizes();
+        let charge = Sizes::of(8192, 5123);
+        let meta = EntryMeta {
+            inode: 77,
+            links: names + 1,
+            size: 8192,
+            apparent: 5123,
+            ..Default::default()
+        };
+        for i in 0..names {
+            tree.add_entry(meta, &root.join(format!("a/link{i}")));
+        }
+        tree.add_entry(meta, &root.join("b/link"));
+        // A walker may skip link tracking outside selected subtrees.
+        tree.add_entry(EntryMeta { links: 1, ..meta }, &root.join("untracked"));
+        assert!(tree.remove_path(&["untracked".into()]));
+        assert_eq!(tree.total_sizes(), unrelated + charge);
+        for i in 0..names {
+            assert!(tree.remove_path(&["a".into(), format!("link{i}").into()]));
+            assert_eq!(tree.total_sizes(), unrelated + charge);
+            let remaining = if i + 1 == names { 0 } else { charge.disk };
+            assert_eq!(folder_at(&tree, &["a"]).sizes.disk, 128 + remaining);
+        }
+        assert!(tree.remove_path(&["b".into(), "link".into()]));
+        assert_eq!(tree.total_sizes(), unrelated);
+        assert_eq!(tree.hard_linked_files(), 0);
+        assert_eq!(folder_at(&tree, &["b"]).sizes.disk, 256);
+    }
+}
+
+#[test]
 fn one_missing_extent_probe_does_not_split_a_hard_link() {
     use crate::model::Sizes;
     use crate::scan::{DirEntries, EntryMeta};
@@ -1638,6 +1677,82 @@ fn one_missing_extent_probe_does_not_split_a_hard_link() {
             }
         }
     }
+}
+
+#[test]
+fn a_late_extent_probe_reconciles_the_alias_and_the_clone_in_every_folder() {
+    use crate::model::Sizes;
+    use crate::scan::{DirEntries, EntryMeta};
+    use std::sync::Arc;
+    for deferred in [false, true] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut tree = tree_of(&[]);
+            for index in order {
+                let root = tree.path_in_filesystem.clone();
+                let (folder, inode, links, shared_extent) =
+                    [("a/first", 1, 2, 0), ("b", 1, 2, 77), ("a/clone", 2, 1, 77)][index];
+                let mut listing = DirEntries::new(Arc::from(root.join(folder)));
+                listing.inode_space = Some(1);
+                listing.push(
+                    "file".as_ref(),
+                    EntryMeta {
+                        size: 131_072,
+                        apparent: 130_000,
+                        inode,
+                        links,
+                        shared_extent,
+                        ..Default::default()
+                    },
+                );
+                if deferred {
+                    let mut shard = FileTree::deferring_shared_blocks(Folder::default(), root);
+                    shard.add_dir_entries(listing);
+                    tree.merge_from(shard);
+                } else {
+                    tree.add_dir_entries(listing);
+                }
+            }
+            tree.replay_deferred();
+            let once = Sizes::of(131_072, 130_000);
+            assert_eq!(tree.total_sizes(), once, "deferred={deferred}, {order:?}");
+            for path in [&["a"][..], &["b"], &["a", "first"], &["a", "clone"]] {
+                assert_eq!(folder_at(&tree, path).sizes, once, "{path:?} {order:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_probe_refunds_only_the_length_originally_charged() {
+    let mut tree = tree_of(&[]);
+    let root = tree.path_in_filesystem.clone();
+    for (name, inode, links, shared_extent, apparent) in [
+        ("a/first", 1, 2, 0, 131_072),
+        ("a/clone", 2, 1, 77, 128 << 20),
+        ("b/name", 1, 2, 77, 128 << 20),
+    ] {
+        tree.add_entry(
+            crate::EntryMeta {
+                inode,
+                links,
+                shared_extent,
+                apparent,
+                size: 131_072,
+                ..Default::default()
+            },
+            &root.join(name),
+        );
+    }
+    let expected = crate::model::Sizes::of(131_072, 131_072 + (128 << 20));
+    assert_eq!(tree.total_sizes(), expected);
+    assert_eq!(folder_at(&tree, &["a"]).sizes, expected);
 }
 
 #[test]

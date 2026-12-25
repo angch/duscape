@@ -220,6 +220,13 @@ copy_on_write() {
   check "$fs: reflink clones held once, small ones too" "$((all - clones - small))" \
     "$(duscape_total "$c")"
 
+  # A snapshot name only changes clone accounting when it is a directory.
+  as_user touch "$c/#snapshot"
+  check "$fs: ordinary snapshot name" "$((all - clones - small))" "$(duscape_total "$c")"
+  as_user ln -sfn a "$c/#snapshot"
+  check "$fs: symlink snapshot name" "$((all - clones - small + $(stat -c %b "$c/#snapshot") * 512))" \
+    "$(duscape_total "$c")"
+
   # Two names for one inode on opposite sides of a snapshot exclusion.
   # Its external clone makes FIEMAP report sharing even in the included branch.
   local mixed=$at/mixed

@@ -280,6 +280,9 @@ pub struct DirEntries {
     /// Device whose inode numbers name hard links. On btrfs several such devices
     /// can share one extent space. Absent for walkers using the same namespace.
     pub inode_space: Option<u64>,
+    /// File number of the opened directory itself for a saved-scan fill.
+    /// Zero when unavailable. The device alone cannot identify a replacement.
+    pub directory_inode: u64,
     /// Why what [`Self::failed`] counts failed, for `--issues`; see [`Self::fail`].
     pub issues: Issues,
     /// Files of this directory not in `entries`, as one sum: what a saved scan trimmed away
@@ -575,6 +578,7 @@ impl DirEntries {
             later: Vec::new(),
             extent_space: 0,
             inode_space: None,
+            directory_inode: 0,
             issues: Issues::default(),
             unlisted: Unlisted::ZERO,
             audience: Audience::default(),
@@ -592,6 +596,7 @@ impl DirEntries {
             later: Vec::new(),
             extent_space: 0,
             inode_space: None,
+            directory_inode: 0,
             issues: Issues::default(),
             unlisted: Unlisted::ZERO,
             audience: Audience::default(),

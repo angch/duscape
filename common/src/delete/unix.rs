@@ -273,8 +273,19 @@ pub(super) fn remove(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
         if let Ok(points) = crate::os::mounts::points() {
             refuse_mounts(&path, &points)?;
         }
+        // rmdir fails atomically if new contents arrived after the empty listing.
+        if file.num_descendants == Some(0) {
+            fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)?;
+            tally.add(1);
+            return Ok(());
+        }
         walk(&parent, &path, tally, Some(&current.entry), &mut || {})
     } else {
+        if let Some(expected) = file.scanned_file.and_then(|scan| scan.archive) {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let opened = fs::openat(&parent, name, flags, Mode::empty())?;
+            super::check_archive(expected, &opened.into())?;
+        }
         fs::unlinkat(&parent, name, AtFlags::empty())?;
         tally.add(1);
         Ok(())
@@ -291,6 +302,7 @@ fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
         path_in_filesystem: above.to_path_buf(),
         path_to_file: vec![root.file_name().unwrap_or_default().to_os_string()],
         inside_archive: false,
+        inside_snapshot: false,
         scanned_file: None,
         scanned_inode: 0,
         scanned_device: 0,

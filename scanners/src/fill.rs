@@ -143,6 +143,11 @@ fn list_std(folder: &Path) -> std::io::Result<DirEntries> {
     {
         let mut directory = DirEntries::new(std::sync::Arc::from(folder));
         directory.inode_space = libduscape::os::volume_id(folder);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            directory.directory_inode = folder.symlink_metadata()?.ino();
+        }
         for entry in std::fs::read_dir(folder)? {
             let entry = entry?;
             let meta = entry.metadata()?;

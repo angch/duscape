@@ -116,7 +116,7 @@ impl Member {
 
 /// Compare the backing file at use with the handle that supplied the index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     pub(crate) id: (u64, u64),
     pub(crate) len: u64,
     modified: Option<std::time::SystemTime>,
@@ -138,6 +138,17 @@ impl Stamp {
             modified: metadata.modified().ok(),
         })
     }
+}
+
+/// What a failed index read tells the viewer about the old listing.
+#[derive(Clone, Copy, Debug)]
+pub enum FailedRead {
+    /// The path disappeared, became a directory, or changed during the read.
+    Changed,
+    /// An ordinary file with a bad or unsupported index. Compare with the scan.
+    Invalid(Stamp),
+    /// No reliable comparison is available. Repeating the scan could loop forever.
+    Unavailable,
 }
 
 /// An archive's entries, as its index lists them.

@@ -45,6 +45,7 @@ type Failure = (Option<OsString>, &'static str, String);
 /// Collect owned entries into the packed form the rest of the scan expects.
 fn packed(
     path: &Path,
+    inode: u64,
     device: u64,
     entries: Vec<MacosEntry>,
     failures: Vec<Failure>,
@@ -52,6 +53,7 @@ fn packed(
     let name_bytes = entries.iter().map(|entry| entry.name.len()).sum();
     let mut directory = DirEntries::with_capacity(Arc::from(path), entries.len(), name_bytes);
     directory.inode_space = Some(device);
+    directory.directory_inode = inode;
     for entry in entries {
         directory.push(&entry.name, entry.meta);
     }
@@ -309,8 +311,6 @@ fn parse_record(record: &[u8], length_for_disk: bool, device: u64) -> Option<Par
 /// One directory's contents, plus what the walker needs to decide where to go next.
 struct DirRead {
     entries: DirEntries,
-    /// Inode of the directory that was actually opened.
-    inode: u64,
     /// Filesystem the opened directory turned out to live on.
     device: u64,
     /// What the listing said about each entry, parallel to `entries.entries`.
@@ -417,8 +417,7 @@ fn read_dir_bulk(
     }
 
     Ok(DirRead {
-        entries: packed(path, device, entries, failures),
-        inode,
+        entries: packed(path, inode, device, entries, failures),
         device,
         listed,
     })
@@ -471,8 +470,7 @@ fn read_dir_stat(path: &Path, inode: u64, device: u64) -> io::Result<DirRead> {
     }
 
     Ok(DirRead {
-        entries: packed(path, device, entries, failures),
-        inode,
+        entries: packed(path, inode, device, entries, failures),
         device,
         listed,
     })
@@ -779,7 +777,7 @@ impl Walker {
     /// two — a build's output folder — which on the scan's own device was taken for the data
     /// volume met again and left out with all it holds; there the mount table is asked.
     fn is_mount(&self, job: &Job, read: &DirRead) -> bool {
-        read.inode != job.listed_inode
+        read.entries.directory_inode != job.listed_inode
             && !job.firmlink
             && (read.device != self.root_device
                 || Mount::at(&job.path).is_some_and(|mount| mount.on == job.path))
@@ -981,6 +979,7 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         for listing in [bulk, fallback.entries] {
             assert_eq!(listing.inode_space, Some(parent.dev()));
+            assert_eq!(listing.directory_inode, parent.ino());
             assert_eq!(listing.iter().next().unwrap().1.inode, inode);
         }
         // The directory no longer exists. The cap must be checked before open.

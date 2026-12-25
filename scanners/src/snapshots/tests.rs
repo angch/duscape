@@ -300,6 +300,72 @@ mod on_folders {
         tree.get_current_folder().sizes.apparent
     }
 
+    #[test]
+    fn deleted_versions_charge_each_allocation_and_length_once() {
+        use libduscape::scan::{DirEntries, EntryMeta};
+        use std::sync::Arc;
+        let fixture = Fixture::new("version-sizes");
+        let run = Run::default();
+        let mut sizes = vec![];
+        with_pass(&fixture, &run, |pass| {
+            let list = |path: &Path| {
+                let mut rows = DirEntries::new(Arc::from(path));
+                let size = match path.file_name().unwrap().to_str().unwrap() {
+                    "first" => (4096, 4000),
+                    "second" | "third" => (8192, 8000),
+                    "fourth" => (4096, 1000),
+                    _ => return Ok(rows),
+                };
+                rows.push(
+                    "gone".as_ref(),
+                    EntryMeta {
+                        size: size.0,
+                        apparent: size.1,
+                        links: 1,
+                        inode: 10000,
+                        ..Default::default()
+                    },
+                );
+                Ok(rows)
+            };
+            let lookups = Lookups {
+                list: &list,
+                live: &|_| false,
+                ..*pass.lookups
+            };
+            let pass = Pass {
+                lookups: &lookups,
+                threads: 1,
+                ..*pass
+            };
+            // As in Fixture::new, give these snapshots a distinct mtime
+            // even on a filesystem whose clock has not ticked since setup.
+            for name in ["third", "fourth"] {
+                let root = fixture.dir.join(name);
+                fs::create_dir_all(&root).unwrap();
+                age(&root);
+            }
+            let mount = |name: &OsStr| Ok(Mounted::new(fixture.dir.join(name), || {}));
+            for order in [
+                vec!["first", "second", "third"],
+                vec!["third", "second", "first"],
+                vec!["first", "fourth"],
+                vec!["fourth", "first"],
+            ] {
+                let snapshots = order
+                    .iter()
+                    .map(|name| (OsString::from(name), run.scope.clone()))
+                    .collect::<Vec<_>>();
+                let (tree, _) =
+                    build(&fixture.dir.join("scan"), &snapshots, &mount, &pass).unwrap();
+                sizes.push(tree.total_sizes());
+            }
+        });
+        let both = libduscape::model::Sizes::of(12288, 12000);
+        let two_lengths = libduscape::model::Sizes::of(4096, 5000);
+        assert_eq!(sizes, [both, both, two_lengths, two_lengths]);
+    }
+
     fn changed(listed: &[&str], walked: &[&str]) -> Scope {
         Scope::Changed {
             since: 1,

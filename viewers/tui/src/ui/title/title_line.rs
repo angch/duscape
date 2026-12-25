@@ -8,7 +8,7 @@ use ::std::time::Duration;
 use crate::ui::FolderInfo;
 use crate::ui::title::{CellSizeOpt, TitleTelescope};
 use ::unicode_width::UnicodeWidthStr;
-use libduscape::format::{DisplayCount, DisplaySize, truncate_middle};
+use libduscape::format::{DisplayCount, DisplaySize, printable, truncate_middle};
 
 use libduscape::os::is_user_admin;
 
@@ -246,14 +246,14 @@ impl TitleLine<'_> {
     /// The right side: the scan's root, the folder shown under it with its size and count,
     /// and the entries a zoom hides.
     fn append_path(&self, title_telescope: &mut TitleTelescope, default_style: Style) {
-        let base_path = &libduscape::format::shown_path(self.base_path_info.path);
+        let base_path = printable(&libduscape::format::shown_path(self.base_path_info.path));
         let current_path = {
             let mut current_path_relative_to_base = PathBuf::new();
             let base_path_len = self.base_path_info.path.iter().count();
             for folder in self.current_path_info.path.iter().skip(base_path_len) {
                 current_path_relative_to_base.push(folder);
             }
-            current_path_relative_to_base.to_string_lossy().into_owned()
+            printable(&current_path_relative_to_base.to_string_lossy())
         };
         let separator = if base_path.ends_with(::std::path::MAIN_SEPARATOR) {
             // eg. if base_path is "/", we don't want current path to
@@ -265,7 +265,7 @@ impl TitleLine<'_> {
         };
         let current_folder_size = DisplaySize(self.current_path_info.size as f64);
         let current_folder_descendants = DisplayCount(self.current_path_info.num_descendants);
-        title_telescope.append_to_right_side(vec![CellSizeOpt::new(base_path.clone())]);
+        title_telescope.append_to_right_side(vec![CellSizeOpt::new(base_path)]);
         if !current_path.is_empty() {
             title_telescope.append_to_right_side(vec![
                 CellSizeOpt::new(format!(

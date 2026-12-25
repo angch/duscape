@@ -202,7 +202,11 @@ fn check_path(root: &Path, path: &Path, expected: &[u64], options: ScanOptions) 
         };
         current.push(name);
         let Ok(meta) = current.symlink_metadata() else {
-            return if current == path {
+            // The parent owns the exclusion note and its choice to skip
+            // extent probes. Removing only the placeholder would keep both.
+            return if current == path
+                && libduscape::nas::left_out(name, options.snapshots).is_none()
+            {
                 unavailable(path, expected.len())
             } else {
                 Some(Outcome::Recount)
@@ -378,8 +382,8 @@ pub struct Rescans {
     /// counted as present and as freed. Taken out of what lands ([`Self::forget_deleted`]); by
     /// folder, since a fill's batch is of folders and a delete can be of thousands of files.
     deleted: HashMap<PathBuf, Vec<OsString>>,
-    /// Folders whose rescan a catch-up under way stood in for, rescanned once it has landed
-    /// ([`Self::start_idle`]): it may have read them before whatever the rescan was for.
+    /// Folders to rescan at the next idle opportunity. A catch-up may predate a user
+    /// request, and a catch-up or fill may predate a replacement at a deleted name.
     after_catch_up: Vec<Vec<OsString>>,
     /// The archive pass, while the tree has archives unread: kept beside the rescans, not
     /// among them — it covers no folder, stands in no rescan's way, and is no "rescanning" for
@@ -571,6 +575,16 @@ impl Rescans {
         true
     }
 
+    /// A long fill need not wait for its last batch to refresh a replacement
+    /// or hand newly visible archives to the reader.
+    #[must_use]
+    pub fn idle_after_batch(&self, tree: &mut FileTree, left: Option<usize>) -> bool {
+        left.is_none()
+            || !tree.archives().is_empty()
+            || !self.after_catch_up.is_empty()
+            || self.recount_owed
+    }
+
     /// Whatever is owed once nothing else reads the disk, the last of the passes: the fill, if
     /// the tree came from a saved scan, and then the volume's local snapshots — their names
     /// noted in the tree at once ([`FileTree::note_snapshots`]), what they keep read behind
@@ -667,6 +681,13 @@ impl Rescans {
             }
             !holds
         });
+        if !deleted.is_empty() && tree.recount_after_removal() {
+            if self.is_under_way(Kind::CatchUp) {
+                self.recount_owed = true;
+                return false;
+            }
+            return self.start(rescanner, tree, vec![]);
+        }
         let restarted = !restart.is_empty();
         for relative in restart {
             self.start(rescanner, tree, relative);
@@ -691,7 +712,8 @@ impl Rescans {
 
     /// Take what was deleted since a catch-up or a fill began out of `tree`, which either has
     /// just put something in: from the folders of `filled` alone, or from everywhere. Only what
-    /// is not on disk: a name made again since is there.
+    /// is not on disk: a name made again since is there, but its old row may
+    /// still describe the previous occupant. Refresh the parent in that case.
     fn forget_deleted(&mut self, tree: &mut FileTree, filled: Option<&[PathBuf]>) {
         if self.deleted.is_empty() {
             return;
@@ -705,7 +727,9 @@ impl Rescans {
                 .collect(),
             None => self.deleted.keys().cloned().collect(),
         };
+        let mut refresh: Option<PathBuf> = None;
         for folder in folders {
+            let mut replaced = false;
             for name in self.deleted.get(&folder).into_iter().flatten() {
                 let gone = ::std::fs::symlink_metadata(root.join(&folder).join(name))
                     .is_err_and(|error| error.kind() == ::std::io::ErrorKind::NotFound);
@@ -714,7 +738,29 @@ impl Rescans {
                         folder.iter().map(OsStr::to_os_string).collect();
                     relative.push(name.clone());
                     tree.remove_path(&relative);
+                } else {
+                    replaced = true;
                 }
+            }
+            if replaced {
+                self.deleted.remove(&folder);
+                // One rescan per batch, not one thread for every folder of
+                // a large deletion. Their common ancestor covers all names.
+                if let Some(parent) = &mut refresh {
+                    while !folder.starts_with(&*parent) {
+                        parent.pop();
+                    }
+                } else {
+                    refresh = Some(folder);
+                }
+            }
+        }
+        if let Some(parent) = refresh {
+            if parent.as_os_str().is_empty() {
+                self.recount_owed = true;
+            } else {
+                self.after_catch_up
+                    .push(parent.iter().map(OsStr::to_os_string).collect());
             }
         }
         if !self.is_under_way(Kind::CatchUp) && !self.is_under_way(Kind::Fill) {
@@ -1021,9 +1067,13 @@ impl Rescans {
                 pass.wanted.done(&relative);
                 continue;
             }
-            let Ok((contents, truncated)) = read else {
-                pass.wanted.done(&relative);
-                continue;
+            let (contents, truncated) = match read {
+                Ok(index) => index,
+                Err(failure) => {
+                    self.recount_owed |= tree.archive_changed(&relative, failure);
+                    pass.wanted.done(&relative);
+                    continue;
+                }
             };
             if tree.install_archive(&relative, contents) {
                 self.partial_archives.remove(&relative);
@@ -1216,7 +1266,7 @@ mod archive_tests {
                 1,
                 Outcome::Archives(vec![(
                     PathBuf::from("other.zip"),
-                    Err("not an archive".into()),
+                    Err(libduscape::archive::FailedRead::Unavailable),
                 )]),
                 &mut tree,
             )
@@ -1348,6 +1398,9 @@ mod landing_tests {
                 if scans.recount_owed {
                     assert!(!finished.changed, "never display an inconsistent graft");
                 }
+                if let Some((_, small)) = finished.whole {
+                    crate::refine::finish(tree, small, self.rescanner.options);
+                }
                 scans.start_idle(&self.rescanner, tree, Focus::default());
                 passes += 1;
                 assert!(passes <= 2);
@@ -1366,6 +1419,7 @@ mod landing_tests {
     fn a_small_clone_and_hard_links_survive_folder_and_whole_rescans() {
         use std::fs;
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
         let Some(base) = std::env::var_os("DUSCAPE_TEST_REFLINK_DIR") else {
             return;
         };
@@ -1395,6 +1449,20 @@ mod landing_tests {
         let (mut tree, _) = crate::scan_into_tree(&root, options);
         let expected = tree.total_sizes();
         assert_eq!(expected.apparent, 8192);
+        let marker = root.join("#snapshot");
+        for symlink in [false, true] {
+            if symlink {
+                std::os::unix::fs::symlink("a", &marker).unwrap();
+            } else {
+                fs::write(&marker, []).unwrap();
+            }
+            let (with_marker, _) = crate::scan_into_tree(&root, options);
+            // btrfs can allocate a full block for the symlink itself.
+            let extra = u128::from(marker.symlink_metadata().unwrap().blocks()) * 512;
+            assert_eq!(with_marker.total_sizes().disk, expected.disk + extra);
+            assert!(with_marker.issues.is_empty());
+            fs::remove_file(&marker).unwrap();
+        }
         fs::hard_link(&original, root.join("a/local")).unwrap();
         fs::hard_link(&original, root.join("b/remote")).unwrap();
         assert_eq!(
@@ -1419,7 +1487,21 @@ mod landing_tests {
             assert_eq!(tree.total_sizes(), expected);
             assert_eq!(tree.get_total_descendants(), 6);
         }
-        fs::remove_dir_all(root).unwrap();
+        // A vanished snapshot folder changes probing throughout its parent.
+        // Include the whole scan's second pass, as both viewers do.
+        fs::remove_file(root.join("a/local")).unwrap();
+        fs::remove_file(root.join("b/remote")).unwrap();
+        fs::create_dir(&marker).unwrap();
+        let (mut excluded, _) = crate::scan_into_tree(&root, options);
+        assert_eq!(excluded.total_sizes().apparent, 2 * expected.apparent);
+        fs::remove_dir(&marker).unwrap();
+        let f = Fixture {
+            root,
+            rescanner: worker,
+            landed: rx,
+        };
+        f.rescan(&mut excluded, &["#snapshot"]);
+        assert_eq!(excluded.total_sizes(), expected);
     }
 
     #[cfg(unix)]
@@ -1589,6 +1671,91 @@ mod landing_tests {
         std::fs::remove_dir(&path).unwrap();
         f.rescan_folder(&mut tree);
         assert!(tree.issues.is_empty());
+    }
+
+    #[test]
+    fn a_removed_subtree_with_aliases_recounts_its_siblings() {
+        let f = fixture("subtree-links");
+        if std::fs::hard_link(f.root.join("folder/gone"), f.root.join("alias")).is_err() {
+            return; // Some filesystem fixtures have no hard links.
+        }
+        let (mut tree, _) = crate::scan_into_tree(&f.root, ScanOptions::default());
+        if tree.hard_linked_files() == 0 {
+            return; // This walker did not report link identities.
+        }
+        let folder = target(&tree, &["folder"]);
+        std::fs::remove_dir_all(f.root.join("folder")).unwrap();
+        tree.delete_file(&folder);
+        let mut scans = Rescans::default();
+        assert!(scans.restart_under(&f.rescanner, &tree, &[folder]));
+        let (id, outcome) = f.next();
+        assert!(
+            scans
+                .finish(id, outcome, &mut tree)
+                .unwrap()
+                .whole
+                .is_some()
+        );
+        let fresh = crate::scan_into_tree(&f.root, ScanOptions::default()).0;
+        assert_eq!(tree.total_sizes(), fresh.total_sizes());
+        assert!(scans.is_empty());
+    }
+
+    #[test]
+    fn a_missing_exclusion_rechecks_the_parent() {
+        let f = fixture("gone-snapshot");
+        let path = f.root.join("folder/#snapshot");
+        std::fs::create_dir(&path).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&f.root, ScanOptions::default());
+        assert!(!tree.issues.is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        f.rescan(&mut tree, &["folder", "#snapshot"]);
+        assert!(tree.issues.is_empty());
+        assert!(!has(&tree, "folder/#snapshot"));
+    }
+
+    #[test]
+    fn failed_index_reads_refresh_only_changed_listings() {
+        use std::fs;
+        for change in ["gone", "directory", "larger", "unchanged"] {
+            let f = fixture(&format!("failed-archive-{change}"));
+            let zip = PathBuf::from("folder/app.zip");
+            let path = f.root.join(&zip);
+            fs::write(&path, b"invalid").unwrap();
+            let (mut tree, _) = crate::scan_into_tree(&f.root, ScanOptions::default());
+            let mut scans = Rescans::default();
+            scans.start_idle(&f.rescanner, &mut tree, Focus::default());
+            match change {
+                "gone" => fs::remove_file(&path).unwrap(),
+                "directory" => {
+                    fs::remove_file(&path).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("new"), [7; 8192]).unwrap();
+                }
+                "larger" => fs::write(&path, [5; 8192]).unwrap(),
+                _ => {}
+            }
+            scans.want_archives([zip]);
+            let (id, outcome) = f.next();
+            let finished = scans.finish(id, outcome, &mut tree).unwrap();
+            assert!(!finished.changed);
+            assert_eq!(scans.recount_owed, change != "unchanged");
+            if change != "unchanged" {
+                assert!(finished.filled.unwrap().1.is_none());
+                scans.start_idle(&f.rescanner, &mut tree, Focus::default());
+                let (id, outcome) = f.next();
+                assert!(
+                    scans
+                        .finish(id, outcome, &mut tree)
+                        .unwrap()
+                        .whole
+                        .is_some()
+                );
+            }
+            let fresh = crate::scan_into_tree(&f.root, ScanOptions::default()).0;
+            assert_eq!(tree.total_sizes(), fresh.total_sizes());
+            assert_eq!(tree.get_total_descendants(), fresh.get_total_descendants());
+        }
     }
 
     #[test]
@@ -1878,6 +2045,67 @@ mod landing_tests {
         ::std::fs::write(fixture.root.join("folder/gone"), [2; 100]).expect("made again");
         rescans.finish(id, whole(fixture.tree()), &mut tree);
         assert!(has(&tree, "folder/gone"));
+    }
+
+    #[test]
+    fn a_recreated_file_gets_fresh_metadata_after_catch_up_or_any_fill_batch() {
+        for pass in ["catch-up", "fill", "last-fill"] {
+            let fixture = fixture(&format!("recreated-{pass}"));
+            let path = fixture.root.join("folder");
+            let name = path.join("gone");
+            std::fs::write(&name, vec![2; 2 << 20]).unwrap();
+            let scan = || crate::scan_into_tree(&fixture.root, ScanOptions::default()).0;
+            let mut tree = scan();
+            let mut rescans = Rescans::default();
+            let (kind, reply) = if pass == "catch-up" {
+                (Kind::CatchUp, whole(scan()))
+            } else {
+                tree = FileTree::new(Folder::new(&fixture.root), &fixture.root);
+                tree.add_dir_entries(crate::fill::list_for_tests(&fixture.root).unwrap());
+                let listing = crate::fill::list_for_tests(&path).unwrap();
+                let mut saved = DirEntries::new(Arc::from(path.as_path()));
+                saved.inode_space = listing.inode_space;
+                for (name, meta) in listing.iter() {
+                    if name == "kept" {
+                        saved.unlisted.add(meta);
+                    } else {
+                        saved.push(name, *meta);
+                    }
+                }
+                tree.add_dir_entries(saved);
+                let left = (pass == "fill").then_some(1);
+                (Kind::Fill, Outcome::Filled(vec![(path, listing)], left))
+            };
+            let (id, _) = rescans.begin(kind, Vec::new());
+            let file = fixture.delete(&mut tree);
+            rescans.restart_under(&fixture.rescanner, &tree, &[file]);
+            std::fs::write(&name, vec![3; 4 << 20]).unwrap();
+            let result = rescans.finish(id, reply, &mut tree).unwrap();
+            if let Some((_, left)) = result.filled {
+                assert!(rescans.idle_after_batch(&mut tree, left));
+            }
+            rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            assert!(
+                rescans
+                    .iter()
+                    .any(|(_, path)| path == [OsStr::new("folder")])
+            );
+            if pass == "fill" {
+                rescans
+                    .finish(id, Outcome::Filled(vec![], None), &mut tree)
+                    .unwrap();
+            }
+            let (id, outcome) = fixture.next();
+            rescans.finish(id, outcome, &mut tree).unwrap();
+            rescans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            assert!(rescans.is_empty());
+            assert_eq!(tree.total_sizes(), scan().total_sizes());
+            let mut current = [target(&tree, &["folder", "gone"])];
+            assert_eq!(
+                libduscape::delete::prepare(&mut current, || false),
+                Ok(true)
+            );
+        }
     }
 
     #[test]

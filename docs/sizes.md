@@ -19,7 +19,9 @@ Two things follow that are worth knowing:
   the tiles inside it — each file tile shows that file's own size, while the folder shows the space
   it holds.
 - **Deleting one link frees nothing** until the last link is gone, so the "space freed" figure is
-  optimistic in that case. A whole rescan restores the folder totals. Rescanning a folder
+  optimistic in that case. Removing one name keeps the charge in each ancestor that
+  still holds another name. The viewer requests a whole recount when removing a subtree
+  with shared charges or when a clone's extent may have been shared. Rescanning a folder
   that contained shared blocks, or where the walk discovers them, automatically recounts
   from the scan root so links in sibling folders are charged correctly.
 
@@ -181,8 +183,8 @@ What the folders cannot show, so some of a snapshot's space stays unseen:
 - A snapshot read whole (the log does not reach it): files written over in place.
 - A deleted file that was an APFS clone of one still live is counted in full, though its blocks
   are the live one's.
-- A deleted file that changed size between two snapshots is counted once at each size: the
-  ledger takes two sizes for two files.
+- For a deleted file that changed size between snapshots, each allocation size counts once.
+  Within each such group, each distinct logical length contributes once to apparent size.
 - A live file deleted after the pass ran is held by the snapshots from then on, and shows in
   their folders only after the next scan.
 
