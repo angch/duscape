@@ -1227,6 +1227,86 @@ the same concurrent load.
 - The earlier native Windows directory-ID check and the remaining
   snapshot accounting limits from round nine are still open.
 
+## Audit of `21ab0fe`
+
+This pass reviewed the accumulated fixes through round ten, with
+particular attention to scan and rescan handoff, snapshot workers, and
+desktop volume sampling. The findings below are open.
+
+### Medium severity
+
+1. **The desktop can label space as unscanned when the scan and volume
+   are incomparable.** The scanner withholds a comparable usage figure
+   on Unix when the walk can cross filesystems. The desktop computes
+   its free-space strip independently, using only the network guard.
+   Its total can therefore include files from other volumes. An
+   injected sample of 8,192 used bytes and an incomparable tree with
+   4,096 bytes displayed a 4,096-byte “Not seen by the scan” tile.
+   Use the scanner's comparability decision for that strip. See
+   `scanners/src/lib.rs`, `comparable_volume_used`, and
+   `viewers/shared/src/state/relayout.rs`, `free_space_tile`.
+2. **Failed launches can consume required follow-up work.**
+   `Rescans::start_idle` takes the pending recount, the catch-up refresh
+   queue, and the saved-fill flag before asking for a worker. The
+   round-nine launch handling correctly retires a failed request and
+   shows the error. The work flags and refresh paths are already gone,
+   though, so a later idle pass has nothing to retry. Keep work owed
+   until it starts or a suitable active request takes responsibility
+   for it. Test the failure and the next idle pass separately. Source
+   review. See `scanners/src/rescan.rs`, `start_idle`.
+3. **Snapshot read failures can still disappear after inventory
+   succeeds.** Inventory now distinguishes an error from an empty
+   volume. The second worker still reports `Snapshots(None)` if the
+   snapshot tree cannot be built, such as when obtaining the live
+   volume's metadata fails. The viewer silently retires that result
+   after the pending request has already been consumed. Carry a
+   read error with the request, expose it in the viewer, and keep
+   live cancellations separate from retryable errors. Source review.
+   See `scanners/src/snapshots/macos.rs`, `with_lookups` and `read`,
+   and `scanners/src/rescan.rs`, `spawn_snapshots` and `finish`.
+4. **Stale snapshot cleanup does not verify the mount it intends to
+   remove.** The macOS sweep uses the temporary directory's name and
+   the former process's absence to decide which path to pass to
+   unmounting. The cleanup path can request a forced unmount, yet
+   the sweep does not establish that the mount is a snapshot
+   created by Duscape. Verify the kind, source and ownership before
+   attempting cleanup. Source review. No native mounts or privileged
+   cleanup were exercised for this finding. See
+   `scanners/src/snapshots/macos.rs`, `sweep_left_behind` and
+   `unmounting`.
+5. **Changing the desktop scan root still performs filesystem
+   classification on the drawing thread.** The volume sample itself
+   runs on a worker after round ten. Root replacement constructs a
+   new viewer synchronously, and its constructor classifies the
+   root's filesystem. On Linux this reads the mount table and calls
+   `statfs`. A slow root can stall the window before the scan worker
+   starts. Deliver the classification with the scan or volume worker's
+   reply. Source review. Native stall duration was not measured. See
+   `viewers/shared/src/state.rs`, `Viewer::new` and `start_over`, and
+   `scanners/src/linux/filesystem.rs`, `classify`.
+
+### Low severity
+
+6. **A missing volume sample discards the last good reading and hides
+   its control.** The worker uses the same result for a query error and
+   a root with no applicable volume. In the probe, a valid sample
+   displayed the free-space control and a subsequent missing sample
+   removed it. Preserve the last good reading on a transient failure
+   and give the user a way to refresh it. Clear the reading when the
+   worker establishes that it no longer applies to the current root.
+   See `viewers/shared/src/state/relayout.rs`, `volume_sample` and
+   `free_toggle`.
+
+### Verification and limits
+
+The locked Linux GNU workspace suite passed 788 tests with six ignored.
+Formatting, strict all-target Clippy, and diff checks passed. The two
+volume findings were checked with an injected sample and a synthetic
+tree, without mounting a filesystem. Native APFS error recovery and
+cleanup, slow-root latency, and execution on Windows and Wayland remain
+unverified. The earlier Windows directory-ID check remains open
+separately.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.
