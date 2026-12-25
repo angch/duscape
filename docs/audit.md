@@ -1307,6 +1307,72 @@ cleanup, slow-root latency, and execution on Windows and Wayland remain
 unverified. The earlier Windows directory-ID check remains open
 separately.
 
+## Follow-up after `546c7f1`
+
+This round closed all six findings above.
+
+1. The desktop uses the scan worker's volume comparability result for “Not seen by
+   the scan” and the purgeable share within it. A multi-filesystem scan, an
+   unclassified outline, or a network scan can still show sampled free space.
+   The shared viewer regression checks the tile before and after a comparable
+   usage figure is available.
+2. A failed worker launch leaves the whole-tree recount, saved-scan fill, or
+   deferred folder refresh owed for a later idle pass. If one folder refresh
+   fails to launch, the remaining paths stay queued. A dispatch-failure test
+   checks that each kind of work starts on a later eligible pass.
+3. The macOS snapshot worker returns read setup errors separately from
+   cancellation. The viewer reports the error, keeps the request for the next
+   idle pass after the retry cooldown, and clears the error when the read
+   succeeds. The regression exercises that lifecycle with injected results. The CLI issue report also
+   displays read setup errors.
+4. The snapshot reader creates an exclusive private mount directory. Before
+   cleanup it checks the exact mount point, APFS type, snapshot source,
+   mounting UID, read-only flag, and the mounted root's device and inode.
+   Cleanup uses ordinary unmount. The sweep of temporary directories from
+   exited processes is gone. A busy mount, an unverifiable mount, or a
+   process exit during a read can leave a mount that needs manual cleanup.
+   Regression coverage exercises the identity checks with synthetic mount
+   records.
+5. The desktop viewer gets filesystem classification from the scan tree.
+   Creating a viewer or switching roots no longer invokes the classifier
+   from the drawing thread.
+6. The volume worker distinguishes a failed query from a successful result
+   for an ineligible path. A failed refresh keeps the previous free-space
+   sample and its toggle, reports the error, and permits a retry by toggling
+   free space back on. An ineligible result clears the sample. The regression
+   applies both results after a valid sample.
+
+The Linux GNU and musl workspace suites each passed 793 tests with six
+ignored. The workspace build, formatting, strict all-target Clippy, and
+warning-free workspace docs passed. Windows GNU and macOS arm64 passed
+strict cross-target Clippy and docs. The X11 suite passed all 31 tests
+under Xvfb, including its clipboard test. All 20 Kani proofs and 11
+Shuttle checks passed. The Linux filesystem matrix passed 86 checks. Unprivileged btrfs zstd
+scans still report the uncompressed allocation. The root compression
+checks passed. Dependency, spelling, and diff checks passed.
+
+The five-run `/usr` matrices both counted 306,290 entries and
+14,293,610,496 bytes. Warm sharded and refined means were 820.8 and
+742.1 ms before and 465.7 and 405.6 ms after. Cold means were 1.618
+and 1.398 seconds before and 1.764 and 1.911 seconds after. The VM
+also ran builds, proofs, and filesystem fixtures during the benchmarks,
+so those timings do not isolate the change.
+[Before](benchmarks/angch-noble-20261225-before-round-eleven.md)
+and [after](benchmarks/angch-noble-20261225-after-round-eleven.md).
+
+The release layout test on `/usr/bin` at 1.5× measured first passes
+of 0.59 ms at 1600 × 1000 points and 0.58 ms at 2560 × 1400.
+The median final paint of five Xvfb snapshots of `common/src` was
+2.10 ms under concurrent load.
+
+Native macOS still needs verification of the APFS mount record, owner and
+read-only flags, normal unmount on completion and cancellation, and
+read-error recovery on a real volume. Native Windows still needs volume
+sampling across a temporarily unavailable drive and the earlier directory-ID
+check. Native slow-root latency and interactive Wayland behavior
+remain unverified. The folder picker still resolves and validates the
+selected path before starting a scan.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

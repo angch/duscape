@@ -1996,8 +1996,9 @@ fn viewer_with_free(source: fn(&Path) -> Option<(u64, u64)>) -> Viewer {
         tree.add_entry(meta(size, is_dir), &root.join(path));
     }
     viewer.resize(1200.0, 800.0);
+    tree.volume_used = source(root).map(|(_, used)| u128::from(used));
     viewer.finish_scan(tree);
-    viewer.volume_sample(source(root));
+    viewer.volume_sample(Ok(source(root)));
     viewer
 }
 
@@ -2022,10 +2023,13 @@ fn no_volume(_: &Path) -> Option<(u64, u64)> {
 fn relayout_uses_a_worker_volume_sample_and_skips_hidden_updates() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn source(root: &Path) -> Option<(u64, u64)> {
+    fn source(root: &Path) -> super::VolumeSample {
         assert_eq!(std::thread::current().name(), Some("volume_sample"));
         CALLS.fetch_add(1, Ordering::Relaxed);
-        half_unscanned(root)
+        if root != Path::new(ROOT) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(half_unscanned(root))
     }
     let mut viewer = viewer_with_free(no_volume);
     viewer.set_volume_free_source(source);
@@ -2048,6 +2052,40 @@ fn relayout_uses_a_worker_volume_sample_and_skips_hidden_updates() {
     viewer.volume_sample(rx.recv_timeout(Duration::from_secs(5)).unwrap());
     assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     assert!(viewer.board.free_tile().is_some());
+}
+
+#[test]
+fn an_incomparable_scan_shows_free_space_without_an_unscanned_tile() {
+    let mut viewer = viewer_with_free(no_volume);
+    let sample = half_unscanned(Path::new(ROOT));
+    viewer.volume_sample(Ok(sample));
+    assert!(viewer.board.free_tile().is_some());
+    assert!(viewer.board.unscanned_tile().is_none());
+    viewer.tree.volume_used = Some(2900);
+    viewer.refresh_steady();
+    assert!(viewer.board.unscanned_tile().is_some());
+}
+
+#[test]
+fn a_failed_volume_refresh_preserves_the_tile_and_its_control() {
+    let mut viewer = viewer_with_free(half_unscanned);
+    viewer.volume_pending = true;
+    viewer.volume_sample(Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert!(!viewer.volume_pending);
+    assert!(viewer.free_toggle().is_some());
+    assert!(viewer.board.free_tile().is_some());
+
+    let (send, receive) = mpsc::channel();
+    viewer.set_volume_free_source(|_| Ok(None));
+    viewer.volume_reporter(move |sample| send.send(sample).unwrap());
+    viewer.volume_pending = true;
+    viewer.toggle_free_space();
+    viewer.toggle_free_space();
+    viewer.volume_sample(Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert!(viewer.board.free_tile().is_some());
+    viewer.volume_sample(receive.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(viewer.free_toggle().is_none());
+    assert!(viewer.board.free_tile().is_none());
 }
 
 /// The used space the scan has not found is a tile of its own before the free space, which
@@ -2379,12 +2417,13 @@ fn a_panic_while_deleting_is_a_failure_not_a_stuck_window() {
 fn a_network_share_shows_no_unscanned_strip() {
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
-    viewer.set_network_root(true);
     let mut tree = FileTree::new(Folder::new(root), root);
+    tree.volume_used = Some(2900);
+    tree.on_network = true;
     tree.add_entry(meta(1450, false), &root.join("film.mkv"));
     viewer.resize(1200.0, 800.0);
     viewer.finish_scan(tree);
-    viewer.volume_sample(half_unscanned(root));
+    viewer.volume_sample(Ok(half_unscanned(root)));
     assert!(
         viewer.board.free_tile().is_some(),
         "the server's free space"
@@ -2393,6 +2432,18 @@ fn a_network_share_shows_no_unscanned_strip() {
         viewer.board.unscanned_tile().is_none(),
         "no strip of other shares"
     );
+
+    let next_root = root.join("new-root");
+    viewer.start_over(&next_root);
+    viewer.volume_sample(Ok(half_unscanned(root)));
+    assert!(viewer.board.free_tile().is_some());
+    assert!(viewer.board.unscanned_tile().is_none());
+
+    let mut tree = FileTree::new(Folder::new(&next_root), &next_root);
+    tree.volume_used = Some(2900);
+    tree.add_entry(meta(1450, false), &next_root.join("film.mkv"));
+    viewer.finish_scan(tree);
+    assert!(viewer.board.unscanned_tile().is_some());
 }
 
 /// One entry is one entry: the status says so in the singular.

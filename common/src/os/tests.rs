@@ -38,6 +38,8 @@ fn volume_used_is_reported_for_a_volume_root_only() {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let dir = dir.canonicalize().expect("canonicalize temp dir");
     let inside = crate::os::volume_used(&dir);
+    let sample_inside = crate::os::volume_sample(&dir).expect("query an existing folder");
+    let sample_missing = crate::os::volume_sample(&dir.join("missing"));
 
     // The mount the folder is on: up from it while the device stays the same — `/tmp` itself
     // where that is a tmpfs, the root filesystem where it is not.
@@ -52,6 +54,8 @@ fn volume_used_is_reported_for_a_volume_root_only() {
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(inside, None, "a folder is not a volume");
+    assert_eq!(sample_inside, None);
+    assert!(sample_missing.is_err());
     assert!(
         used.is_some(),
         "{} is where its volume is mounted",

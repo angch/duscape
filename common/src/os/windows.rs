@@ -259,7 +259,7 @@ fn query_file_info(path: &::std::path::Path) -> Option<BY_HANDLE_FILE_INFORMATIO
 /// This is the figure Explorer and WizTree report as used. It counts what no directory walk can
 /// see: NTFS's own metadata files, shadow copies, and folders the scan was refused.
 pub fn volume_used(path: &::std::path::Path) -> Option<u64> {
-    volume_space(path).map(|(total, free)| total.saturating_sub(free))
+    volume_sample(path).ok().flatten().map(|(_, used)| used)
 }
 
 /// Whether `path` is on another machine: a share by its path (`\\server\share`, verbatim or
@@ -290,19 +290,18 @@ pub fn is_network(path: &::std::path::Path) -> bool {
 /// Bytes free on the volume whose root is `path`, or `None` when `path` is not a volume root:
 /// what a view of the whole volume shows beside what is used.
 pub fn volume_free(path: &::std::path::Path) -> Option<u64> {
-    volume_space(path).map(|(_, free)| free)
+    volume_sample(path).ok().flatten().map(|(free, _)| free)
 }
 
-/// The volume whose root is `path`: its bytes in all and its bytes free, or `None` when `path`
-/// is not a volume root.
-fn volume_space(path: &::std::path::Path) -> Option<(u64, u64)> {
-    let root = volume_root(path)?;
+/// Free and used bytes for a volume root, with I/O failures separate from subfolders.
+pub fn volume_sample(path: &::std::path::Path) -> ::std::io::Result<Option<(u64, u64)>> {
+    let root = volume_root_result(path)?;
     let root_path = ::std::path::PathBuf::from(until_nul(&root));
-    let same = |a: &::std::path::Path| a.canonicalize().ok();
-    if same(&root_path)? != same(path)? {
-        return None;
+    if root_path.canonicalize()? != path.canonicalize()? {
+        return Ok(None);
     }
-    free_and_total(&root).map(|(free, total)| (total, free))
+    let (free, total) = free_and_total_result(&root)?;
+    Ok((total > 0).then_some((free, total.saturating_sub(free))))
 }
 
 /// `text` as the wide calls take it: UTF-16, NUL-terminated.
@@ -320,19 +319,35 @@ pub(crate) fn until_nul(wide: &[u16]) -> ::std::ffi::OsString {
 
 /// The root of the volume holding `path` (`C:\`, or a mounted folder), NUL-terminated.
 pub(crate) fn volume_root(path: &::std::path::Path) -> Option<Vec<u16>> {
+    volume_root_result(path).ok()
+}
+
+fn volume_root_result(path: &::std::path::Path) -> ::std::io::Result<Vec<u16>> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let wide = wide(path);
     let mut root = vec![0u16; 1024];
     // SAFETY: `wide` is NUL-terminated and `root` is as long as the length passed.
     let found = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
-    let end = root.iter().position(|&c| c == 0)?;
+    if found == 0 {
+        return Err(::std::io::Error::last_os_error());
+    }
+    let end = root
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or(::std::io::ErrorKind::InvalidData)?;
     root.truncate(end + 1);
-    (found != 0).then_some(root)
+    Ok(root)
 }
 
 /// Free bytes and bytes in all at `root`, NUL-terminated: a drive's root, a mounted folder or
 /// a share. `None` for a drive with nothing in it.
 pub(crate) fn free_and_total(root: &[u16]) -> Option<(u64, u64)> {
+    free_and_total_result(root)
+        .ok()
+        .filter(|&(_, total)| total > 0)
+}
+
+fn free_and_total_result(root: &[u16]) -> ::std::io::Result<(u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     debug_assert_eq!(root.last(), Some(&0));
     let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
@@ -345,7 +360,10 @@ pub(crate) fn free_and_total(root: &[u16]) -> Option<(u64, u64)> {
             &raw mut free,
         )
     };
-    (sized != 0 && total > 0).then_some((free, total))
+    if sized == 0 {
+        return Err(::std::io::Error::last_os_error());
+    }
+    Ok((free, total))
 }
 
 /// Turn on `SeBackupPrivilege`, if this process holds it, and report whether it did.

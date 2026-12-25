@@ -146,19 +146,39 @@ pub fn full_disk_access() -> bool {
 /// where it was written, so both are tried and both errors kept.
 fn mount(volume: &Path, name: &OsStr) -> Result<Mounted, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    use ::std::os::unix::fs::DirBuilderExt as _;
+
     let device = Mount::at(volume)
+        .filter(|mount| mount.kind == "apfs" && mount.on == volume)
         .map(|mount| PathBuf::from(mount.from))
-        .filter(|from| from.starts_with("/dev/"));
-    let place = ::std::env::temp_dir().join(format!(
-        "duscape-snapshot-{}-{}",
-        ::std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    ::std::fs::create_dir_all(&place).map_err(|error| format!("{}: {error}", place.display()))?;
+        .filter(|from| from.starts_with("/dev/"))
+        .ok_or_else(|| "Could not identify the snapshot's APFS volume".to_owned())?;
+    // Use the system's sticky directory and create an exclusive private target.
+    // Never reuse a path that might have been left by an earlier process.
+    let temp = Path::new("/private/tmp");
+    let meta = temp.symlink_metadata().map_err(|error| error.to_string())?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o1000 == 0 {
+        return Err("Could not verify the system temporary directory".to_owned());
+    }
+    let place = loop {
+        let place = temp.join(format!(
+            "duscape-snapshot-{}-{}",
+            ::std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match ::std::fs::DirBuilder::new().mode(0o700).create(&place) {
+            Ok(()) => break place,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{}: {error}", place.display())),
+        }
+    };
+    let mut source = name.to_os_string();
+    source.push("@");
+    source.push(&device);
     let mut errors = Vec::new();
-    for special in device.iter().map(PathBuf::as_path).chain([volume]) {
+    for special in [device.as_path(), volume] {
         match mount_at(name, special, &place) {
-            Ok(()) => return Ok(unmounting(place)),
+            Ok(()) => return unmounting(place, source),
             Err(why) => errors.push(why),
         }
     }
@@ -172,37 +192,6 @@ fn mount(volume: &Path, name: &OsStr) -> Result<Mounted, String> {
         );
     }
     Err(why)
-}
-
-/// The folders snapshots are mounted in, `<temp>/duscape-snapshot-<pid>-<n>`: the pid.
-fn mount_owner(name: &OsStr) -> Option<i32> {
-    name.to_str()?
-        .strip_prefix("duscape-snapshot-")?
-        .split('-')
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// Unmount and remove what a pass left behind in a process since gone: quitting does not
-/// wait for the pass (the viewers let their threads go), so a quit while it reads leaves its
-/// snapshot mounted, out of the Finder's sight, until the machine restarts.
-fn sweep_left_behind() {
-    let temp = ::std::env::temp_dir();
-    let Ok(entries) = ::std::fs::read_dir(&temp) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = mount_owner(&entry.file_name()) else {
-            continue;
-        };
-        // SAFETY: signal 0 sends nothing; it asks whether the process is there.
-        let gone = unsafe { libc::kill(pid, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if gone {
-            drop(unmounting(entry.path()));
-        }
-    }
 }
 
 /// `mount_apfs -o nobrowse -s name special place`, and its error if it fails.
@@ -225,38 +214,55 @@ fn mount_at(name: &OsStr, special: &Path, place: &Path) -> Result<(), String> {
     ))
 }
 
-/// The snapshot mounted at `place`, unmounted (forced if it must be) and its folder removed
-/// when dropped.
-fn unmounting(place: PathBuf) -> Mounted {
-    Mounted::new(place.clone(), move || {
-        let unmount = |force: bool| {
-            let mut command = Command::new("/sbin/umount");
-            if force {
-                command.arg("-f");
-            }
-            command
+/// Retain the identity of the mount created by this process. A previous
+/// process's temporary directory name is insufficient evidence of ownership.
+fn unmounting(place: PathBuf, source: OsString) -> Result<Mounted, String> {
+    let identity = |path: &Path, source: &OsStr| {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let mount = Mount::at(path)?;
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let owner = unsafe { libc::geteuid() };
+        let observed = super::SnapshotMount {
+            kind: &mount.kind,
+            source: &mount.from,
+            path: &mount.on,
+            owner: mount.owner,
+            read_only: mount.read_only,
+        };
+        observed
+            .matches(path, source, owner)
+            .then_some((meta.dev(), meta.ino()))
+    };
+    let expected = identity(&place, &source).ok_or_else(|| {
+        format!(
+            "Could not verify the mounted snapshot at {}",
+            place.display()
+        )
+    })?;
+    Ok(Mounted::new(place.clone(), move || {
+        if identity(&place, &source) == Some(expected)
+            && Command::new("/sbin/umount")
                 .arg(&place)
                 .output()
                 .is_ok_and(|output| output.status.success())
-        };
-        // Not mounted (a sweep's folder whose mount went with a restart) fails both, and the
-        // folder goes all the same: `remove_dir` takes an empty folder, never a mount in use.
-        if !unmount(false) {
-            unmount(true);
+        {
+            let _ = ::std::fs::remove_dir(&place);
         }
-        let _ = ::std::fs::remove_dir(&place);
-    })
+    }))
 }
 
 /// The live volume `volume` asked as the pass asks it, for `run`: folders listed as the walk
 /// lists them, and by id through volfs. Return historical physical ranges for
-/// the tree builder to account for. `None` if the volume cannot be read.
+/// the tree builder to account for.
 pub fn with_lookups<R>(
     volume: &Path,
     options: ScanOptions,
     run: impl FnOnce(&Lookups<'_>) -> R,
-) -> Option<R> {
-    let device = ::std::fs::metadata(volume).ok()?.dev();
+) -> io::Result<R> {
+    let device = ::std::fs::metadata(volume)?.dev();
     let by_id = |id: u64| PathBuf::from(format!("/.vol/{device}/{id}"));
     let list = |path: &Path| crate::macos::list_one(path, 0, None, options.snapshots);
     let live_folder = |id: u64| {
@@ -270,7 +276,7 @@ pub fn with_lookups<R>(
         ::std::fs::symlink_metadata(volume.join(relative)).is_ok_and(|meta| meta.ino() == id)
     };
     let written_over = |path: &Path, id: u64| written_over(path, &by_id(id));
-    Some(run(&Lookups {
+    Ok(run(&Lookups {
         list: &list,
         live_folder: &live_folder,
         live: &live,
@@ -326,9 +332,8 @@ fn scopes_of(
     volume: &Path,
     names: &[OsString],
     keep_going: &(dyn Fn() -> bool + Sync),
-) -> Vec<(OsString, Scope)> {
-    let listed: HashMap<OsString, Listed> = list_with_times(volume)
-        .unwrap_or_default()
+) -> io::Result<Vec<(OsString, Scope)>> {
+    let listed: HashMap<OsString, Listed> = list_with_times(volume)?
         .into_iter()
         .map(|listed| (listed.name.clone(), listed))
         .collect();
@@ -340,7 +345,7 @@ fn scopes_of(
         .map(|listed| (listed.name.clone(), listed.made))
         .collect();
     let scopes = scopes_by_log(volume, names, &made, keep_going);
-    scopes
+    Ok(scopes
         .into_iter()
         .map(|(name, scope)| {
             let scope = if dataless(&name) {
@@ -350,7 +355,7 @@ fn scopes_of(
             };
             (name, scope)
         })
-        .collect()
+        .collect())
 }
 
 /// Each of `names` with what the change log says to read of it, for those `made` when.
@@ -410,9 +415,8 @@ pub fn read(
     names: &[OsString],
     options: ScanOptions,
     keep_going: &(dyn Fn() -> bool + Sync),
-) -> Option<(FileTree, Vec<Reading>)> {
-    sweep_left_behind();
-    let snapshots = scopes_of(volume, names, keep_going);
+) -> io::Result<Option<(FileTree, Vec<Reading>)>> {
+    let snapshots = scopes_of(volume, names, keep_going)?;
     with_lookups(volume, options, |lookups| {
         let pass = Pass {
             live_root: volume,
@@ -422,20 +426,4 @@ pub fn read(
         };
         build(scan_root, &snapshots, &|name| mount(volume, name), &pass)
     })
-    .flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use ::std::ffi::OsStr;
-
-    #[test]
-    fn a_mount_folder_names_its_process() {
-        assert_eq!(
-            super::mount_owner(OsStr::new("duscape-snapshot-4242-0")),
-            Some(4242)
-        );
-        assert_eq!(super::mount_owner(OsStr::new("duscape-snapshot-x-0")), None);
-        assert_eq!(super::mount_owner(OsStr::new("duscape_scan_test")), None);
-    }
 }

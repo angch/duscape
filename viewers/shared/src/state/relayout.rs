@@ -225,12 +225,11 @@ impl Viewer {
     }
 
     /// The free space's tile for the board, if one is to be shown now: the root of a volume,
-    /// the toggle on, and some space free. Its share is free over the volume's size, which the
-    /// volume knows before the scan starts, so the tile has its place and its area from the
-    /// first frame on; the used space the scan has not found yet is the unscanned share beside
-    /// it, which the entries grow into as the scan goes. Where the scan finds more than the
-    /// volume says is used (shared or compressed blocks counted in full), the entries have the
-    /// used share and there is none unscanned.
+    /// the toggle on, and a volume sample with some space free. Its share is free over the
+    /// volume's size. Once the scan supplies a comparable usage figure, the gap between the
+    /// tree's disk usage and the sampled used bytes is shown beside the free space. If the
+    /// tree accounts for at least as many bytes as the volume reports, the entries fill the
+    /// used share.
     pub(super) fn free_space_tile(&self) -> Option<FreeSpace> {
         if !self.free_space || !self.tree.current_folder_names.is_empty() {
             return None;
@@ -240,10 +239,12 @@ impl Viewer {
         // On disk whatever is shown: the volume counts blocks, and lengths set against them
         // would call a folder of sparse files mostly unscanned, or a compressed one overfull.
         let found = self.tree.get_current_folder().sizes.get(SizeKind::Disk);
-        let unscanned = if self.network_root {
-            0
-        } else {
+        // The scan worker establishes comparability. With no finished
+        // reading, a walk may still include other filesystems.
+        let unscanned = if self.tree.volume_used.is_some() && !self.tree.on_network {
             used.saturating_sub(u64::try_from(found).unwrap_or(u64::MAX))
+        } else {
+            0
         };
         Some(FreeSpace {
             bytes,
@@ -267,7 +268,7 @@ impl Viewer {
     }
 
     /// Replace the volume sampler used on the worker, for example in a test.
-    pub fn set_volume_free_source(&mut self, source: fn(&Path) -> Option<(u64, u64)>) {
+    pub fn set_volume_free_source(&mut self, source: fn(&Path) -> super::VolumeSample) {
         self.volume_free = source;
         self.volume_dirty = true;
     }
@@ -309,8 +310,16 @@ impl Viewer {
 
     /// Apply an answer for the current scan generation. Only a visible volume
     /// tile needs relayout, and an ordinary relayout reuses the sample.
-    pub fn volume_sample(&mut self, sample: Option<(u64, u64)>) {
+    pub fn volume_sample(&mut self, sample: super::VolumeSample) {
         self.volume_pending = false;
+        let sample = match sample {
+            Ok(sample) => sample,
+            Err(error) => {
+                self.say(format!("Could not sample the volume: {error}"));
+                self.request_volume_sample();
+                return;
+            }
+        };
         self.volume_checked = true;
         let changed = self.free_bytes != sample;
         self.free_bytes = sample;
@@ -319,12 +328,6 @@ impl Viewer {
         } else {
             self.request_volume_sample();
         }
-    }
-
-    /// Whether the scan root is to be taken for another machine's, in place of asking: for
-    /// tests, whose roots are local.
-    pub fn set_network_root(&mut self, network: bool) {
-        self.network_root = network;
     }
 
     pub fn toggle_sidebar(&mut self) {

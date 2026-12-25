@@ -81,7 +81,7 @@ pub enum Report {
     /// A rescan's id and its outcome.
     Rescanned(u64, Outcome),
     /// Cached free and used bytes for this scan root, if it is a volume.
-    Volume(Option<(u64, u64)>),
+    Volume(crate::state::VolumeSample),
 }
 
 /// The folder a scan would start on: `path` resolved, or, where it is no folder, how to show it
@@ -237,7 +237,11 @@ mod tests {
         assert!(viewer.showing_apparent() && viewer.tree_view && !viewer.sidebar);
         assert_eq!(viewer.layout, layout);
         assert!(viewer.current(1, Report::Batch(Vec::new())).is_none());
-        assert!(viewer.current(1, Report::Volume(Some((1, 2)))).is_none());
+        assert!(
+            viewer
+                .current(1, Report::Volume(Ok(Some((1, 2)))))
+                .is_none()
+        );
         for outcome in [
             Outcome::Snapshots(Some(Box::new(libduscape::FileTree::new(
                 libduscape::Folder::new(&dir),

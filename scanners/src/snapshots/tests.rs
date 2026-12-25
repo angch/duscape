@@ -9,6 +9,55 @@ use ::std::time::{Duration, SystemTime};
 use super::{Listed, Mounted, parse_listing};
 
 #[test]
+fn cleanup_requires_the_exact_read_only_apfs_snapshot_and_owner() {
+    use super::SnapshotMount;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    let path = Path::new("/private/tmp/private-snapshot");
+    let source = OsStr::new("snapshot@/dev/disk3s5");
+    let mount = || SnapshotMount {
+        kind: "apfs".as_ref(),
+        source,
+        path,
+        owner: 0,
+        read_only: true,
+    };
+    assert!(mount().matches(path, source, 0));
+    assert!(
+        !SnapshotMount {
+            read_only: false,
+            ..mount()
+        }
+        .matches(path, source, 0)
+    );
+    assert!(
+        !SnapshotMount {
+            kind: "hfs".as_ref(),
+            ..mount()
+        }
+        .matches(path, source, 0)
+    );
+    assert!(
+        !SnapshotMount {
+            owner: 501,
+            ..mount()
+        }
+        .matches(path, source, 0)
+    );
+    assert!(!mount().matches(Path::new("/private/tmp"), source, 0));
+    assert!(!mount().matches(path, "other@/dev/disk3s5".as_ref(), 0));
+    let device: &OsStr = "/dev/disk3s5".as_ref();
+    assert!(
+        !SnapshotMount {
+            source: device,
+            ..mount()
+        }
+        .matches(path, device, 0)
+    );
+}
+
+#[test]
 fn mounted_is_undone_when_dropped() {
     let undone = ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(false));
     let flag = ::std::sync::Arc::clone(&undone);

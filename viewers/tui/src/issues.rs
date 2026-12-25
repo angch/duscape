@@ -81,9 +81,16 @@ fn snapshots(path: &Path, options: ScanOptions) {
         return;
     }
     let start = Instant::now();
-    let Some((tree, readings)) = snapshots::read(path, &volume, &names, options, &|| true) else {
-        println!("  not read: the volume could not be asked");
-        return;
+    let (tree, readings) = match snapshots::read(path, &volume, &names, options, &|| true) {
+        Ok(Some(read)) => read,
+        Ok(None) => return,
+        Err(error) => {
+            println!(
+                "  could not read snapshots: {}",
+                printable(&error.to_string())
+            );
+            return;
+        }
     };
     for reading in &readings {
         println!("  {}", printable(&reading.describe()));

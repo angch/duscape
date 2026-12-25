@@ -34,9 +34,11 @@ pub enum Outcome {
     /// still to come (`None` once it has finished; the pass reports under one id until then).
     Filled(Vec<(PathBuf, DirEntries)>, Option<usize>),
     /// The volume's local snapshots read: their folder ([`libduscape::snapshots::FOLDER`]), each
-    /// snapshot's holding what it keeps that the live volume does not; `None` when the volume
-    /// could not be read, and the folders stay as they were.
+    /// snapshot's holding what it keeps that the live volume does not. A canceled read
+    /// leaves the folders as they were.
     Snapshots(Option<Box<FileTree>>),
+    /// A snapshot pass failed after discovering the volume. Retain its request for retry.
+    SnapshotReadFailed(SnapshotInventory, std::io::Error),
     /// The worker discovered the volume and current snapshot names.
     SnapshotInventory(std::io::Result<Option<SnapshotInventory>>),
     /// Archives read by the archive pass, a gathering at a time: each one's path from the root,
@@ -380,13 +382,14 @@ impl Rescanner {
             let read = crate::snapshots::read(&root, &volume, &names, options, &keep_going);
             // Reported unread too, or the pass would stay under way for good.
             if keep_going() {
-                done(
-                    id,
-                    Outcome::Snapshots(read.map(|(mut tree, _)| {
+                let outcome = match read {
+                    Ok(tree) => Outcome::Snapshots(tree.map(|(mut tree, _)| {
                         tree.prepare_graft();
                         Box::new(tree)
                     })),
-                );
+                    Err(error) => Outcome::SnapshotReadFailed((volume, names), error),
+                };
+                done(id, outcome);
             }
         })
     }
@@ -479,6 +482,14 @@ pub struct Finished {
     pub old: Option<Folder>,
 }
 
+#[derive(PartialEq, Eq)]
+enum Start {
+    Started,
+    Covered,
+    Skipped,
+    Failed,
+}
+
 impl Rescans {
     /// Start rescanning the folder at `relative` from the root of `tree`, with `rescanner`,
     /// unless one under way already covers it. Returns whether one was started.
@@ -488,9 +499,18 @@ impl Rescans {
         tree: &FileTree,
         relative: Vec<OsString>,
     ) -> bool {
+        self.start_walk(rescanner, tree, relative) == Start::Started
+    }
+
+    fn start_walk(
+        &mut self,
+        rescanner: &Rescanner,
+        tree: &FileTree,
+        relative: Vec<OsString>,
+    ) -> Start {
         // The snapshots' folder is not on disk: a rescan would find it gone and take it away.
         if tree.is_snapshot_path(&relative) {
-            return false;
+            return Start::Skipped;
         }
         // An archive is a file on disk, and what is in one no path at all: the folder holding
         // the archive is what a walk can read again.
@@ -511,10 +531,17 @@ impl Rescans {
             {
                 self.after_catch_up.push(relative);
             }
-            return false;
+            return Start::Covered;
         }
         if !relative.is_empty() && tree.needs_recount(&relative) {
             relative.clear();
+        }
+        if relative.is_empty()
+            && self.under_way.iter().any(|rescan| {
+                matches!(rescan.kind, Kind::Walk | Kind::CatchUp) && rescan.relative.is_empty()
+            })
+        {
+            return Start::Covered;
         }
         let (id, cancel) = self.begin(Kind::Walk, relative.clone());
         let path = relative
@@ -538,7 +565,7 @@ impl Rescans {
             },
         );
         if !self.register_launch(id, "rescan", launched) {
-            return false;
+            return Start::Failed;
         }
         self.under_way.retain(|rescan| {
             let covered = rescan.id != id
@@ -549,7 +576,7 @@ impl Rescans {
             }
             !covered
         });
-        true
+        Start::Started
     }
 
     fn check_launch(&mut self, action: &'static str, launched: std::io::Result<()>) -> bool {
@@ -655,17 +682,25 @@ impl Rescans {
     /// coming back as [`Outcome::Filled`]. Nothing to fill, or a fill under way already, and
     /// none is started. Whether one was.
     pub fn start_fill(&mut self, rescanner: &Rescanner, tree: &FileTree, focus: Focus) -> bool {
+        self.start_fill_work(rescanner, tree, focus) == Start::Started
+    }
+
+    fn start_fill_work(&mut self, rescanner: &Rescanner, tree: &FileTree, focus: Focus) -> Start {
         if self.is_under_way(Kind::Fill) {
-            return false;
+            return Start::Covered;
         }
         let folders = tree.unfilled_folders();
         if folders.is_empty() {
-            return false;
+            return Start::Skipped;
         }
         let (id, cancel) = self.begin(Kind::Fill, Vec::new());
         let launched =
             rescanner.spawn_fill(id, tree.path_in_filesystem.clone(), folders, focus, cancel);
-        self.register_launch(id, "saved scan fill", launched)
+        if self.register_launch(id, "saved scan fill", launched) {
+            Start::Started
+        } else {
+            Start::Failed
+        }
     }
 
     /// A long fill need not wait for its last batch to refresh a replacement
@@ -678,28 +713,50 @@ impl Rescans {
             || self.recount_owed
     }
 
+    fn replacing_tree(&self) -> bool {
+        self.under_way.iter().any(|rescan| {
+            rescan.relative.is_empty() && matches!(rescan.kind, Kind::Walk | Kind::CatchUp)
+        })
+    }
+
     /// Whatever is owed once nothing else reads the disk, the last of the passes: the fill, if
     /// the tree came from a saved scan, followed by snapshot inventory and reading.
     /// Workers return any rows to publish under the request ID. Each viewer calls
     /// this when a tree or a batch lands so deferred work can start.
     pub fn start_idle(&mut self, rescanner: &Rescanner, tree: &mut FileTree, focus: Focus) {
-        if ::std::mem::take(&mut self.recount_owed) {
-            self.start(rescanner, tree, Vec::new());
+        if self.replacing_tree() {
             return;
         }
-        let replacing = self
-            .under_way
-            .iter()
-            .any(|rescan| rescan.relative.is_empty() && rescan.kind != Kind::Fill);
-        if replacing || tree.from_saved_scan {
+        if self.recount_owed {
+            if self.start_walk(rescanner, tree, Vec::new()) == Start::Started {
+                self.recount_owed = false;
+            }
             return;
         }
-        for relative in ::std::mem::take(&mut self.after_catch_up) {
-            self.start(rescanner, tree, relative);
+        if tree.from_saved_scan {
+            return;
+        }
+        let mut refreshes = ::std::mem::take(&mut self.after_catch_up).into_iter();
+        while let Some(relative) = refreshes.next() {
+            if self.start_walk(rescanner, tree, relative.clone()) == Start::Failed {
+                self.after_catch_up.push(relative);
+                self.after_catch_up.extend(refreshes);
+                return;
+            }
+        }
+        if self.replacing_tree() {
+            return;
         }
         self.start_archives(rescanner, tree);
-        if ::std::mem::take(&mut self.fill_owed) && self.start_fill(rescanner, tree, focus) {
-            return;
+        if self.fill_owed {
+            match self.start_fill_work(rescanner, tree, focus) {
+                Start::Failed => return,
+                Start::Skipped => self.fill_owed = false,
+                Start::Started | Start::Covered => {
+                    self.fill_owed = false;
+                    return;
+                }
+            }
         }
         if cfg!(target_os = "macos") {
             self.start_snapshot_work(rescanner, tree);
@@ -719,6 +776,13 @@ impl Rescans {
         {
             return;
         }
+        if self
+            .snapshot_error
+            .as_ref()
+            .is_some_and(|(retry, _)| Instant::now() < *retry)
+        {
+            return;
+        }
         let folder = || vec![OsString::from(libduscape::snapshots::FOLDER)];
         if let Some((volume, names)) = self.snapshot_pending.clone() {
             let (id, cancel) = self.begin(Kind::Snapshots, folder());
@@ -732,13 +796,7 @@ impl Rescans {
             if self.register_launch(id, "snapshot scan", launched) {
                 self.snapshot_pending = None;
             }
-        } else if !self.snapshot_checked
-            && tree.snapshots.is_none()
-            && self
-                .snapshot_error
-                .as_ref()
-                .is_none_or(|(retry, _)| Instant::now() >= *retry)
-        {
+        } else if !self.snapshot_checked && tree.snapshots.is_none() {
             let (id, cancel) = self.begin(Kind::Snapshots, folder());
             let launched =
                 rescanner.spawn_snapshot_inventory(id, tree.path_in_filesystem.clone(), cancel);
@@ -794,13 +852,34 @@ impl Rescans {
                 self.recount_owed = true;
                 return false;
             }
-            return self.start(rescanner, tree, vec![]);
+            return self.start_followup(rescanner, tree, Vec::new());
         }
-        let restarted = !restart.is_empty();
+        let mut restarted = false;
         for relative in restart {
-            self.start(rescanner, tree, relative);
+            restarted |= self.start_followup(rescanner, tree, relative);
         }
         restarted
+    }
+
+    /// Schedule a required refresh. A failed launch leaves it due for a later idle check.
+    pub fn start_followup(
+        &mut self,
+        rescanner: &Rescanner,
+        tree: &FileTree,
+        relative: Vec<OsString>,
+    ) -> bool {
+        match self.start_walk(rescanner, tree, relative.clone()) {
+            Start::Started => true,
+            Start::Failed => {
+                if relative.is_empty() {
+                    self.recount_owed = true;
+                } else if !self.after_catch_up.contains(&relative) {
+                    self.after_catch_up.push(relative);
+                }
+                false
+            }
+            Start::Covered | Start::Skipped => false,
+        }
     }
 
     /// Rescan `files`, folders a delete removed only part of: the tree's copies are no longer
@@ -814,7 +893,7 @@ impl Rescans {
     ) {
         self.restart_under(rescanner, tree, files);
         for file in files {
-            self.start(rescanner, tree, file.path_to_file.clone());
+            self.start_followup(rescanner, tree, file.path_to_file.clone());
         }
     }
 
@@ -929,6 +1008,7 @@ impl Rescans {
     pub fn cancel_all(&mut self) {
         self.stop_archives();
         self.recount_owed = false;
+        self.fill_owed = false;
         self.launch_error = None;
         self.snapshot_checked = false;
         self.snapshot_pending = None;
@@ -1040,9 +1120,6 @@ impl Rescans {
             Outcome::NotWalked => {}
             Outcome::Recount => self.recount_owed = true,
             Outcome::Scanned(rescanned, duration, small) => {
-                if rescan.kind == Kind::CatchUp {
-                    self.fill_owed = true;
-                }
                 if rescan.relative.is_empty() {
                     // The archives noted were the old tree's; the new one has its own.
                     self.stop_archives();
@@ -1060,6 +1137,7 @@ impl Rescans {
                 if rescan.relative.is_empty() {
                     libduscape::model::drop_later(tree.replace_whole(*rescanned));
                     self.deleted.clear();
+                    self.fill_owed = rescan.kind == Kind::CatchUp;
                     self.snapshot_checked = false;
                     self.snapshot_pending = None;
                     self.snapshot_error = None;
@@ -1082,8 +1160,13 @@ impl Rescans {
             Outcome::SnapshotInventory(inventory) => {
                 finished.changed = self.finish_snapshot_inventory(inventory, tree);
             }
+            Outcome::SnapshotReadFailed(request, error) => {
+                self.snapshot_pending = Some(request);
+                self.retry_snapshot("read", &error);
+            }
             Outcome::Snapshots(None) => {}
             Outcome::Snapshots(Some(mut read)) => {
+                self.snapshot_error = None;
                 // The snapshot folder is a synthetic graft. Carry over both
                 // mount failures and any individual entry failures.
                 tree.failed_to_read += read.failed_to_read;
@@ -1106,6 +1189,14 @@ impl Rescans {
 }
 
 impl Rescans {
+    fn retry_snapshot(&mut self, operation: &str, error: &std::io::Error) {
+        // Completion immediately triggers another idle check.
+        self.snapshot_error = Some((
+            Instant::now() + Duration::from_secs(2),
+            format!("Could not {operation} snapshots: {error}"),
+        ));
+    }
+
     fn finish_snapshot_inventory(
         &mut self,
         inventory: std::io::Result<Option<SnapshotInventory>>,
@@ -1115,11 +1206,7 @@ impl Rescans {
             Ok(inventory) => inventory,
             Err(error) => {
                 self.snapshot_checked = false;
-                // The viewer immediately calls start_idle on receipt.
-                self.snapshot_error = Some((
-                    Instant::now() + Duration::from_secs(2),
-                    format!("Could not list snapshots: {error}"),
-                ));
+                self.retry_snapshot("list", &error);
                 return false;
             }
         };
@@ -2482,6 +2569,103 @@ mod landing_tests {
         scans.finish(id, outcome, &mut tree).unwrap();
         assert!(scans.snapshot_checked && scans.snapshot_error().is_none());
         assert_eq!(tree.snapshots.unwrap().count, 0);
+    }
+
+    #[test]
+    fn snapshot_read_failure_retains_its_request_for_retry() {
+        let mut fixture = fixture("snapshot-read-retry");
+        let mut tree = fixture.tree();
+        assert!(tree.note_snapshots(&["past".into()], false));
+        let folder = vec![libduscape::snapshots::FOLDER.into()];
+        let mut scans = Rescans::default();
+        let (id, _) = scans.begin(Kind::Snapshots, folder.clone());
+        let inventory = (fixture.root.clone(), vec!["past".into()]);
+        let outcome = Outcome::SnapshotReadFailed(
+            inventory.clone(),
+            std::io::Error::other("test volume failure"),
+        );
+        assert!(!scans.finish(id, outcome, &mut tree).unwrap().changed);
+        assert!(
+            scans
+                .snapshot_error()
+                .unwrap()
+                .contains("test volume failure")
+        );
+        assert_eq!(scans.snapshot_pending.as_ref(), Some(&inventory));
+        assert!(!tree.snapshots.unwrap().read);
+        scans.start_snapshot_work(&fixture.rescanner, &tree);
+        assert!(scans.is_empty(), "a failed read is not retried immediately");
+        scans.snapshot_error.as_mut().unwrap().0 = Instant::now();
+        fixture.rescanner.fail_launch = true;
+        scans.start_snapshot_work(&fixture.rescanner, &tree);
+        assert_eq!(scans.snapshot_pending.as_ref(), Some(&inventory));
+        assert!(scans.launch_error().unwrap().contains("snapshot scan"));
+        // Deliver a successful retry without mounting anything on the host.
+        scans.snapshot_pending = None;
+        let (id, _) = scans.begin(Kind::Snapshots, folder);
+        let container = fixture.root.join(libduscape::snapshots::FOLDER);
+        let read = FileTree::new(Folder::new(&container), container);
+        assert!(
+            scans
+                .finish(id, Outcome::Snapshots(Some(Box::new(read))), &mut tree)
+                .unwrap()
+                .changed
+        );
+        assert!(scans.snapshot_error().is_none());
+        assert!(tree.snapshots.unwrap().read);
+    }
+
+    #[test]
+    fn idle_followups_survive_failed_launches() {
+        for work in ["recount", "refresh", "fill"] {
+            let mut fixture = fixture_with_options(
+                &format!("idle-retry-{work}"),
+                ScanOptions {
+                    max_depth: Some(4),
+                    ..ScanOptions::default()
+                },
+            );
+            let mut tree = fixture.tree();
+            let mut scans = Rescans::default();
+            let folder = vec!["folder".into()];
+            match work {
+                "recount" => scans.recount_owed = true,
+                "refresh" => scans.after_catch_up.push(folder.clone()),
+                _ => {
+                    scans.fill_owed = true;
+                    let mut listing = DirEntries::new(Arc::from(fixture.root.join("folder")));
+                    listing.unlisted.add(&EntryMeta {
+                        size: 4096,
+                        ..Default::default()
+                    });
+                    tree.add_dir_entries(listing);
+                }
+            }
+            fixture.rescanner.fail_launch = true;
+            scans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            assert!(scans.is_empty(), "{work}");
+            assert!(scans.launch_error().is_some(), "{work}");
+            assert_eq!(scans.recount_owed, work == "recount");
+            assert_eq!(scans.fill_owed, work == "fill");
+            assert_eq!(!scans.after_catch_up.is_empty(), work == "refresh");
+
+            fixture.rescanner.fail_launch = false;
+            scans.start_idle(&fixture.rescanner, &mut tree, Focus::default());
+            let (id, outcome) = fixture.next();
+            assert_eq!(scans.iter().next().unwrap().0, id);
+            assert!(scans.launch_error().is_none(), "{work}");
+            assert!(!scans.recount_owed && !scans.fill_owed && scans.after_catch_up.is_empty());
+            if work == "fill" {
+                assert!(matches!(outcome, Outcome::Filled(..)));
+            } else {
+                assert!(matches!(outcome, Outcome::Scanned(..)));
+                assert_eq!(
+                    scans.iter().next().unwrap().1,
+                    if work == "refresh" { &folder } else { &[][..] }
+                );
+            }
+            scans.cancel_all();
+        }
     }
 
     #[test]

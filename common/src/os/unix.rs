@@ -57,6 +57,29 @@ pub fn is_network(path: &::std::path::Path) -> bool {
     }
 }
 
+/// Free and used bytes for a volume root, with I/O failures separate from subfolders.
+pub fn volume_sample(path: &::std::path::Path) -> ::std::io::Result<Option<(u64, u64)>> {
+    let device = ::std::fs::metadata(path)?.dev();
+    if let Some(parent) = path.parent()
+        && ::std::fs::metadata(parent)?.dev() == device
+    {
+        return Ok(None);
+    }
+    let fs = ::rustix::fs::statvfs(path)?;
+    let free = fs.f_bfree.saturating_mul(fs.f_frsize);
+    let used = fs
+        .f_blocks
+        .saturating_sub(fs.f_bfree)
+        .saturating_mul(fs.f_frsize);
+    #[cfg(target_os = "macos")]
+    let used = if path == ::std::path::Path::new("/") {
+        used
+    } else {
+        apfs_volume_used(path).unwrap_or(used)
+    };
+    Ok(Some((free, used)))
+}
+
 /// Whether `path` is where a filesystem is mounted: its device differs from its parent's.
 fn is_mount_point(path: &::std::path::Path) -> bool {
     let Ok(device) = ::std::fs::metadata(path).map(|meta| meta.dev()) else {

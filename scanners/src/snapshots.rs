@@ -46,6 +46,28 @@ use libduscape::snapshots::FOLDER;
 
 use crate::queue::SharedQueue;
 
+/// OS evidence that the private mount still belongs to the request.
+#[cfg(any(target_os = "macos", test))]
+struct SnapshotMount<'a> {
+    kind: &'a OsStr,
+    source: &'a OsStr,
+    path: &'a Path,
+    owner: u32,
+    read_only: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl SnapshotMount<'_> {
+    fn matches(&self, path: &Path, source: &OsStr, owner: u32) -> bool {
+        self.kind == "apfs"
+            && self.source == source
+            && libduscape::snapshots::is_snapshot_source(&self.source.to_string_lossy())
+            && self.path == path
+            && self.owner == owner
+            && self.read_only
+    }
+}
+
 pub mod extents;
 pub mod log;
 #[cfg(target_os = "macos")]
@@ -828,15 +850,14 @@ pub fn full_disk_access() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[must_use]
 pub fn read(
     _scan_root: &Path,
     _volume: &Path,
     _names: &[OsString],
     _options: libduscape::scan::ScanOptions,
     _keep_going: &(dyn Fn() -> bool + Sync),
-) -> Option<(FileTree, Vec<Reading>)> {
-    None
+) -> io::Result<Option<(FileTree, Vec<Reading>)>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// `ATTR_CMN_FLAGS`' bit on a dataless snapshot, as `fs_snapshot_list` gives it: set on the

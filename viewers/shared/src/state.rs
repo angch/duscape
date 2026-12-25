@@ -126,7 +126,8 @@ pub enum Preview {
 
 /// Where copied paths go. A viewer that copies through the toolkit itself leaves it unset.
 type Clipboard = Box<dyn FnMut(&str) -> bool + Send>;
-type VolumeSample = Option<(u64, u64)>;
+type VolumeSpace = Option<(u64, u64)>;
+pub type VolumeSample = ::std::io::Result<VolumeSpace>;
 type VolumeReply = Arc<dyn Fn(VolumeSample) + Send + Sync>;
 
 pub struct Viewer {
@@ -140,16 +141,12 @@ pub struct Viewer {
     /// root of a volume is what is shown (on by default; `toggle_free_space`).
     pub free_space: bool,
     /// Last worker sample for this scan root. The drawing thread only uses the cache.
-    free_bytes: VolumeSample,
+    free_bytes: VolumeSpace,
     volume_free: fn(&Path) -> VolumeSample,
     volume_reply: Option<VolumeReply>,
     volume_checked: bool,
     volume_pending: bool,
     volume_dirty: bool,
-    /// The scan root is on another machine: its volume is the server's, so the used space the
-    /// scan has not found is the server's other shares, and no "not seen by the scan" strip is
-    /// shown — on a NAS of several shares it took nearly all the board. Asked once, of the root.
-    network_root: bool,
     /// Points at the top left to the viewer for a title bar of its own; see [`Layout::with_top`].
     pub top_inset: f64,
     /// Pixels per point, when the viewer has said: the treemap is then in pixel cells.
@@ -293,12 +290,11 @@ impl Viewer {
             sidebar: true,
             free_space: true,
             free_bytes: None,
-            volume_free: volume_space,
+            volume_free: libduscape::os::volume_sample,
             volume_reply: None,
             volume_checked: false,
             volume_pending: false,
             volume_dirty: true,
-            network_root: duscape_scan::is_network(root),
             top_inset: 0.0,
             pixel_scale: None,
             nesting: Nesting::default(),
@@ -461,12 +457,3 @@ pub use relayout::{
 pub use tween::TWEEN;
 pub(crate) use words::last_name;
 pub use words::{describe, summary};
-
-/// The volume whose root is `path`: its free bytes and its used, or `None` when `path` is no
-/// volume's root. Both are asked, the used for the share of it the scan has not found yet.
-fn volume_space(path: &Path) -> Option<(u64, u64)> {
-    Some((
-        libduscape::os::volume_free(path)?,
-        libduscape::os::volume_used(path)?,
-    ))
-}

@@ -14,6 +14,8 @@ pub(crate) struct Mount {
     pub on: PathBuf,
     /// The filesystem: `apfs`, `msdos`.
     pub kind: OsString,
+    pub owner: u32,
+    pub read_only: bool,
 }
 
 impl Mount {
@@ -54,6 +56,8 @@ impl Mount {
             from: text(&status.f_mntfromname),
             on: PathBuf::from(text(&status.f_mntonname)),
             kind: text(&status.f_fstypename),
+            owner: status.f_owner,
+            read_only: status.f_flags & libc::MNT_RDONLY as u32 != 0,
         }
     }
 }

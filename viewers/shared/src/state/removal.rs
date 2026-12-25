@@ -290,10 +290,12 @@ impl Viewer {
         {
             self.rescans.restart_under(rescanner, &self.tree, files);
             if refresh_volume {
-                self.rescans.start(rescanner, &self.tree, Vec::new());
+                self.rescans
+                    .start_followup(rescanner, &self.tree, Vec::new());
             } else {
                 for parent in retry {
-                    self.rescans.start(rescanner, &self.tree, parent.to_vec());
+                    self.rescans
+                        .start_followup(rescanner, &self.tree, parent.to_vec());
                 }
             }
         }

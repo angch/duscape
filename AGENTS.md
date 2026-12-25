@@ -561,8 +561,9 @@ the `image` features in `Cargo.toml`, with why EXR, AVIF and TGA are not) after 
   no `shared_extent`, so the ledger counts by id one several snapshots keep once above them),
   and in a named folder a live file written over since counted by its blocks
   (`written_over`: `snapshots/extents.rs`, `F_LOG2PHYS_EXT` extents less the live file's less
-  a `Ranges` of what the pass counted) — and unmounted (`Mounted`'s drop; a pass first unmounts what one in a process since gone
-  left behind, `sweep_left_behind`, since a quit does not wait for the pass). `build`, one tree
+  a `Ranges` of what the pass counted) — and unmounted by `Mounted`'s drop after verifying
+  the mount's identity. A process that exits during a read can leave a mount that needs
+  manual cleanup. `build`, one tree
   for every snapshot, and a `Reading` each, which `--issues` prints. The walk, the log's rules
   and the extents' arithmetic are tested on plain folders everywhere unix; the mount and the
   root path have not been run. The macOS walker leaves a snapshot mount empty unless
