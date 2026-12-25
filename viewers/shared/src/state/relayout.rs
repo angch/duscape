@@ -211,6 +211,7 @@ impl Viewer {
     /// treemap shows the whole volume in proportion.
     pub fn toggle_free_space(&mut self) {
         self.free_space = !self.free_space;
+        self.volume_dirty |= self.free_space;
         self.relayout(false);
     }
 
@@ -265,10 +266,59 @@ impl Viewer {
             .unwrap_or(0)
     }
 
-    /// Where the volume's free and used bytes come from, in place of the OS's answer: for
-    /// tests, whose roots are no volume's.
+    /// Replace the volume sampler used on the worker, for example in a test.
     pub fn set_volume_free_source(&mut self, source: fn(&Path) -> Option<(u64, u64)>) {
         self.volume_free = source;
+        self.volume_dirty = true;
+    }
+
+    pub(crate) fn volume_reporter(
+        &mut self,
+        report: impl Fn(super::VolumeSample) + Send + Sync + 'static,
+    ) {
+        self.volume_reply = Some(std::sync::Arc::new(report));
+    }
+
+    pub(crate) fn request_volume_sample(&mut self) {
+        if !self.volume_dirty
+            || self.volume_pending
+            || (self.volume_checked && !self.free_space)
+            || !self.tree.current_folder_names.is_empty()
+        {
+            return;
+        }
+        let Some(report) = self.volume_reply.clone() else {
+            return;
+        };
+        let root = self.root().to_path_buf();
+        let source = self.volume_free;
+        let running = std::sync::Arc::clone(&self.running);
+        self.volume_dirty = false;
+        match std::thread::Builder::new()
+            .name("volume_sample".into())
+            .spawn(move || {
+                let sample = source(&root);
+                if running.load(std::sync::atomic::Ordering::Acquire) {
+                    report(sample);
+                }
+            }) {
+            Ok(_) => self.volume_pending = true,
+            Err(error) => self.say(format!("Could not sample the volume: {error}")),
+        }
+    }
+
+    /// Apply an answer for the current scan generation. Only a visible volume
+    /// tile needs relayout, and an ordinary relayout reuses the sample.
+    pub fn volume_sample(&mut self, sample: Option<(u64, u64)>) {
+        self.volume_pending = false;
+        self.volume_checked = true;
+        let changed = self.free_bytes != sample;
+        self.free_bytes = sample;
+        if changed && self.tree.current_folder_names.is_empty() {
+            self.refresh_steady();
+        } else {
+            self.request_volume_sample();
+        }
     }
 
     /// Whether the scan root is to be taken for another machine's, in place of asking: for
@@ -309,9 +359,7 @@ impl Viewer {
     pub(super) fn relayout(&mut self, steady: bool) {
         // Wherever the user has gone, the walk goes there next.
         self.scan_focus.set(Some(self.tree.get_current_path()));
-        // The volume's free space beside the root's entries, where the root of a volume is
-        // what is shown and the toggle is on: asked for afresh, since a delete frees some.
-        self.free_bytes = (self.volume_free)(self.root());
+        self.request_volume_sample();
         self.board.set_free_space(self.free_space_tile());
         let from = if steady { self.tween_from() } else { None };
         self.end_tween();

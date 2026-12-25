@@ -183,6 +183,7 @@ impl Viewer {
                 }
             }
         }
+        self.volume_dirty |= !partly.is_empty();
         self.apply_removed(&removed, deletion.freed, &deletion.refreshed);
         if let Some(rescanner) = &self.rescanner {
             self.rescans
@@ -296,6 +297,7 @@ impl Viewer {
                 }
             }
         }
+        self.volume_dirty |= !files.is_empty();
         self.clear_marks();
         self.leave_vanished_folders();
         self.refresh_steady();

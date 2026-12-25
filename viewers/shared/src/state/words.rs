@@ -93,6 +93,16 @@ impl Viewer {
         if let Some(error) = self.rescans.launch_error() {
             words.push(error.to_string());
         }
+        if let Some(error) = self
+            .refiner
+            .as_ref()
+            .and_then(duscape_scan::rescan::Refiner::launch_error)
+        {
+            words.push(error.to_string());
+        }
+        if let Some(error) = self.rescans.snapshot_error() {
+            words.push(error.to_string());
+        }
         if let Some(notice) = self.rescans.archive_notice() {
             words.push(notice);
         }

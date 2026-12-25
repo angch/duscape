@@ -1983,7 +1983,6 @@ fn a_specks_colour_is_its_tiles_whatever_came_before_it() {
 fn viewer_with_free(source: fn(&Path) -> Option<(u64, u64)>) -> Viewer {
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
-    viewer.set_volume_free_source(source);
     let mut tree = FileTree::new(Folder::new(root), root);
     for (path, size, is_dir) in [
         ("big", 0, true),
@@ -1998,6 +1997,7 @@ fn viewer_with_free(source: fn(&Path) -> Option<(u64, u64)>) -> Viewer {
     }
     viewer.resize(1200.0, 800.0);
     viewer.finish_scan(tree);
+    viewer.volume_sample(source(root));
     viewer
 }
 
@@ -2016,6 +2016,38 @@ fn half_unscanned(_: &Path) -> Option<(u64, u64)> {
 
 fn no_volume(_: &Path) -> Option<(u64, u64)> {
     None
+}
+
+#[test]
+fn relayout_uses_a_worker_volume_sample_and_skips_hidden_updates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn source(root: &Path) -> Option<(u64, u64)> {
+        assert_eq!(std::thread::current().name(), Some("volume_sample"));
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        half_unscanned(root)
+    }
+    let mut viewer = viewer_with_free(no_volume);
+    viewer.set_volume_free_source(source);
+    let (tx, rx) = mpsc::channel();
+    viewer.volume_reporter(move |sample| tx.send(sample).unwrap());
+    viewer.request_volume_sample();
+    viewer.request_volume_sample();
+    assert!(viewer.board.free_tile().is_none());
+    viewer.volume_sample(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(viewer.board.free_tile().is_some());
+
+    viewer.toggle_free_space();
+    assert!(viewer.enter("big".as_ref()));
+    viewer.volume_dirty = true; // A delete dirtied the sample away from the root.
+    viewer.refresh_steady();
+    assert!(viewer.go_up());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert!(!viewer.volume_pending);
+    viewer.toggle_free_space();
+    viewer.volume_sample(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    assert!(viewer.board.free_tile().is_some());
 }
 
 /// The used space the scan has not found is a tile of its own before the free space, which
@@ -2347,12 +2379,12 @@ fn a_panic_while_deleting_is_a_failure_not_a_stuck_window() {
 fn a_network_share_shows_no_unscanned_strip() {
     let root = Path::new(ROOT);
     let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
-    viewer.set_volume_free_source(half_unscanned);
     viewer.set_network_root(true);
     let mut tree = FileTree::new(Folder::new(root), root);
     tree.add_entry(meta(1450, false), &root.join("film.mkv"));
     viewer.resize(1200.0, 800.0);
     viewer.finish_scan(tree);
+    viewer.volume_sample(half_unscanned(root));
     assert!(
         viewer.board.free_tile().is_some(),
         "the server's free space"
@@ -2794,6 +2826,43 @@ mod carried_over {
         viewer.mark_all();
         assert_eq!(viewer.reveal_paths(), [archive]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_preview_open_and_reveal_reject_live_paths_and_fallback() {
+        let dir = on_disk("virtual-snapshot-preview");
+        let folder = libduscape::snapshots::FOLDER;
+        let virtual_path = dir.join(folder).join("past");
+        let mut tree = scan_into_tree(&dir, options()).0;
+        assert!(tree.note_snapshots(&["past".into()], true));
+        tree.add_entry(meta(4096, false), &virtual_path.join("note.txt"));
+        let mut viewer = Viewer::new(&dir, SizeKind::Disk, 1);
+        viewer.resize(1200.0, 800.0);
+        viewer.finish_scan(tree);
+        // A live entry that appeared after the snapshot was attached cannot supply its data.
+        fs::create_dir_all(&virtual_path).unwrap();
+        fs::write(virtual_path.join("note.txt"), b"live file").unwrap();
+        assert!(viewer.enter(folder.as_ref()));
+        assert!(viewer.enter("past".as_ref()));
+        let (_, target) = viewer.wanted_preview().unwrap();
+        assert!(
+            matches!(target.read(), libduscape::preview::Contents::Info(message) if message.contains("snapshot"))
+        );
+        assert!(target.picture_bytes(1024).is_err());
+        assert!(
+            target
+                .decode_picture(libduscape::preview::Kind::Picture(image::ImageFormat::Png))
+                .is_err()
+        );
+        assert!(viewer.open_in_hand().is_none());
+        assert!(viewer.reveal_paths().is_empty());
+        viewer.cursor = None;
+        viewer.selected = None;
+        assert!(
+            viewer.reveal_paths_or_folder().is_empty(),
+            "no live-folder fallback"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -927,6 +927,9 @@ impl DiskView {
             Some(Report::Refined(generation, found, left)) => {
                 self.update(|viewer| viewer.refined(generation, found, left));
             }
+            Some(Report::Volume(sample)) => {
+                self.update(|viewer| viewer.volume_sample(sample));
+            }
             Some(Report::Rescanned(id, outcome)) => {
                 self.update(|viewer| viewer.rescan_done(id, outcome));
                 self.reload_quick_look();

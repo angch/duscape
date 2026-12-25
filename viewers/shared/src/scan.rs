@@ -80,6 +80,8 @@ pub enum Report {
     Refined(u64, Vec<Found>, Option<usize>),
     /// A rescan's id and its outcome.
     Rescanned(u64, Outcome),
+    /// Cached free and used bytes for this scan root, if it is a volume.
+    Volume(Option<(u64, u64)>),
 }
 
 /// The folder a scan would start on: `path` resolved, or, where it is no folder, how to show it
@@ -108,6 +110,9 @@ impl Viewer {
         options.show_apparent_size = self.showing_apparent();
         self.start_over(root);
         let scan_id = self.scan_id;
+        let volume = report.clone();
+        self.volume_reporter(move |sample| volume(scan_id, Report::Volume(sample)));
+        self.request_volume_sample();
         let refined = report.clone();
         self.refiner = Some(Refiner::new(
             duscape_scan::thread_count(options),
@@ -155,7 +160,7 @@ impl Viewer {
         match report {
             Report::Done(tree, small) => drop_later((tree, small)),
             Report::Rescanned(_, outcome) => drop_later(outcome),
-            Report::Batch(_) | Report::Refined(..) => {}
+            Report::Batch(_) | Report::Refined(..) | Report::Volume(_) => {}
         }
         None
     }
@@ -208,7 +213,7 @@ mod tests {
                 assert_eq!((id, wanted), (1, 2));
                 assert!(matches!(
                     report,
-                    Report::Refined(..) | Report::Rescanned(..)
+                    Report::Refined(..) | Report::Rescanned(..) | Report::Volume(_)
                 ));
                 assert!(viewer.current(id, report).is_none());
                 continue;
@@ -232,6 +237,7 @@ mod tests {
         assert!(viewer.showing_apparent() && viewer.tree_view && !viewer.sidebar);
         assert_eq!(viewer.layout, layout);
         assert!(viewer.current(1, Report::Batch(Vec::new())).is_none());
+        assert!(viewer.current(1, Report::Volume(Some((1, 2)))).is_none());
         for outcome in [
             Outcome::Snapshots(Some(Box::new(libduscape::FileTree::new(
                 libduscape::Folder::new(&dir),
@@ -297,6 +303,7 @@ mod tests {
                     viewer.finish_scan_with(*tree, small);
                 }
                 Report::Rescanned(id, outcome) => viewer.rescan_done(id, outcome),
+                Report::Volume(sample) => viewer.volume_sample(sample),
                 Report::Refined(generation, found, left) => {
                     viewer.refined(generation, found, left);
                     if left.is_none() {

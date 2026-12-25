@@ -110,7 +110,10 @@ pub enum Contents {
 pub struct Target {
     path: PathBuf,
     archive: Option<Archive>,
+    snapshot: bool,
 }
+
+const SNAPSHOT_PREVIEW: &str = "This historical file is only available inside its snapshot.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Archive {
@@ -136,6 +139,7 @@ impl From<PathBuf> for Target {
         Self {
             path,
             archive: None,
+            snapshot: false,
         }
     }
 }
@@ -156,7 +160,11 @@ impl Target {
                 stamp: tree.archive_stamp(outer),
             }
         });
-        Self { path, archive }
+        Self {
+            path,
+            archive,
+            snapshot: tree.is_snapshot_path(&names),
+        }
     }
 
     /// Only path-based callers with no tree may infer a boundary from disk.
@@ -169,6 +177,7 @@ impl Target {
         Self {
             path: path.to_path_buf(),
             archive,
+            snapshot: false,
         }
     }
 
@@ -196,6 +205,9 @@ impl Target {
     /// The file an external application can act on, if still present as expected.
     #[must_use]
     pub fn on_disk(&self) -> Option<&Path> {
+        if self.snapshot {
+            return None;
+        }
         let Some(archive) = &self.archive else {
             return Some(self.path());
         };
@@ -405,6 +417,9 @@ pub fn read_head(path: &Path) -> Result<(Vec<u8>, u64), String> {
 /// [`read_head`], and for an entry of an archive (a path inside one, [`crate::archive`]) its
 /// start unpacked in memory, its unpacked length, and a line saying what it is in and how.
 fn head_of(target: &Target) -> Result<(Vec<u8>, u64, Option<String>), String> {
+    if target.snapshot {
+        return Err(SNAPSHOT_PREVIEW.to_owned());
+    }
     if let Some(archive) = &target.archive {
         let (head, member) =
             crate::archive::read_member_capped(archive.open()?, &archive.inner, HEAD_BYTES, None)
@@ -488,6 +503,9 @@ fn picture_reader(
     target: &Target,
     header_only: bool,
 ) -> Result<image::ImageReader<Box<dyn Source>>, String> {
+    if target.snapshot {
+        return Err(SNAPSHOT_PREVIEW.to_owned());
+    }
     let source: Box<dyn Source> = match picture_member(target, MAX_MEMBER_PICTURE) {
         Some(bytes) => Box::new(::std::io::Cursor::new(bytes?)),
         None => {
@@ -532,6 +550,9 @@ pub fn picture_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 impl Target {
     pub fn picture_bytes(&self, limit: u64) -> Result<Vec<u8>, String> {
+        if self.snapshot {
+            return Err(SNAPSHOT_PREVIEW.to_owned());
+        }
         if let Some(bytes) = picture_member(self, limit.min(MAX_MEMBER_PICTURE)) {
             return bytes;
         }

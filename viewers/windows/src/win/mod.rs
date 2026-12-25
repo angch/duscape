@@ -238,6 +238,7 @@ impl Window {
                     trace("finished tree laid out");
                 }
                 Some(Report::Rescanned(id, outcome)) => self.viewer.rescan_done(id, outcome),
+                Some(Report::Volume(sample)) => self.viewer.volume_sample(sample),
                 None => return,
             },
             AppMsg::Preview(generation, ready) => {

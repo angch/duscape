@@ -115,6 +115,7 @@ impl Viewer {
         self.last_read = None;
         self.follow_tree(&was);
         self.invalidate_preview();
+        self.volume_dirty = true;
         self.refresh_steady();
         if self.selected.is_none() {
             self.select_first();
@@ -222,6 +223,7 @@ impl Viewer {
             drop_later(old);
         }
         if let Some((duration, small)) = finished.whole {
+            self.volume_dirty = true;
             self.scan_took = Some(duration);
             self.entries_scanned = self.tree.get_total_descendants();
             if let Some(refiner) = &mut self.refiner {

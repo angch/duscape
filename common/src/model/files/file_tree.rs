@@ -204,6 +204,7 @@ pub struct FileTree {
     /// second look at the paths. See [`Self::archives`].
     archives: Vec<PathBuf>,
     archives_dirty: bool,
+    graft_prepared: bool,
     recount_after_removal: bool,
     /// What the system says it could free on the volume a scan of its root covered — its
     /// snapshots and purgeable files ([`crate::os::volume_purgeable`]), asked when the tree was
@@ -246,6 +247,7 @@ impl FileTree {
             snapshots: None,
             archives: Vec::new(),
             archives_dirty: false,
+            graft_prepared: false,
             recount_after_removal: false,
             purgeable: None,
             hard_links: HardLinks::default(),
@@ -270,6 +272,7 @@ impl FileTree {
     /// The other tree's folders add to this one's, and its deferred sightings — if either side
     /// has any — are carried over so that one `replay_deferred` on the result settles everything.
     pub fn merge_from(&mut self, mut other: Self) {
+        self.graft_prepared = false;
         self.archives.append(&mut other.archives);
         self.archives_dirty |= other.archives_dirty;
         // The other tree's folders get ids in this tree's ledger as they come in; `remap` says
@@ -369,6 +372,7 @@ impl FileTree {
     /// or not at all. Each must be applied once: a second time would take a file's size back
     /// twice.
     pub fn apply_found(&mut self, found: &[crate::scan::Found]) -> usize {
+        self.graft_prepared = false;
         let mut charged_files = 0;
         for directory in found {
             let Some(relative) = self.relative_to_root(&directory.dir) else {
@@ -617,6 +621,16 @@ impl FileTree {
         ::std::mem::replace(self, rescanned)
     }
 
+    /// Clear the private directory IDs before handing a subtree to the
+    /// viewer. Only this preparation traverses the incoming folders.
+    pub fn prepare_graft(&mut self) {
+        if !self.graft_prepared {
+            self.base_folder
+                .renumber(DirRef::NONE, &mut self.hard_links, &mut []);
+            self.graft_prepared = true;
+        }
+    }
+
     /// Put a fresh scan of the folder at `relative` — its path from the scan root — in place of
     /// what the tree held for it, and correct every ancestor's size and count by the difference.
     /// Returns what the tree held there, for the caller to dispose of — dropping a large folder
@@ -637,13 +651,13 @@ impl FileTree {
             crate::model::drop_later(old);
             return Some(folder);
         }
-        let Self {
-            base_folder: mut new_folder,
-            archives: new_archives,
-            archives_dirty: new_dirty,
-            ..
-        } = rescanned;
-        let old = self.base_folder.folder_at(relative)?;
+        let mut rescanned = rescanned;
+        let Some(old) = self.base_folder.folder_at(relative) else {
+            crate::model::drop_later(rescanned);
+            return None;
+        };
+        rescanned.prepare_graft();
+        let mut new_folder = ::std::mem::take(&mut rescanned.base_folder);
         let old_balance = old.listing_balance;
         let old_virtual = old.archive_descendants;
         if new_folder.scanned_inode == 0 {
@@ -652,9 +666,17 @@ impl FileTree {
         let (old_size, old_descendants) = (old.sizes, old.num_descendants);
         let under: PathBuf = relative.iter().collect();
         self.archives.retain(|archive| !archive.starts_with(&under));
-        self.archives_dirty |= new_dirty;
-        self.archives
-            .extend(new_archives.into_iter().map(|archive| under.join(archive)));
+        // Snapshot rows describe files on a historical mount that has
+        // already been released. Their paths cannot go to the live ZIP reader.
+        if !self.is_snapshot_path(relative) {
+            self.archives_dirty |= rescanned.archives_dirty;
+            self.archives.extend(
+                ::std::mem::take(&mut rescanned.archives)
+                    .into_iter()
+                    .map(|archive| under.join(archive)),
+            );
+        }
+        crate::model::drop_later(rescanned);
         let (new_size, new_descendants) = (new_folder.sizes, new_folder.num_descendants);
         let (last, parents) = relative.split_last()?;
         let folder = self.base_folder.change_along(parents, |folder| {
@@ -665,10 +687,6 @@ impl FileTree {
             folder.num_descendants =
                 folder.num_descendants.saturating_sub(old_descendants) + new_descendants;
         })?;
-        // Partial rescans carry no shared-block sightings into this ledger. Forget their
-        // private ids and let resolve_path allocate only those later needed for a charge.
-        // Allocating them all here retained one set for every rescan of the same folder.
-        new_folder.renumber(DirRef::NONE, &mut self.hard_links, &mut []);
         match folder.contents.get_mut(last) {
             Some(FileOrFolder::Folder(target)) => {
                 Some(::std::mem::replace(&mut **target, new_folder))
@@ -1131,6 +1149,7 @@ impl FileTree {
         unlisted: crate::scan::Unlisted,
         listing: Listing,
     ) {
+        self.graft_prepared = false;
         let space = listing.space;
         let depth = relative_dir.components().count();
         let Self {

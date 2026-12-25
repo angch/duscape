@@ -99,6 +99,8 @@ impl<B: Backend> App<B> {
         self.ui_effects.archive_notice = self
             .rescans
             .launch_error()
+            .or_else(|| self.rescans.snapshot_error())
+            .or_else(|| self.refiner.as_ref().and_then(Refiner::launch_error))
             .map(str::to_owned)
             .or_else(|| self.rescans.archive_notice());
     }
@@ -114,6 +116,7 @@ impl<B: Backend> App<B> {
         if let Some(refiner) = &mut self.refiner {
             refiner.start(small, self.scan_focus.clone());
         }
+        self.describe_rescans();
     }
 
     /// Findings of the second pass: fold them in and redraw, keeping the entry in hand.

@@ -165,6 +165,36 @@ mod tests {
     use super::{Ranges, held_alone};
 
     #[test]
+    fn equal_file_lengths_and_times_do_not_prevent_mapping_historical_blocks() {
+        use std::fs::{self, File};
+        let dir = std::env::temp_dir().join(format!(
+            "duscape-equal-snapshot-metadata-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let snapshot = dir.join("old");
+        let live = dir.join("live");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(50_000);
+        for path in [&snapshot, &live] {
+            fs::write(path, [0; 8192]).unwrap();
+            File::open(path).unwrap().set_modified(time).unwrap();
+        }
+        let map = |path: &std::path::Path| {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!(meta.len(), 8192);
+            assert_eq!(meta.modified().unwrap(), time);
+            Some(Ranges::of(if path == snapshot {
+                &[(0, 8192)]
+            } else {
+                &[(4096, 4096), (16384, 4096)]
+            }))
+        };
+        let written = super::super::compare_mapped_versions(&snapshot, &live, map);
+        assert_eq!(written, Ranges::of(&[(0, 4096)]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ranges_merge_and_say_what_they_leave_uncovered() {
         let mut ranges = Ranges::of(&[(10, 10), (30, 10)]);
         assert_eq!(ranges.uncovered(0, 50), [(0, 10), (20, 30), (40, 50)]);

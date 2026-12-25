@@ -294,33 +294,7 @@ fn historical_extents(path: &Path) -> Option<Ranges> {
 /// The historical ranges no longer in the live file. The snapshot tree
 /// accounts for their overlap with its other entries after the walk.
 fn written_over(snapshot: &Path, live: &Path) -> Ranges {
-    // A file whose contents are in iCloud, not on disk (`SF_DATALESS`), is never opened:
-    // opening it starts a download, and what is not on disk holds no blocks to count.
-    const SF_DATALESS: u32 = 0x4000_0000;
-    let stamp = |path: &Path| {
-        use ::std::os::macos::fs::MetadataExt as _;
-        ::std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|meta| meta.is_file() && meta.st_flags() & SF_DATALESS == 0)
-            .map(|meta| (meta.len(), meta.mtime(), meta.mtime_nsec()))
-    };
-    let (Some(then), Some(now)) = (stamp(snapshot), stamp(live)) else {
-        return Ranges::default();
-    };
-    if then == now {
-        return Ranges::default();
-    }
-    let (Ok(old), Ok(new)) = (physical(snapshot), physical(live)) else {
-        return Ranges::default();
-    };
-    let new = Ranges::of(&new);
-    let mut written = Ranges::default();
-    for (start, length) in old {
-        for (first, end) in new.uncovered(start, start.saturating_add(length)) {
-            written.insert(first, end);
-        }
-    }
-    written
+    super::compare_mapped_versions(snapshot, live, historical_extents)
 }
 
 /// Where the change log of `volume` is streamed from, and how its paths are taken onto the

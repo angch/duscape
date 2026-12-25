@@ -906,6 +906,10 @@ impl App {
                     });
                 }
             }
+            Some(Report::Volume(sample)) => {
+                self.viewer.volume_sample(sample);
+                self.changed();
+            }
             Some(Report::Rescanned(id, outcome)) => {
                 self.viewer.rescan_done(id, outcome);
                 self.changed();

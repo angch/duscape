@@ -1128,6 +1128,105 @@ cost. Native APFS data and timing, release graft and deletion latency,
 and behavior on Windows and Wayland remain unverified. The earlier
 Windows directory-ID item remains open separately.
 
+## Follow-up after `cfd1e9c`
+
+### Medium severity
+
+1. **Historical ZIP paths.** Snapshot grafts exclude their synthetic
+   paths from the live archive queue. The regression installs a
+   historical ZIP and checks that the live reader ignores it while
+   still requesting a real ZIP in the same tree.
+2. **Virtual snapshot targets.** Preview requests carry snapshot
+   identity through text and image reads and the desktop disk-path
+   resolver. Open, Reveal and the current-folder fallback refuse to
+   resolve a historical row to a live pathname. A desktop test adds a
+   live file after the historical tree was built and checks that none
+   of those actions uses it.
+3. **Subtree reclamation and graft preparation.** Removing a nonempty
+   folder detaches its row and sends the subtree for background
+   disposal. Folder and snapshot workers clear their private directory
+   IDs before returning results. The viewer installs the prepared
+   folder and sends the unused source tree to background disposal,
+   including when the destination has disappeared. The regression
+   checks worker preparation, installation and removal totals.
+4. **Refinement launch errors.** The refiner records work as pending
+   after its worker starts. A failed launch leaves no outstanding
+   count or cancellation token, and the viewers show the error. The
+   test injects a failure then starts a new successful pass.
+5. **Desktop volume samples.** The desktop starts a worker to obtain a
+   sample for the current scan generation and builds layouts from the
+   cached answer. It requests fresh samples after a completed root
+   scan or deletion when the root view needs the result. Visiting
+   descendants or keeping an already discovered free-space display
+   disabled does not start a query. A controlled provider confirms
+   which thread runs and when updates are skipped. A stale sample
+   is discarded when another scan replaces the root.
+6. **Historical extents with equal metadata.** The macOS worker
+   compares the mapped allocations for files it checks under
+   directories named by the change log. Equal length and modification
+   time no longer skip the comparison. A test supplies two files with
+   matching metadata and injects partly overlapping maps.
+
+### Low severity
+
+7. **Snapshot inventory errors.** Inventory delivers a distinct
+   filesystem error, a root with no eligible volume, or the names
+   returned by the volume. Both viewers show inventory failures.
+   Another idle pass can retry after a short delay, and a whole rescan
+   clears the error and starts fresh. The regression checks the
+   cooldown and a subsequent successful inventory check.
+
+### Verification
+
+The locked workspace build, formatting, strict all-target Clippy and
+all-feature rustdoc passed on x86-64 Linux. GNU and musl each passed
+788 workspace tests with six ignored by default. All 31 Linux viewer
+tests passed under Xvfb. All 20 Kani proofs and 11 Shuttle checks
+passed. Strict Clippy and rustdoc also passed for Windows GNU x86-64
+and macOS arm64.
+Spelling passed. Offline cargo-deny passed with the existing dependency
+warnings.
+
+The filesystem matrix passed 86 checks with no failures. The known
+unprivileged btrfs zstd limitation still applies because stat reports
+the uncompressed allocation. The root compression checks passed.
+
+### Measurements
+
+The same 400,000-row debug model probe from the audit returned in
+0.1 ms in five runs, compared with 54–61 ms before. This measures
+the model call through detachment and dispatch. It excludes both
+filesystem deletion and background destruction.
+
+The five-run /usr matrices counted the same 306,290 entries and
+14,293,610,496 bytes. Warm sharded and refined means moved from
+675.4 and 762.5 ms to 546.7 and 548.5 ms. Cold means moved from
+1.480 and 1.533 seconds to 1.984 and 1.254 seconds. Build and proof
+jobs shared the VM, so the timings do not isolate the change.
+[Before](benchmarks/angch-noble-20261225-before-round-ten.md)
+and [after](benchmarks/angch-noble-20261225-after-round-ten.md).
+
+The release layout test on `/usr/bin` at 1.5× measured first passes of
+0.57 ms at 1600 × 1000 points and 0.59 ms at 2560 × 1400. The median
+final paint of five Xvfb snapshots of `common/src` was 6.24 ms under
+the same concurrent load.
+
+### Remaining verification gaps
+
+- Native APFS still needs a same-length rewrite with a restored
+  timestamp, volume inventory failure and retry, and performance
+  measurements on large named directories. The allocation test
+  injects maps and the inventory test injects an error.
+- Check volume sampling on native Windows and macOS and in Wayland
+  sessions. The Linux test uses a controlled provider. This change
+  leaves the existing network-volume and filesystem comparability
+  rules in place.
+- Measure large graft and deletion response times in a live viewer.
+  Graft installation still reconciles ancestor totals and pending
+  archive paths on the drawing thread.
+- The earlier native Windows directory-ID check and the remaining
+  snapshot accounting limits from round nine are still open.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

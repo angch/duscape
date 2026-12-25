@@ -68,6 +68,26 @@ pub struct Lookups<'a> {
     pub historical_extents: &'a (dyn Fn(&Path) -> Option<extents::Ranges> + Sync),
 }
 
+/// Compare the actual maps even when metadata such as size and modification
+/// time matches. The change log already chose the directories to inspect.
+#[cfg(any(target_os = "macos", test))]
+fn compare_mapped_versions(
+    snapshot: &Path,
+    live: &Path,
+    map: impl Fn(&Path) -> Option<extents::Ranges>,
+) -> extents::Ranges {
+    let (Some(old), Some(new)) = (map(snapshot), map(live)) else {
+        return extents::Ranges::default();
+    };
+    let mut written = extents::Ranges::default();
+    for (start, length) in old.runs() {
+        for (first, end) in new.uncovered(start, start + length) {
+            written.insert(first, end);
+        }
+    }
+    written
+}
+
 /// What stays the same through a pass: the live volume's root and how it is asked, and how
 /// many threads read while `keep_going` says so.
 pub struct Pass<'a> {

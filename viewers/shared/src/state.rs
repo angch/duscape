@@ -126,6 +126,8 @@ pub enum Preview {
 
 /// Where copied paths go. A viewer that copies through the toolkit itself leaves it unset.
 type Clipboard = Box<dyn FnMut(&str) -> bool + Send>;
+type VolumeSample = Option<(u64, u64)>;
+type VolumeReply = Arc<dyn Fn(VolumeSample) + Send + Sync>;
 
 pub struct Viewer {
     /// The outline while the first scan runs; the finished tree after. Never dropped here: a
@@ -137,11 +139,13 @@ pub struct Viewer {
     /// Whether the volume's free space is shown as a tile beside its root's entries, where the
     /// root of a volume is what is shown (on by default; `toggle_free_space`).
     pub free_space: bool,
-    /// The volume's free and used bytes, where the scan root is a volume's root, as of the
-    /// last relayout: `None` elsewhere, and the toggle is not offered.
-    free_bytes: Option<(u64, u64)>,
-    /// How the free and used bytes are asked for: the OS's, or a test's.
-    volume_free: fn(&Path) -> Option<(u64, u64)>,
+    /// Last worker sample for this scan root. The drawing thread only uses the cache.
+    free_bytes: VolumeSample,
+    volume_free: fn(&Path) -> VolumeSample,
+    volume_reply: Option<VolumeReply>,
+    volume_checked: bool,
+    volume_pending: bool,
+    volume_dirty: bool,
     /// The scan root is on another machine: its volume is the server's, so the used space the
     /// scan has not found is the server's other shares, and no "not seen by the scan" strip is
     /// shown — on a NAS of several shares it took nearly all the board. Asked once, of the root.
@@ -290,6 +294,10 @@ impl Viewer {
             free_space: true,
             free_bytes: None,
             volume_free: volume_space,
+            volume_reply: None,
+            volume_checked: false,
+            volume_pending: false,
+            volume_dirty: true,
             network_root: duscape_scan::is_network(root),
             top_inset: 0.0,
             pixel_scale: None,
@@ -365,6 +373,8 @@ impl Viewer {
         self.cancel_rescans();
         let mut fresh = Self::new(root, self.tree.shown, self.scan_id + 1);
         fresh.sidebar = self.sidebar;
+        fresh.free_space = self.free_space;
+        fresh.volume_free = self.volume_free;
         fresh.tree_view = self.tree_view;
         fresh.top_inset = self.top_inset;
         fresh.steady = self.steady;

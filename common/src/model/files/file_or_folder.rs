@@ -674,6 +674,9 @@ impl Folder {
                 }
             }
         });
+        if matches!(&removed, FileOrFolder::Folder(folder) if folder.num_descendants != 0) {
+            crate::model::drop_later(removed);
+        }
         Some(sizes)
     }
 }
