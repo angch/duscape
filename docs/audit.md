@@ -1042,6 +1042,92 @@ first pass at 1600 × 1000 points and 0.59 ms at 2560 × 1400.
   directory-ID check remain open. The automated launch-failure test
   covers the request's worker launch.
 
+## Audit of `34a5632`
+
+This pass reviewed the accumulated fixes through round nine and focused
+on how tree entries cross into filesystem workers, what can still run on
+the drawing thread, and the lifecycle of the new snapshot passes.
+Findings remain open.
+
+### Medium severity
+
+1. **A historical ZIP can trigger a whole live rescan.** The snapshot
+   graft transfers ZIP paths from its synthetic tree into the normal
+   archive queue. When such a row is visible, the archive worker looks
+   for it under the live root. Its absence is interpreted as a changed
+   live entry and schedules a whole rescan. A controlled snapshot-tree
+   test delivered the actual archive error and observed the subsequent
+   whole-scan reply on Linux. The cycle can recur if the historical
+   row becomes visible again. Keep synthetic snapshot paths out of
+   the live archive queue. See `common/src/model/files/file_tree.rs`,
+   `graft`, and `scanners/src/rescan.rs`, `archives_read`.
+2. **Preview and Open lose a snapshot entry's virtual identity.**
+   Deletion pins snapshot origin in the selected target. The shared
+   Preview, Open and Reveal target retains the archive boundary but
+   represents a snapshot entry as an ordinary path. If that spelling
+   later exists in the live tree, these actions can use an unrelated
+   object. Carry the virtual origin in the shared target and reject
+   live-path fallback for it, including the current-folder fallback.
+   Source review. See `common/src/preview.rs`, `Target::in_tree` and
+   `Target::on_disk`, and `viewers/shared/src/menu.rs`, `resolve_paths`.
+3. **Subtree deletion and partial grafts still do large amounts of work
+   on the drawing thread.** `Folder::delete_below` drops the detached
+   subtree before returning. A 400,000-row in-memory removal took
+   54–61 ms across two debug-build runs with no disk deletion. A
+   partial or snapshot graft also traverses the incoming folders to
+   renumber them, and drops the incoming tree's remaining ledger and
+   indexes inline. The graft cost was established by source review.
+   Move subtree disposal and graft preparation off-thread. See
+   `common/src/model/files/file_or_folder.rs`, `delete_below`, and
+   `common/src/model/files/file_tree.rs`, `graft`.
+4. **A failed refinement launch leaves the pass active indefinitely.**
+   `Refiner::start` sets a positive remaining count and a cancellation
+   token before attempting the launch. `Refiner::spawn` discards the
+   spawn error, so a failed launch has no final reply to clear the
+   state. This path is separate from the round-nine rescan launch
+   handling. Propagate the launch error and test it with an injected
+   failure. Source review. See `scanners/src/rescan.rs`, `Refiner`.
+5. **Desktop relayout still reads the volume on the drawing thread.**
+   `Viewer::relayout` asks the operating system for volume space before
+   checking whether the current view can use it. A controlled volume
+   provider recorded a request while entering a subfolder with free
+   space disabled. The normal provider calls the filesystem
+   synchronously. Reuse a worker-provided sample and request updates
+   only when the display needs them. Native I/O latency was not
+   measured. See `viewers/shared/src/state/relayout.rs`, `relayout`,
+   and `viewers/shared/src/state.rs`, `volume_space`.
+6. **Matching length and modification time can skip historical
+   extents.** Even when the change log marks the containing folder,
+   macOS's written-over lookup returns no ranges when the historical
+   and live files have the same length and modification time. Those
+   fields cannot establish that the allocation is unchanged. A
+   same-length write followed by timestamp restoration can therefore
+   be missed before the new range ledger sees it. Use stronger change
+   evidence or compare the mapped ranges for these files. Source
+   review. Native APFS execution is needed. See
+   `scanners/src/snapshots/macos.rs`, `written_over`.
+
+### Low severity
+
+7. **Snapshot inventory errors look like an empty volume.** The
+   inventory worker converts a listing error into the same reply as
+   an ineligible root. The viewer records the inventory as checked
+   and supplies neither a reason nor an inventory retry for that
+   tree. Distinguish no eligible volume, a successful empty
+   inventory, and a failed listing. Report the error and allow a
+   later retry. Source review. See `scanners/src/rescan.rs`,
+   `spawn_snapshot_inventory` and `finish`.
+
+### Verification and limits
+
+The locked Linux GNU workspace suite passed 781 tests with six ignored.
+The additional probes used an injected snapshot tree, an in-memory
+subtree, and a controlled volume provider. Formatting and diff checks
+passed. The probes establish control flow and debug-build reclamation
+cost. Native APFS data and timing, release graft and deletion latency,
+and behavior on Windows and Wayland remain unverified. The earlier
+Windows directory-ID item remains open separately.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.
