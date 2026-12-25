@@ -5,12 +5,13 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx,
-    GetFileInformationByHandle, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
+    SetFileInformationByHandle,
 };
 
 use super::{FileToDelete, Tally, changed, check_identity};
@@ -22,11 +23,18 @@ pub struct Identity {
     entry: FileId,
 }
 
+impl Identity {
+    pub(super) fn is_folder(&self) -> bool {
+        self.entry.directory
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileId {
     volume: u32,
     index: u64,
     created: u64,
+    directory: bool,
 }
 
 fn file_id(file: &File) -> io::Result<FileId> {
@@ -38,6 +46,10 @@ fn file_id(file: &File) -> io::Result<FileId> {
     // SAFETY: the successful call filled the output buffer.
     let info = unsafe { info.assume_init() };
     Ok(FileId {
+        // Use the same handle and reparse policy as the recursive removal below.
+        directory: info.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY,
         volume: info.dwVolumeSerialNumber,
         index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
         created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
@@ -107,8 +119,9 @@ pub(super) fn remove(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
     let (root, path) = target_path(file)?;
     let ancestors = lock_ancestors(&path)?;
     let handle = open_for_delete(&path)?;
-    check_identity(file, &identity_of(root, &ancestors, &handle)?)?;
-    if real_directory(&handle)? {
+    let current = identity_of(root, &ancestors, &handle)?;
+    check_identity(file, &current)?;
+    if current.is_folder() {
         remove_tree(path, handle, tally)
     } else {
         delete(&handle)?;

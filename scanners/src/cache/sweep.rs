@@ -15,9 +15,10 @@
 //!   The room bounds what such files can cost.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::{HeaderError, Stamp, VERSION, read_header};
+use super::{HeaderError, MAGIC, Stamp, VERSION, read_header};
 
 /// The most the saved scans may take together, in bytes. A whole terabyte disk's file is
 /// 10–60 MB (61 MB for this Mac's `/`, its 830k APFS clones kept one by one), so this holds a
@@ -36,6 +37,22 @@ pub struct Removed {
     pub path: PathBuf,
     pub bytes: u64,
     pub why: &'static str,
+}
+
+// DUSCAPE_CACHE_DIR may be shared with other applications. Neither a suffix nor
+// a dead pid establishes that a file belongs to the recorder.
+fn scan_name(name: &str) -> bool {
+    name.strip_suffix(".scan").is_some_and(|key| {
+        key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(super) fn has_magic(path: &Path) -> bool {
+    let mut magic = [0; MAGIC.len()];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && &magic == MAGIC
 }
 
 /// Remove from `dir` what cannot be used again, and then the least recently saved scans while
@@ -61,12 +78,12 @@ pub fn sweep(dir: &Path, now: &Stamp, keep: &str, room: u64) -> Vec<Removed> {
         }
         let bytes = meta.len();
         if name.ends_with(".part") {
-            if part_is_abandoned(name, &meta) {
+            if part_is_abandoned(name, &meta) && has_magic(&path) {
                 remove(&path, bytes, "a recording cut short", &mut removed);
             }
             continue;
         }
-        if !name.ends_with(".scan") || name == keep {
+        if !scan_name(name) || name == keep {
             if name == keep {
                 kept.push((u64::MAX, bytes, path));
             }
@@ -111,9 +128,12 @@ pub fn clear(dir: &Path) -> Vec<Removed> {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if name.ends_with(".scan") {
+        if !meta.is_file() {
+            continue;
+        }
+        if scan_name(name) && has_magic(&path) {
             remove(&path, meta.len(), "cleared", &mut removed);
-        } else if name.ends_with(".part") && part_is_abandoned(name, &meta) {
+        } else if part_is_abandoned(name, &meta) && has_magic(&path) {
             remove(&path, meta.len(), "a recording cut short", &mut removed);
         }
     }
@@ -146,7 +166,7 @@ fn judge(path: &Path, now: &Stamp) -> Judged {
     };
     let stamp = match read_header(&mut file) {
         Ok((_, stamp)) => stamp,
-        Err(HeaderError::NotAScan) => return Judged::Dead("not a saved scan"),
+        Err(HeaderError::NotAScan) => return Judged::Foreign,
         Err(HeaderError::Damaged) => return Judged::Dead("a damaged header"),
         Err(HeaderError::OtherVersion(version)) if version < VERSION => {
             return Judged::Dead("an older format, which this build cannot read");
@@ -166,18 +186,28 @@ fn judge(path: &Path, now: &Stamp) -> Judged {
     Judged::Live(stamp.saved_at)
 }
 
-/// Whether a recording's part file (`<key>.scan.<pid>.part`) belongs to no live process. A
+/// Match the recorder's complete `<key>.scan.<sequence>.<pid>.part` name.
+fn part_is_abandoned(name: &str, meta: &fs::Metadata) -> bool {
+    let Some((base, pid)) = name.strip_suffix(".part").and_then(|s| s.rsplit_once('.')) else {
+        return false;
+    };
+    let Some((scan, sequence)) = base.rsplit_once('.') else {
+        return false;
+    };
+    scan_name(scan)
+        && (sequence == "0" || !sequence.starts_with(['0', '+']))
+        && sequence.parse::<u64>().is_ok()
+        && !pid.starts_with(['0', '+'])
+        && pid
+            .parse::<i32>()
+            .is_ok_and(|pid| pid > 0 && abandoned(pid, meta))
+}
+
+/// Whether a recording's part file belongs to no live process. A
 /// dead process's pid taken by a live one keeps its part file until that one ends too: the
 /// cost of asking by pid, which needs no lock file.
 #[cfg(unix)]
-fn part_is_abandoned(name: &str, _meta: &fs::Metadata) -> bool {
-    let Some(pid) = name
-        .strip_suffix(".part")
-        .and_then(|rest| rest.rsplit('.').next())
-        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
-    else {
-        return false;
-    };
+fn abandoned(pid: i32, _meta: &fs::Metadata) -> bool {
     if pid == std::process::id() as libc::pid_t {
         // This process's own: a recording of another folder may be under way.
         return false;
@@ -189,7 +219,7 @@ fn part_is_abandoned(name: &str, _meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(unix))]
-fn part_is_abandoned(_name: &str, meta: &fs::Metadata) -> bool {
+fn abandoned(_pid: i32, meta: &fs::Metadata) -> bool {
     meta.modified()
         .ok()
         .and_then(|modified| modified.elapsed().ok())

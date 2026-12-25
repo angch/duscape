@@ -83,6 +83,128 @@ fn meta(size: u64, is_dir: bool) -> EntryMeta {
     }
 }
 
+#[test]
+fn a_partial_fill_redraws_descendants_and_immediately_requests_their_archives() {
+    use libduscape::DirEntries;
+
+    let root = on_disk("partial-fill");
+    let folder = root.join("sub");
+    fs::create_dir(&folder).unwrap();
+    let zip = libduscape::archive::stored_zip(&[("child.txt", b"contents")]);
+    fs::write(folder.join("app.zip"), &zip).unwrap();
+    let mut saved = DirEntries::new(Arc::from(folder.as_path()));
+    saved.unlisted.add(&meta(8192, false));
+    let mut tree = FileTree::new(Folder::new(&root), &root);
+    tree.add_dir_entries(saved);
+    let mut viewer = Viewer::new(&root, SizeKind::Apparent, 1);
+    viewer.set_tree_view(true);
+    viewer.set_pixel_scale(1.0);
+    viewer.resize(1200.0, 800.0);
+    viewer.finish_scan(tree);
+    viewer.toggle_row(0);
+    assert_eq!(viewer.rows().len(), 1);
+    let (tx, rx) = mpsc::channel();
+    let rescanner = Rescanner::new(
+        options(),
+        Arc::clone(&viewer.running),
+        move |id, outcome| {
+            let _ = tx.send((id, outcome));
+        },
+    );
+    assert!(
+        viewer
+            .rescans
+            .start_fill(&rescanner, &viewer.tree, ScanFocus::default())
+    );
+    viewer.enable_rescans(rescanner);
+    let next = || {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("worker response")
+    };
+    let (id, Outcome::Filled(listings, _)) = next() else {
+        panic!("fill expected")
+    };
+    // Hold the end-of-fill notification until the nested ZIP has actually loaded.
+    viewer.rescan_done(id, Outcome::Filled(listings, Some(5)));
+    assert_eq!(viewer.rows().len(), 2);
+    assert!(!viewer.nested().is_empty());
+    loop {
+        let (worker, result) = next();
+        if matches!(result, Outcome::Archives(_)) {
+            viewer.rescan_done(worker, result);
+            break;
+        }
+    }
+    assert!(
+        viewer
+            .tree
+            .contains_path(&["sub".into(), "app.zip".into(), "child.txt".into()])
+    );
+    viewer.rescan_done(id, Outcome::Filled(Vec::new(), None));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn desktop_refines_both_initial_and_replacement_trees_and_ignores_late_results() {
+    use duscape_scan::refine::{Found, FoundFile, SmallFiles};
+    use libduscape::DirEntries;
+
+    let root = on_disk("desktop-refine");
+    let pending = || {
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        let mut small = SmallFiles::default();
+        for folder in ["big", "small"] {
+            let mut listing = DirEntries::new(Arc::from(root.join(folder)));
+            listing.push(OsStr::new("inside"), meta(8192, false));
+            listing.later.push(0);
+            small.note(&listing);
+            tree.add_dir_entries(listing);
+        }
+        (tree, small)
+    };
+    let shared = || {
+        ["big", "small"]
+            .map(|folder| Found {
+                dir: Arc::from(root.join(folder)),
+                files: vec![FoundFile {
+                    name: "inside".into(),
+                    sizes: libduscape::model::Sizes::new(8192, 4096),
+                    identity: 77,
+                }],
+            })
+            .into()
+    };
+    let mut viewer = Viewer::new(&root, SizeKind::Disk, 1);
+    // Supply deterministic FIEMAP replies even on filesystems without reflinks.
+    viewer.refiner = Some(Refiner::new(
+        1,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    ));
+    let (tree, small) = pending();
+    viewer.finish_scan_with(tree, small);
+    viewer.refined(1, shared(), None);
+    assert_eq!(viewer.tree.get_total_size(), 8192);
+    let (tx, rx) = mpsc::channel();
+    viewer.enable_rescans(Rescanner::new(
+        options(),
+        Arc::clone(&viewer.running),
+        move |id, _| {
+            let _ = tx.send(id);
+        },
+    ));
+    viewer.rescan_all();
+    let id = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (tree, small) = pending();
+    viewer.rescan_done(id, Outcome::Scanned(Box::new(tree), Duration::ZERO, small));
+    viewer.refined(1, shared(), None);
+    assert_eq!(viewer.tree.get_total_size(), 16384);
+    viewer.refined(2, shared(), None);
+    assert_eq!(viewer.tree.get_total_size(), 8192);
+    assert!(viewer.tree.needs_recount(&["small".into()]));
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A finished scan of: `big/` (a 600, b 300), `medium.txt` 400, `small/` (c 100), `tiny.bin` 50.
 fn viewer() -> Viewer {
     let root = Path::new(ROOT);
@@ -2266,6 +2388,42 @@ mod carried_over {
     }
 
     #[test]
+    fn a_shift_run_cannot_restore_a_replaced_mark_or_anchor_after_a_rescan() {
+        for lost_anchor in [false, true] {
+            let dir = on_disk("shift_replaced");
+            let (mut viewer, rescans) = with_rescans(&dir);
+            viewer.reveal(vec!["big".into()], true);
+            ctrl_click(&mut viewer, "medium.txt");
+            viewer.arrow(Direction::Down, true);
+            assert_eq!(marks(&viewer), ["big", "medium.txt", "small"]);
+            let lost = if lost_anchor { "medium.txt" } else { "big" };
+            if lost_anchor {
+                fs::remove_file(dir.join(lost)).unwrap();
+            } else {
+                fs::remove_dir_all(dir.join(lost)).unwrap();
+            }
+            rescan_all(&mut viewer, &rescans);
+            assert!(!viewer.is_marked(OsStr::new(lost)));
+            fs::write(dir.join(lost), vec![b'x'; 4000]).unwrap();
+            rescan_all(&mut viewer, &rescans);
+            viewer.arrow(Direction::Down, true);
+            let kept = if lost_anchor { "big" } else { "medium.txt" };
+            assert_eq!(marks(&viewer), [kept, "small", "tiny.txt"]);
+            assert_eq!(
+                viewer.target_paths(),
+                [dir.join(kept), dir.join("small"), dir.join("tiny.txt")]
+            );
+            assert!(
+                !viewer
+                    .targets()
+                    .iter()
+                    .any(|file| file.full_path() == dir.join(lost))
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn deleting_all_that_is_shown_zoomed_empties_the_board() {
         let mut viewer = viewer();
         viewer.zoom_in();
@@ -2356,6 +2514,32 @@ mod carried_over {
         ::std::thread::sleep(PEEK + Duration::from_millis(10));
         assert!(viewer.peek_tick());
         assert_eq!(viewer.shown().expect("shown").0, [name]);
+    }
+
+    #[test]
+    fn a_rescan_updates_the_peek_without_pointer_motion() {
+        let dir = on_disk("peek_changed");
+        let path = dir.join("medium.txt");
+        let (mut viewer, rescans) = with_rescans(&dir);
+        peek_at(&mut viewer, "medium.txt");
+        assert_eq!(viewer.shown_entry().unwrap().size, 2000);
+        fs::write(&path, vec![b'x'; 1600]).unwrap();
+        rescan_all(&mut viewer, &rescans);
+        assert_eq!(viewer.shown_entry().unwrap().size, 1600);
+        let (generation, requested) = viewer.wanted_preview().unwrap();
+        assert_eq!(requested, path);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), vec![b'x'; 512]).unwrap();
+        rescan_all(&mut viewer, &rescans);
+        let shown = viewer.shown_entry().unwrap();
+        assert_eq!(shown.name, "medium.txt");
+        assert_eq!(shown.file_type, FileType::Folder);
+        assert_eq!(shown.size, 512);
+        assert_eq!(viewer.peek_due(), None);
+        assert_eq!(viewer.wanted_preview(), None);
+        assert!(!viewer.preview_ready(generation, Preview::Info("late".into())));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

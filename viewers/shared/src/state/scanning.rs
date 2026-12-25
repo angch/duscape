@@ -4,6 +4,7 @@
 use ::std::ffi::OsString;
 use ::std::mem::ManuallyDrop;
 use ::std::path::PathBuf;
+use duscape_scan::refine::{Found, SmallFiles};
 use duscape_scan::rescan::Outcome;
 use libduscape::tiles::FileType;
 use libduscape::{DirSummary, FileTree};
@@ -36,7 +37,12 @@ impl Viewer {
     }
 
     /// The finished tree takes the outline's place, keeping the user where they are.
-    pub fn finish_scan(&mut self, mut tree: FileTree) {
+    pub fn finish_scan(&mut self, tree: FileTree) {
+        self.finish_scan_with(tree, SmallFiles::default());
+    }
+
+    /// Display the tree before running its deferred shared-extent probes.
+    pub fn finish_scan_with(&mut self, mut tree: FileTree, small: SmallFiles) {
         tree.adopt_navigation_from(&self.tree);
         self.entries_scanned = tree.get_total_descendants();
         let was = self.tree.current_folder_names.clone();
@@ -50,6 +56,9 @@ impl Viewer {
         self.refresh_steady();
         if self.selected.is_none() {
             self.select_first();
+        }
+        if let Some(refiner) = &mut self.refiner {
+            refiner.start(small, self.scan_focus.clone());
         }
         // A tree read from the saved scan as it was is brought up to date behind itself.
         if self.tree.from_saved_scan
@@ -75,6 +84,15 @@ impl Viewer {
         }
         // The archive pass may have just started: what is on screen is what it reads first.
         self.want_visible_archives();
+    }
+
+    /// Like the terminal, update the current layout only for findings in this subtree.
+    pub fn refined(&mut self, generation: u64, found: Vec<Found>, left: Option<usize>) {
+        if let Some(refiner) = &mut self.refiner
+            && refiner.apply(&mut self.tree, generation, found, left)
+        {
+            self.refresh_steady();
+        }
     }
 
     // ---------------------------------------------------------------- rescans
@@ -144,19 +162,25 @@ impl Viewer {
         if let Some(old) = finished.old {
             drop_later(old);
         }
-        if let Some((duration, _small)) = finished.whole {
+        if let Some((duration, small)) = finished.whole {
             self.scan_took = Some(duration);
             self.entries_scanned = self.tree.get_total_descendants();
+            if let Some(refiner) = &mut self.refiner {
+                refiner.start(small, self.scan_focus.clone());
+            }
+        } else if let Some(folder) = finished.refined_folder
+            && let Some(refiner) = &mut self.refiner
+        {
+            refiner.skip(folder);
         }
-        // A fill's batch changes no size and moves nothing: only the folder shown, if it was
-        // among those filled, is laid out again, and the preview is left as it is.
+        // Filling a descendant can change nested tiles and expanded list rows.
         if let Some((filled, left)) = finished.filled {
             let here = self.tree.get_current_path();
-            if filled.contains(&here) {
+            if filled.iter().any(|folder| folder.starts_with(&here)) {
                 self.refresh_steady();
             }
-            // The last batch is the fill's end, and the snapshots' folder may come next.
-            if left.is_none() {
+            // A fill can take minutes. Hand new ZIPs to the reader as they appear.
+            if left.is_none() || !self.tree.archives().is_empty() {
                 self.start_idle();
             }
             return;

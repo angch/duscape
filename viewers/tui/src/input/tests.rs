@@ -70,6 +70,7 @@ fn delete_mode_n_returns_to_normal() {
     let mut app = test_app(80, 24);
     app.loaded = true; // Nothing is offered for deletion before the scan is done.
     let file = libduscape::FileToDelete {
+        inside_archive: false,
         identity: None,
         path_in_filesystem: PathBuf::from("/tmp"),
         path_to_file: vec!["file".into()],

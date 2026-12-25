@@ -233,6 +233,43 @@ fn a_zip64_index_is_read() {
     let _ = ::std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn zip64_is_found_with_classic_counts_or_a_full_length_comment() {
+    let dir = temp("zip64_locator");
+    let path = dir.join("stream.zip");
+    let entries = [entry("note", b"contents", false)];
+    // Info-ZIP reading standard input keeps real figures in the classic end record.
+    let mut streamed = zip(b"", &entries, b"", true);
+    let classic = zip(b"", &entries, b"", false);
+    let end = streamed.len() - 22;
+    streamed[end..].copy_from_slice(&classic[classic.len() - 22..]);
+    let commented = zip(b"", &entries, &vec![b'x'; usize::from(u16::MAX)], true);
+    for bytes in [streamed, commented] {
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(paths(&read_index(&path).unwrap().members), ["note"]);
+        let (data, _) = read_member(&path, &["note".into()], 100).unwrap();
+        assert_eq!(data, b"contents");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_locator_signature_in_a_classic_entry_comment_is_not_a_zip64_record() {
+    let dir = temp("classic_comment");
+    let path = dir.join("classic.zip");
+    let mut bytes = zip(b"", &[entry("note", b"contents", false)], b"", false);
+    let end = bytes.len() - 22;
+    let central = end - 46 - "note".len();
+    let mut comment = [0; 20];
+    comment[..4].copy_from_slice(&super::ZIP64_LOCATOR.to_le_bytes());
+    bytes[central + 32..central + 34].copy_from_slice(&20u16.to_le_bytes());
+    bytes[end + 12..end + 16].copy_from_slice(&((end - central + 20) as u32).to_le_bytes());
+    bytes.splice(end..end, comment);
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(paths(&read_index(&path).unwrap().members), ["note"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A name the archive does not mark as UTF-8, and that is not, is code page 437's.
 #[test]
 fn an_old_name_is_read_as_code_page_437() {
@@ -439,4 +476,32 @@ fn an_archive_reader_refuses_a_named_pipe() {
     );
     assert!(read_member(&pipe, &["file".into()], 64).is_err());
     ::std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_symlinks_remain_leaves() {
+    let dir = temp("symlink");
+    let archive = dir.join("actual.zip");
+    let alias = dir.join("alias.zip");
+    std::fs::write(&archive, super::stored_zip(&[("inner", b"hello")])).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&archive, &alias).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&archive, &alias) {
+        // Creating symlinks requires Developer Mode or a privileged account.
+        assert_eq!(error.raw_os_error(), Some(1314));
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    assert!(read_index(&archive).is_ok());
+    assert!(read_index(&alias).is_err());
+    assert!(read_member(&alias, &["inner".into()], 100).is_err());
+    assert_eq!(archive_of(&alias), None);
+    assert_eq!(member_of(&alias.join("inner")), None);
+    assert_eq!(super::on_disk(&alias), alias);
+    assert!(
+        crate::os::open_regular(&alias).is_ok(),
+        "a plain preview can follow the link"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

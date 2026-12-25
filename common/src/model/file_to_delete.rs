@@ -14,6 +14,8 @@ pub struct FileToDelete {
     pub size: u128,
     /// Both of its sizes, for what deleting it frees.
     pub sizes: Sizes,
+    /// A virtual member stays ineligible even if a real directory replaces its archive.
+    pub inside_archive: bool,
     /// Identity captured before the viewer presents its confirmation. Direct callers can
     /// leave this empty to request deletion of the entry currently at the supplied path.
     pub identity: Option<Result<crate::delete::Identity, std::io::ErrorKind>>,
@@ -24,18 +26,16 @@ impl FileToDelete {
     /// `[name]` for one of the folder's own entries — ready to confirm and delete.
     #[must_use]
     pub fn in_current_tree(tree: &FileTree, relative: &[OsString], entry: &FileMetadata) -> Self {
-        let sizes = tree
-            .get_current_folder()
-            .path(relative)
-            .map_or_default(FileOrFolder::sizes);
-        let mut target = Self::selection(
-            tree,
-            relative,
-            entry.file_type,
-            entry.descendants,
-            entry.size,
-            sizes,
-        );
+        let mut target = Self::unconfirmed(tree, relative).unwrap_or_else(|| {
+            Self::selection(
+                tree,
+                relative,
+                entry.file_type,
+                entry.descendants,
+                entry.size,
+                Sizes::ZERO,
+            )
+        });
         target.capture_identity();
         target
     }
@@ -47,6 +47,8 @@ impl FileToDelete {
         let entry = tree.get_current_folder().path(relative)?;
         let (kind, descendants) = match entry {
             FileOrFolder::File(_) => (FileType::File, None),
+            // A virtual folder represents a single file when deleting it.
+            FileOrFolder::Folder(folder) if folder.is_archive() => (FileType::File, None),
             FileOrFolder::Folder(folder) => (FileType::Folder, Some(folder.num_descendants)),
         };
         let sizes = entry.sizes();
@@ -71,6 +73,9 @@ impl FileToDelete {
         let mut path_to_file = Vec::with_capacity(tree.current_folder_names.len() + relative.len());
         path_to_file.extend(tree.current_folder_names.iter().cloned());
         path_to_file.extend(relative.iter().cloned());
+        let inside_archive = path_to_file.split_last().is_some_and(|(_, parents)| {
+            !parents.is_empty() && tree.archive_depth(parents).is_some()
+        });
         Self {
             path_in_filesystem: tree.path_in_filesystem.clone(),
             path_to_file,
@@ -78,13 +83,27 @@ impl FileToDelete {
             num_descendants,
             size,
             sizes,
+            inside_archive,
             identity: None,
         }
     }
 
     /// Capture the identity before presenting the confirmation. May wait on disk.
     pub fn capture_identity(&mut self) {
-        self.identity = Some(crate::delete::identity(self).map_err(|error| error.kind()));
+        let _ = self.try_capture_identity();
+    }
+
+    pub(crate) fn try_capture_identity(&mut self) -> std::io::Result<()> {
+        match crate::delete::identity(self) {
+            Ok(identity) => {
+                self.identity = Some(Ok(identity));
+                Ok(())
+            }
+            Err(error) => {
+                self.identity = Some(Err(error.kind()));
+                Err(error)
+            }
+        }
     }
 
     pub fn full_path(&self) -> PathBuf {

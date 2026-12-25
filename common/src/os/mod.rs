@@ -69,6 +69,16 @@ pub fn scan_root(path: PathBuf) -> PathBuf {
 
 /// Open a regular file for background inspection without waiting for a FIFO writer.
 pub(crate) fn open_regular(path: &Path) -> ::std::io::Result<::std::fs::File> {
+    open_checked(path, true)
+}
+
+/// Archive links stay files in the tree. Member lookup and rescans likewise
+/// recognize only real files as archive boundaries. Ordinary previews follow links.
+pub(crate) fn open_archive(path: &Path) -> ::std::io::Result<::std::fs::File> {
+    open_checked(path, false)
+}
+
+fn open_checked(path: &Path, follow_links: bool) -> ::std::io::Result<::std::fs::File> {
     // Reject known special files before opening them, then check the opened object in case
     // the path changed. On Unix a FIFO substituted in between cannot block the open.
     let check = |metadata: &::std::fs::Metadata| {
@@ -81,17 +91,32 @@ pub(crate) fn open_regular(path: &Path) -> ::std::io::Result<::std::fs::File> {
             ))
         }
     };
-    check(&::std::fs::metadata(path)?)?;
+    let metadata = if follow_links {
+        ::std::fs::metadata(path)?
+    } else {
+        ::std::fs::symlink_metadata(path)?
+    };
+    check(&metadata)?;
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags};
-        ::std::fs::File::from(rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
+        let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if !follow_links {
+            flags |= OFlags::NOFOLLOW;
+        }
+        ::std::fs::File::from(rustix::fs::open(path, flags, Mode::empty())?)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = {
+        use ::std::os::windows::fs::OpenOptionsExt;
+        use ::windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let mut options = ::std::fs::OpenOptions::new();
+        if !follow_links {
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        options.read(true).open(path)?
+    };
+    #[cfg(not(any(unix, windows)))]
     let file = ::std::fs::File::open(path)?;
     check(&file.metadata()?)?;
     Ok(file)

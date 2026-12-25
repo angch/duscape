@@ -33,7 +33,7 @@ pub const TITLE_BAR: f64 = 32.0;
 
 /// What comes to the loop.
 pub enum Msg {
-    Input(Input),
+    Input(Input, Instant),
     /// From the scan of this number, or a rescan of what it found.
     Scan(u64, Report),
     Preview(u64, Preview, Option<Rgba>),
@@ -54,11 +54,55 @@ enum Dialog {
         files: Vec<FileToDelete>,
         permanently: bool,
         question: Question,
+        presented: Option<Instant>,
     },
     Notice {
         title: String,
         detail: String,
     },
+}
+
+impl Dialog {
+    fn confirm(files: Vec<FileToDelete>, permanently: bool) -> Self {
+        Self::Confirm {
+            question: deleting::confirmation(&files, permanently),
+            files,
+            permanently,
+            presented: None,
+        }
+    }
+
+    fn presented(&mut self, at: Instant) {
+        if let Self::Confirm { presented, .. } = self {
+            presented.get_or_insert(at);
+        }
+    }
+
+    /// Input may already be queued when preparation finishes, or arrive during the paint.
+    /// Only an affirmative answer received after this question's first frame counts.
+    fn response(&self, input: Input, received: Instant, buttons: &[(Rect, bool)]) -> Option<bool> {
+        let yes = match input {
+            Input::Key { keysym, .. } => match (keysym, char::from_u32(keysym)) {
+                (keys::RETURN | keys::KP_ENTER, _) | (_, Some('y' | 'Y')) => true,
+                (keys::ESCAPE, _) | (_, Some('n' | 'N' | 'q')) => false,
+                _ => return None,
+            },
+            Input::Button {
+                button: Button::Left,
+                x,
+                y,
+                ..
+            } => part_at(buttons, x, y)?,
+            _ => return None,
+        };
+        match self {
+            Self::None => None,
+            Self::Confirm { presented, .. } if yes => presented
+                .is_some_and(|shown| received > shown)
+                .then_some(true),
+            _ => Some(yes),
+        }
+    }
 }
 
 /// The context menu, while it is open: where it was opened, what it offers (from
@@ -140,7 +184,7 @@ impl App {
         let (tx, rx) = channel();
         let events = tx.clone();
         let backend = backend::open("duscape", WINDOW_SIZE, MIN_SIZE, move |input| {
-            let _ = events.send(Msg::Input(input));
+            let _ = events.send(Msg::Input(input, Instant::now()));
         })?;
         let (width, height, scale) = backend.size();
         let canvas = Canvas::new(
@@ -399,6 +443,9 @@ impl App {
             Vec::new()
         };
         self.backend.present(&self.canvas)?;
+        if self.canvas.width > 0 && self.canvas.height > 0 {
+            self.dialog.presented(Instant::now());
+        }
         if title != self.title {
             self.backend.set_title(title)?;
             self.title = title.to_string();
@@ -429,7 +476,7 @@ impl App {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            Msg::Input(input) => self.input(input),
+            Msg::Input(input, received) => self.input(input, received),
             Msg::Scan(scan_id, report) => self.scan_report(scan_id, report),
             Msg::Preview(generation, preview, picture) => {
                 if self.viewer.preview_ready(generation, preview) {
@@ -441,11 +488,7 @@ impl App {
                 self.dirty = true;
                 if let Some(result) = self.viewer.prepared(reply) {
                     self.dialog = match result {
-                        Ok(files) => Dialog::Confirm {
-                            question: deleting::confirmation(&files, permanently),
-                            files,
-                            permanently,
-                        },
+                        Ok(files) => Dialog::confirm(files, permanently),
                         Err(detail) => Dialog::Notice {
                             title: "This cannot be deleted".to_string(),
                             detail,
@@ -491,7 +534,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn input(&mut self, input: Input) {
+    fn input(&mut self, input: Input, received: Instant) {
         // While a delete runs, Esc or the box's Cancel stops it and no other key or click is
         // taken: the tree still holds what is going. The window's own events go on.
         if self.viewer.deleting().is_some() {
@@ -517,6 +560,14 @@ impl App {
                 _ => return self.window_input(input),
             };
             self.dirty |= cancel;
+            return;
+        }
+        if !matches!(self.dialog, Dialog::None)
+            && matches!(input, Input::Key { .. } | Input::Button { .. })
+        {
+            if let Some(confirmed) = self.dialog.response(input, received, &self.buttons) {
+                self.answer(confirmed);
+            }
             return;
         }
         self.window_input(input);
@@ -599,14 +650,6 @@ impl App {
         if self.popup.is_some() {
             return self.popup_key(keysym);
         }
-        if !matches!(self.dialog, Dialog::None) {
-            match (keysym, ch) {
-                (keys::RETURN | keys::KP_ENTER, _) | (_, Some('y' | 'Y')) => self.answer(true),
-                (keys::ESCAPE, _) | (_, Some('n' | 'N' | 'q')) => self.answer(false),
-                _ => {}
-            }
-            return;
-        }
         if self.chooser.is_some() {
             return self.chooser_key(keysym, ch);
         }
@@ -634,14 +677,6 @@ impl App {
     fn button(&mut self, button: Button, x: f64, y: f64, mods: Mods) {
         if self.popup.is_some() {
             return self.popup_click(button, x, y, mods);
-        }
-        if !matches!(self.dialog, Dialog::None) {
-            if button == Button::Left
-                && let Some(confirms) = part_at(&self.buttons, x, y)
-            {
-                self.answer(confirms);
-            }
-            return;
         }
         if y < self.viewer.top_inset {
             self.title_bar_click(button, x, y);
@@ -784,8 +819,12 @@ impl App {
                 self.viewer.absorb_summaries(summaries);
                 self.outline_behind = true;
             }
-            Some(Report::Done(tree)) => {
-                self.viewer.finish_scan(*tree);
+            Some(Report::Refined(generation, found, left)) => {
+                self.viewer.refined(generation, found, left);
+                self.changed();
+            }
+            Some(Report::Done(tree, small)) => {
+                self.viewer.finish_scan_with(*tree, small);
                 self.changed();
                 if self.snapshot.is_some() {
                     // Long enough for the preview of what is in hand to arrive.
@@ -1095,4 +1134,49 @@ fn shared_key(keysym: u32) -> Option<Key> {
         0..0x100 => Key::Char(char::from_u32(keysym)?),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delete_requires_input_received_after_its_first_frame() {
+        let key = |keysym| Input::Key {
+            keysym,
+            mods: Mods::default(),
+        };
+        let buttons = [(Rect::new(0., 0., 10., 10.), true)];
+        let queued = Instant::now();
+        let shown = queued + Duration::from_millis(1);
+        let fresh = shown + Duration::from_millis(1);
+        for permanently in [false, true] {
+            for input in [
+                key(keys::RETURN),
+                key(keys::KP_ENTER),
+                key(u32::from('y')),
+                Input::Button {
+                    button: Button::Left,
+                    x: 5.,
+                    y: 5.,
+                    mods: Mods::default(),
+                },
+            ] {
+                // Either order of input and the preparation reply, drained in one frame.
+                assert_eq!(Dialog::None.response(input, queued, &buttons), None);
+                let mut question = Dialog::confirm(Vec::new(), permanently);
+                assert_eq!(question.response(input, queued, &buttons), None);
+                assert_eq!(
+                    question.response(key(keys::ESCAPE), queued, &buttons),
+                    Some(false)
+                );
+                question.presented(shown);
+                // An event that arrived during painting may be received in the next batch.
+                assert_eq!(question.response(input, queued, &buttons), None);
+                assert_eq!(question.response(input, shown, &buttons), None);
+                question.presented(fresh);
+                assert_eq!(question.response(input, fresh, &buttons), Some(true));
+            }
+        }
+    }
 }

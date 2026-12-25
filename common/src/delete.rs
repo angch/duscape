@@ -23,7 +23,9 @@ pub fn prepare(files: &mut [FileToDelete], cancelled: impl Fn() -> bool) -> Resu
         if let Some(why) = refused(std::slice::from_ref(file)) {
             return Err(why);
         }
-        file.capture_identity();
+        file.try_capture_identity().map_err(|error| {
+            format!("Could not confirm {}: {error}", file.full_path().display())
+        })?;
     }
     Ok(!cancelled())
 }
@@ -64,6 +66,12 @@ pub fn refused(files: &[FileToDelete]) -> Option<String> {
     // An archive's entry is no file on disk: the archive is one file, deleted whole or changed
     // with an archive tool.
     files.iter().find_map(|file| {
+        if file.inside_archive {
+            return Some(format!(
+                "{} is inside an archive: delete the archive, or change it with an archive tool",
+                name(file)
+            ));
+        }
         let (archive, _) = crate::archive::member_of(&file.full_path())?;
         Some(format!(
             "{} is inside {}, an archive: delete the archive, or change it with an archive tool",
@@ -175,6 +183,12 @@ mod platform {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Identity;
 
+    impl Identity {
+        pub(super) fn is_folder(&self) -> bool {
+            false
+        }
+    }
+
     pub(super) fn identity(_: &FileToDelete) -> io::Result<Identity> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -191,7 +205,13 @@ pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
     if let Some(why) = misnamed(file) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
-    platform::identity(file)
+    let current = platform::identity(file)?;
+    // The scan may already be stale when the worker first reaches disk. A prompt
+    // for a file can never authorize a recursive operation on its replacement.
+    if current.is_folder() != (file.file_type == crate::tiles::FileType::Folder) {
+        return Err(changed());
+    }
+    Ok(current)
 }
 
 /// Revalidate a confirmation before handing its pathname to an operating system Trash API.
@@ -231,6 +251,7 @@ mod tests {
 
     fn to_delete(root: PathBuf, path: &[&str], file_type: FileType) -> FileToDelete {
         FileToDelete {
+            inside_archive: false,
             identity: None,
             path_in_filesystem: root,
             path_to_file: path.iter().map(OsString::from).collect(),
@@ -239,6 +260,45 @@ mod tests {
             size: 0,
             sizes: Sizes::ZERO,
         }
+    }
+
+    #[test]
+    fn an_expanded_archive_is_confirmed_as_one_file_only() {
+        let dir =
+            ::std::env::temp_dir().join(format!("duscape-archive-kind-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let name = "app.zip";
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            crate::archive::stored_zip(&[("inside", b"contents")]),
+        )
+        .unwrap();
+        let mut tree = crate::FileTree::new(crate::Folder::new(&dir), &dir);
+        tree.add_entry(Default::default(), &tree.path_in_filesystem.join(name));
+        assert!(tree.expand_archive(
+            name.as_ref(),
+            &crate::archive::read_index(&path).unwrap().members
+        ));
+        let mut files = [FileToDelete::unconfirmed(&tree, &[name.into()]).unwrap()];
+        assert_eq!(files[0].file_type, FileType::File);
+        assert_eq!(files[0].num_descendants, None);
+        assert_eq!(super::prepare(&mut files, || false), Ok(true));
+        super::verify_target(&files[0]).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "unrelated").unwrap();
+        fs::write(path.join("inside"), "another real file").unwrap();
+        tree.enter_folder(name.as_ref());
+        let mut member = FileToDelete::unconfirmed(&tree, &["inside".into()]).unwrap();
+        assert!(super::prepare(std::slice::from_mut(&mut member), || false).is_err());
+        assert!(remove(&member).is_err());
+        assert!(path.join("inside").exists());
+        assert!(super::prepare(&mut files, || false).is_err());
+        assert!(super::verify_target(&files[0]).is_err());
+        assert!(remove(&files[0]).is_err());
+        assert!(path.join("keep").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

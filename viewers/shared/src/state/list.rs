@@ -58,20 +58,28 @@ impl Viewer {
         // A row that has gone (a delete, a rescan, a folder closed over it) leaves the cursor on
         // the entry in hand's own row: placed there, not picked, so a Ctrl+click after it does not
         // sweep a whole folder into the marks for a file that was in it.
-        if self
-            .cursor
-            .as_ref()
-            .is_some_and(|cursor| !self.rows.iter().any(|row| &row.path == cursor))
-        {
+        let gone = |path: &[OsString]| !self.rows.iter().any(|row| row.path == path);
+        if self.cursor.as_deref().is_some_and(gone) {
             self.cursor = self.selected.clone().map(|name| vec![name]);
             self.chosen = false;
+            self.anchor = None;
+            self.mark_run = None;
         }
-        // What the pointer rests on may have gone too: the details panel is not to go on
-        // describing it.
-        if let Some((path, _)) = &self.peek
-            && self.tree.get_current_folder().path(path).is_none()
-        {
-            self.drop_peek();
+        // Extending or reversing a Shift run replays its original marks. A vanished
+        // row must stay out even if a replacement later appears at the same path.
+        if self.anchor != self.cursor && self.anchor.as_deref().is_some_and(gone) {
+            self.anchor = None;
+            self.mark_run = None;
+        } else if let Some(base) = &mut self.mark_run {
+            base.retain(|path| self.marked.contains(path));
+        }
+        // A stationary pointer gets no new peek tick. Resolve its details again even
+        // when the name survives: the file can have changed size or become a folder.
+        if let Some((path, _)) = self.peek.take() {
+            match self.entry_at(&path) {
+                Some(entry) => self.peek = Some((path, entry)),
+                None => self.drop_peek(),
+            }
         }
         if self.hover_row.is_some_and(|row| row >= self.rows.len()) {
             self.hover_row = None;

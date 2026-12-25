@@ -21,8 +21,9 @@
 //! stamp, a catch-up owed. [`Saved::open`] reads the whole and checks the footer before a
 //! byte is trusted: what the catch-up starts from (`Cache::CatchUp`, [`CachedScan`]), which
 //! lists the directories the log names again first — on a pool, since each is a cold read —
-//! so a hard-linked file's fresh size and link count patch every saved copy, the ledger
-//! identifying a file by its disk size; then the stream with the changes applied.
+//! so a hard-linked file's fresh size patches every saved copy, the ledger identifying a
+//! file by its disk size. A change in who shares blocks requires a fresh walk, since a
+//! surviving link or the original of a new clone can be in an unreported folder.
 //!
 //! What is not carried: `later` and `extent_space` (the Linux second pass's; no macOS walker
 //! fills them) and a directory's issues (the failure count is). What is deliberately not
@@ -53,8 +54,9 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// neither, and a catch-up re-lists only the folders that changed, so it would have kept both
 /// overcounts until each folder did; 4 when the key took in who scanned; 5 when the stamp
 /// started recording nested mount identities; 6 because an earlier replay could have saved
-/// inconsistent sizes for hard links or entered an excluded snapshot folder.
-const VERSION: u32 = 6;
+/// inconsistent sizes for hard links or entered an excluded snapshot folder; 7 because
+/// version 6 could record stale totals after losing an alias or gaining a new clone.
+const VERSION: u32 = 7;
 const MAX_HEADER: usize = 64 * 1024;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
@@ -665,12 +667,7 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
             key.file_name(),
             std::process::id()
         ));
-        let file = open_private(&temp).ok()?;
-        let mut plain = BufWriter::with_capacity(1 << 20, file);
-        plain.write_all(&header).ok()?;
-        // The default level: a sixth smaller than the fastest on a whole disk (31 MB against
-        // 37), and the deflate runs on its own thread, so the walk does not pay for it.
-        let mut file = GzEncoder::new(plain, Compression::default());
+        let mut file = open_private(&temp).ok()?;
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(1024);
         let recording = Recording::start();
         let cleanup = temp.clone();
@@ -680,6 +677,15 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
             .name("scan_recorder".to_string())
             .spawn(move || {
                 let _recording = recording;
+                // Leave the signature even on a short recording that never fills a buffer.
+                // The sweep ignores files it cannot positively identify.
+                if file.write_all(&header).is_err() {
+                    let _ = fs::remove_file(&cleanup);
+                    return;
+                }
+                // The default level saves a sixth over the fastest on a whole disk.
+                let plain = BufWriter::with_capacity(1 << 20, file);
+                let mut file = GzEncoder::new(plain, Compression::default());
                 // First, while the walk runs and its records queue: a process that ends with
                 // its scan (`--benchmark`) is gone before the sweep after the save gets to run.
                 sweep(&sweep_dir, &sweep_stamp, &sweep_keep, ROOM);
@@ -696,7 +702,7 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
                                 .write_all(&footer)
                                 .and_then(|()| file.finish())
                                 .and_then(|mut plain| plain.flush())
-                                .and_then(|()| fs::rename(&temp, &final_path))
+                                .and_then(|()| publish(&temp, &final_path))
                                 .is_ok();
                             break;
                         }
@@ -780,6 +786,9 @@ impl<I: Iterator<Item = DirEntries>> Recorder<I> {
         let Some(mut writing) = self.writer.take() else {
             return;
         };
+        if writing.header.directories == 0 {
+            return;
+        }
         let footer = encode_footer(
             writing.header.directories,
             writing.header.entries,
@@ -885,6 +894,18 @@ fn open_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+// The cache directory can be shared. Even a collision with the generated name
+// must not cause an ordinary save to replace another application's file.
+fn publish(temp: &Path, path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && sweep::has_magic(path) => {}
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(temp, path)
+}
+
 // --- reading -------------------------------------------------------------------------------
 
 /// A saved scan read whole and checked: the footer's counts and checksum against the body.
@@ -963,7 +984,8 @@ impl Saved {
             }
         };
         let (directories, entries, checksum) = footer;
-        if counted != directories || hash.finish() != checksum || pos != bytes.len() {
+        if counted == 0 || counted != directories || hash.finish() != checksum || pos != bytes.len()
+        {
             return None;
         }
         Some(Self {
@@ -1011,7 +1033,7 @@ pub struct SavedStream {
     root: PathBuf,
     paths: Vec<Arc<Path>>,
     pub stamp: Stamp,
-    note: Option<String>,
+    first: Option<DirEntries>,
 }
 
 impl SavedStream {
@@ -1029,28 +1051,36 @@ impl SavedStream {
             return Err(Unusable::Invalid);
         }
         let reader = GzDecoder::new(io::BufReader::with_capacity(1 << 20, file));
-        Ok(Self {
+        let mut stream = Self {
             records: Records { reader },
             root: key.root.clone(),
             paths: Vec::new(),
             stamp,
-            note: Some(note),
-        })
+            first: None,
+        };
+        // The viewer only requests a catch-up after seeing this note. If the
+        // file ends before its first directory, force a fresh scan immediately.
+        let mut first = stream
+            .next()
+            .filter(|listing| *listing.path == key.root)
+            .ok_or(Unusable::Invalid)?;
+        first.note(NOTE_OWED, None, note);
+        stream.first = Some(first);
+        Ok(stream)
     }
 }
 
 impl Iterator for SavedStream {
     type Item = DirEntries;
     fn next(&mut self) -> Option<DirEntries> {
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
         let (tag, record) = self.records.next()?;
         if tag != DIRECTORY {
             return None;
         }
-        let mut directory = decode_directory(&record, &self.root, &mut self.paths)?;
-        if let Some(note) = self.note.take() {
-            directory.note(NOTE_OWED, None, note);
-        }
-        Some(directory)
+        decode_directory(&record, &self.root, &mut self.paths)
     }
 }
 
@@ -1123,6 +1153,25 @@ enum Pending {
 /// root if the extra listings for the catch-up would take more than this much room.
 const WALK_ROOM: usize = 64 << 20;
 
+/// Compare ownership independently of listing order and sizes. A write through a
+/// hard link can be patched from another name. Losing that name after the write
+/// hides the new size, and a new link or clone can have a trimmed source for
+/// which the saved listing has no inode. In either case start over from disk.
+#[derive(Default, PartialEq)]
+struct Sharing(Vec<(u64, u64, u64)>);
+
+impl Sharing {
+    fn of(listing: &DirEntries) -> Self {
+        let mut shared: Vec<_> = listing
+            .iter()
+            .filter(|(_, meta)| !meta.is_dir && (meta.links > 1 || meta.shared_extent != 0))
+            .map(|(_, meta)| (meta.inode, meta.links, meta.shared_extent))
+            .collect();
+        shared.sort_unstable();
+        Self(shared)
+    }
+}
+
 /// The saved stream replayed with the changes applied: a walker like any other.
 pub struct CachedScan<'a> {
     saved: Saved,
@@ -1143,6 +1192,9 @@ pub struct CachedScan<'a> {
     /// The hard-linked files as listed afresh: patched into every saved directory that still
     /// names one.
     linked: Linked,
+    /// Shared files encountered in a subtree walk, by directory. Compare them
+    /// with the corresponding saved records before emitting any part of the tree.
+    walked_sharing: HashMap<Arc<Path>, Sharing>,
     walker: Walker<'a>,
     walking: Option<Box<dyn Iterator<Item = DirEntries> + 'a>>,
     pending: VecDeque<Pending>,
@@ -1166,7 +1218,6 @@ impl<'a> CachedScan<'a> {
         note: String,
     ) -> Self {
         let mut fresh = HashMap::new();
-        let mut linked = Linked::default();
         let mut dropped = HashSet::new();
         let mut relisted = 0;
         // The log can report changes inside a snapshot folder. Apply the same
@@ -1194,7 +1245,6 @@ impl<'a> CachedScan<'a> {
             match listed {
                 Ok(listing) => {
                     relisted += 1;
-                    linked.note(&listing);
                     fresh.insert(relative, listing);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1219,7 +1269,8 @@ impl<'a> CachedScan<'a> {
             fresh,
             walk_whole,
             dropped,
-            linked,
+            linked: Linked::default(),
+            walked_sharing: HashMap::new(),
             walker: walk,
             walking: None,
             pending: VecDeque::new(),
@@ -1257,7 +1308,7 @@ impl<'a> CachedScan<'a> {
         let skipped = parent.is_some_and(|index| self.skip[index]);
         self.skip.push(skipped);
         if skipped {
-            return Some(());
+            return self.compare_walk(&decode_listing(path, fields)?);
         }
 
         let start = self.pos - record.len() + fields.pos;
@@ -1271,17 +1322,24 @@ impl<'a> CachedScan<'a> {
         let relative = path.strip_prefix(&self.root).ok()?;
         if self.dropped.contains(relative) {
             *self.skip.last_mut()? = true;
-            return Some(());
+            return self.compare_walk(&decode_listing(path, fields)?);
         }
         let depth = relative.components().count();
         let fresh = self.fresh.remove(relative);
         // A saved folder that was unreadable may now be readable without a log event.
         if self.walk_whole.remove(relative) || (unread && fresh.is_none()) {
             *self.skip.last_mut()? = true;
-            return self.queue_walk(&path, depth);
+            self.dropped.insert(relative.to_path_buf());
+            let saved = decode_listing(Arc::clone(&path), fields)?;
+            self.queue_walk(&path, depth)?;
+            return self.compare_walk(&saved);
         }
         if let Some(fresh) = fresh {
             let saved = decode_listing(Arc::clone(&path), fields)?;
+            if Sharing::of(&saved) != Sharing::of(&fresh) {
+                return None;
+            }
+            self.linked.note(&fresh);
             let new = self.reconcile(relative, &saved, &fresh);
             self.pending.push_back(Pending::Fresh(Box::new(fresh)));
             for sub in new {
@@ -1294,6 +1352,13 @@ impl<'a> CachedScan<'a> {
         Some(())
     }
 
+    /// A dropped folder has no replacement. Its old links still matter if their
+    /// other names survive somewhere in the saved part of the tree.
+    fn compare_walk(&mut self, saved: &DirEntries) -> Option<()> {
+        let now = self.walked_sharing.remove(&saved.path).unwrap_or_default();
+        (Sharing::of(saved) == now).then_some(())
+    }
+
     /// Read each changed subtree once, keeping its place after its parent.
     fn queue_walk(&mut self, path: &Path, depth: usize) -> Option<()> {
         for listing in (self.walker)(path, depth) {
@@ -1302,6 +1367,12 @@ impl<'a> CachedScan<'a> {
                 + size_of_val(listing.entries())
                 + listing.entries().last().map_or(0, |e| e.name_range().end);
             self.room = self.room.checked_sub(cost)?;
+            let shared = Sharing::of(&listing);
+            if !shared.0.is_empty() {
+                self.room = self.room.checked_sub(size_of_val(shared.0.as_slice()))?;
+                self.walked_sharing
+                    .insert(Arc::clone(&listing.path), shared);
+            }
             self.linked.note(&listing);
             self.pending.push_back(Pending::Fresh(Box::new(listing)));
         }
@@ -1412,10 +1483,7 @@ impl Linked {
         }
     }
 
-    /// `saved` with its hard-linked files as they were listed now: their sizes, and their
-    /// link counts — a file linked into a changed folder since the save is listed there with
-    /// two names, and its saved copy must say so too, or the ledger sees it once and the tree
-    /// counts it twice.
+    /// Refresh sizes and link counts of saved aliases before rebuilding the ledger.
     fn patch(&self, saved: DirEntries) -> DirEntries {
         let named = |meta: &EntryMeta| (!meta.is_dir).then(|| self.0.get(&meta.inode)).flatten();
         if self.0.is_empty() || !saved.iter().any(|(_, meta)| named(meta).is_some()) {
@@ -1455,22 +1523,20 @@ impl Iterator for CachedScan<'_> {
             && (self.pending.is_empty()
                 || !self.walk_whole.is_empty()
                 || !self.fresh.is_empty()
+                // Dropped descendants can occur anywhere later in the saved stream.
+                || !self.dropped.is_empty()
                 || !self.saved.unread.is_empty())
         {
             if self.advance().is_none() {
-                // No directory has gone out while the walks were outstanding. Start a
-                // streaming scan instead of keeping an arbitrarily large subtree.
-                self.note.take()?;
-                self.pending = VecDeque::new();
-                self.saved.bytes = Vec::new();
-                self.paths = Vec::new();
-                self.fresh = HashMap::new();
-                self.linked = Linked::default();
-                let mut walk = (self.walker)(&self.root, 0);
-                let first = walk.next();
-                self.walking = Some(walk);
-                return first;
+                return self.restart();
             }
+        }
+        // The log may name only a newly created folder, with no event for the
+        // parent to trigger a walk. Its fresh listing then has no saved match.
+        if !self.walked_sharing.is_empty()
+            || (self.note.is_some() && self.fresh.values().any(|d| !Sharing::of(d).0.is_empty()))
+        {
+            return self.restart();
         }
         let mut directory = match self.pending.pop_front()? {
             Pending::Fresh(listing) => *listing,
@@ -1486,6 +1552,24 @@ impl Iterator for CachedScan<'_> {
             directory.note(NOTE_CAUGHT_UP, None, note);
         }
         Some(directory)
+    }
+}
+
+impl CachedScan<'_> {
+    /// No directory has gone out while the walks were outstanding. Start a
+    /// streaming scan when ownership is uncertain or a subtree outgrew the buffer.
+    fn restart(&mut self) -> Option<DirEntries> {
+        self.note.take()?;
+        self.pending = VecDeque::new();
+        self.saved.bytes = Vec::new();
+        self.paths = Vec::new();
+        self.fresh = HashMap::new();
+        self.linked = Linked::default();
+        self.walked_sharing = HashMap::new();
+        let mut walk = (self.walker)(&self.root, 0);
+        let first = walk.next();
+        self.walking = Some(walk);
+        first
     }
 }
 

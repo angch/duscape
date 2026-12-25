@@ -5,7 +5,8 @@ use ::std::path::{Path, PathBuf};
 use ::std::sync::Arc;
 use ::std::sync::atomic::{AtomicBool, Ordering};
 
-use duscape_scan::rescan::{Outcome, Rescanner};
+use duscape_scan::refine::{Found, SmallFiles};
+use duscape_scan::rescan::{Outcome, Refiner, Rescanner};
 use duscape_scan::{Focus, parallel};
 use libduscape::{DirSummary, FileTree, Outline, ScanOptions};
 
@@ -29,7 +30,7 @@ pub fn spawn(
     running: Arc<AtomicBool>,
     focus: Focus,
     batch: impl Fn(Vec<DirSummary>) + Send + 'static,
-    done: impl FnOnce(Option<FileTree>) + Send + 'static,
+    done: impl FnOnce(Option<(FileTree, SmallFiles)>) + Send + 'static,
 ) -> ::std::io::Result<()> {
     ::std::thread::Builder::new()
         .name("hd_scanner".to_string())
@@ -61,9 +62,9 @@ pub fn spawn(
             if !rest.is_empty() {
                 batch(rest);
             }
-            done(built.map(|(mut tree, failed, _, _)| {
+            done(built.map(|(mut tree, failed, _, small)| {
                 tree.failed_to_read = failed;
-                tree
+                (tree, small)
             }));
         })?;
     Ok(())
@@ -74,7 +75,9 @@ pub enum Report {
     /// More of the live outline.
     Batch(Vec<DirSummary>),
     /// The finished tree. A scan that was stopped reports none.
-    Done(Box<FileTree>),
+    Done(Box<FileTree>, SmallFiles),
+    /// Shared extents found after the tree was displayed.
+    Refined(u64, Vec<Found>, Option<usize>),
     /// A rescan's id and its outcome.
     Rescanned(u64, Outcome),
 }
@@ -105,6 +108,14 @@ impl Viewer {
         options.show_apparent_size = self.showing_apparent();
         self.start_over(root);
         let scan_id = self.scan_id;
+        let refined = report.clone();
+        self.refiner = Some(Refiner::new(
+            duscape_scan::thread_count(options),
+            Arc::clone(&self.running),
+            move |generation, found, left| {
+                refined(scan_id, Report::Refined(generation, found, left));
+            },
+        ));
         let (batch, done, rescanned) = (report.clone(), report.clone(), report);
         self.enable_rescans(Rescanner::new(
             options,
@@ -118,8 +129,8 @@ impl Viewer {
             self.scan_focus(),
             move |summaries| batch(scan_id, Report::Batch(summaries)),
             move |tree| {
-                if let Some(tree) = tree {
-                    done(scan_id, Report::Done(Box::new(tree)));
+                if let Some((tree, small)) = tree {
+                    done(scan_id, Report::Done(Box::new(tree), small));
                 }
             },
         );
@@ -142,9 +153,9 @@ impl Viewer {
             return Some(report);
         }
         match report {
-            Report::Done(tree) => drop_later(tree),
+            Report::Done(tree, small) => drop_later((tree, small)),
             Report::Rescanned(_, Outcome::Scanned(tree, ..)) => drop_later(tree),
-            Report::Batch(_) | Report::Rescanned(..) => {}
+            Report::Batch(_) | Report::Refined(..) | Report::Rescanned(..) => {}
         }
         None
     }
@@ -193,7 +204,7 @@ mod tests {
                 .expect("a report");
             assert_eq!(id, wanted);
             match viewer.current(id, report) {
-                Some(Report::Done(tree)) => return viewer.finish_scan(*tree),
+                Some(Report::Done(tree, small)) => return viewer.finish_scan_with(*tree, small),
                 Some(Report::Batch(batch)) => viewer.absorb_summaries(batch),
                 _ => {}
             }
@@ -219,6 +230,69 @@ mod tests {
         assert!(!viewer.preview_ready(stale, Preview::Info("the old one".into())));
         assert!(viewer.preview_ready(asked, Preview::Info("the new one".into())));
         let _ = ::std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn desktop_scan_and_recount_both_refine_small_reflinks() {
+        use ::std::fs;
+        use ::std::os::unix::fs::MetadataExt;
+        let dir = ::std::env::temp_dir()
+            .join(format!("duscape-desktop-reflinks-{}", ::std::process::id()));
+        let folder = dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("first");
+        fs::write(&first, [42; 8192]).unwrap();
+        fs::File::open(&first).unwrap().sync_all().unwrap();
+        let allocated = u128::from(first.metadata().unwrap().blocks()) * 512;
+        if !::std::process::Command::new("cp")
+            .arg("--reflink=always")
+            .arg(&first)
+            .arg(folder.join("copy"))
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            // A filesystem without reflinks has no deferred sharing to discover.
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let mut viewer = Viewer::new(&dir, SizeKind::Disk, 0);
+        viewer.resize(1200., 800.);
+        let (tx, rx) = channel();
+        viewer.scan(&dir, ScanOptions::default(), move |id, report| {
+            let _ = tx.send((id, report));
+        });
+        let mut generations = Vec::new();
+        loop {
+            let (id, report) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            match viewer.current(id, report).unwrap() {
+                Report::Batch(batch) => viewer.absorb_summaries(batch),
+                Report::Done(tree, small) => {
+                    // Some filesystems support copying but do not expose FIEMAP
+                    // sharing to the walker. Exercise only its deferred path here.
+                    if small.is_empty() {
+                        break;
+                    }
+                    assert_eq!(small.len(), 2);
+                    viewer.finish_scan_with(*tree, small);
+                }
+                Report::Rescanned(id, outcome) => viewer.rescan_done(id, outcome),
+                Report::Refined(generation, found, left) => {
+                    viewer.refined(generation, found, left);
+                    if left.is_none() {
+                        generations.push(generation);
+                        assert_eq!(viewer.tree.get_total_size(), allocated);
+                        if generations.len() == 2 {
+                            assert_eq!(generations, [1, 2]);
+                            break;
+                        }
+                        viewer.rescan_selected();
+                    }
+                }
+            }
+        }
+        viewer.stop_scan();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

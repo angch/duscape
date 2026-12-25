@@ -190,6 +190,9 @@ pub struct Folder {
     /// Shared blocks or read failures anywhere below this folder. Neither the shared-block
     /// ledger nor the bounded issue report can be split apart to replace just this subtree.
     pub(super) needs_recount: bool,
+    /// Only the root of an expanded archive represents a file on disk. Its sizes stay
+    /// those of that file, including the headers, rather than the sum of its members.
+    pub(super) archive: bool,
 }
 impl Default for Folder {
     fn default() -> Self {
@@ -200,10 +203,17 @@ impl Default for Folder {
             unlisted: crate::scan::Unlisted::ZERO,
             dir: DirRef::NONE,
             needs_recount: false,
+            archive: false,
         }
     }
 }
 impl Folder {
+    /// Whether this folder represents an expanded archive file.
+    #[must_use]
+    pub fn is_archive(&self) -> bool {
+        self.archive
+    }
+
     /// The scan root's folder. The path is not kept: a folder's name lives in its parent, and the
     /// root's is held by [`crate::FileTree`].
     pub fn new(_path: &Path) -> Self {

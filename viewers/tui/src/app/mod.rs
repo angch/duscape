@@ -143,18 +143,9 @@ where
     ticker_fast: Arc<AtomicBool>,
     /// What runs the second pass over small files; without one there is none.
     refiner: Option<Refiner>,
-    /// The second pass under way, if one is: its generation (answers from an older one are
-    /// dropped), what stops it, and how many files it has left.
-    refine_generation: u64,
-    refine_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) refining: Option<usize>,
-    /// The folder the user is in, for the second pass to take first.
     /// The folder shown, for whatever is still reading the disk: the scan (the walk reads
     /// toward it first, the outline sends what is under it whole) and the second pass.
     scan_focus: ScanFocus,
-    /// Folders rescanned since the second pass began: they had a second pass of their own, and
-    /// the whole tree's findings in them are about files that have been replaced.
-    refine_skip: Vec<PathBuf>,
 }
 
 /// Two clicks on one tile within this long are a double click. Terminals pass on presses without
@@ -226,11 +217,7 @@ where
             last_input: Instant::now(),
             ticker_fast: Arc::new(AtomicBool::new(false)),
             refiner: None,
-            refine_generation: 0,
-            refine_cancel: None,
-            refining: None,
             scan_focus: ScanFocus::new(),
-            refine_skip: Vec::new(),
         }
     }
     /// Start previewing files: `previewer` reads them, and pictures are shown as `pictures`
@@ -450,7 +437,7 @@ where
                 title: crate::ui::TitleStatus {
                     apparent_size: self.show_apparent_size,
                     scan_duration: self.scan_duration,
-                    refining: self.refining,
+                    refining: self.refiner.as_ref().and_then(Refiner::remaining),
                 },
                 panel: panel_state,
             },

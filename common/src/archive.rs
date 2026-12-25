@@ -147,15 +147,18 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
 /// offsets it gives are off: data before the archive (a self-extracting stub) shifts it all.
 fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
     const END_SIZE: u64 = 22;
+    const LOCATOR: usize = 20;
     if len < END_SIZE {
         return Err(invalid("too short for a zip"));
     }
-    // The end record is the last thing in the file, but for a comment of up to 65,535 bytes.
-    let tail_len = len.min(END_SIZE + 65_535);
+    // Keep the preceding Zip64 locator in the same read even with a maximum-length
+    // comment. The classic end record must still be within the original search window.
+    let tail_len = len.min(LOCATOR as u64 + END_SIZE + u64::from(u16::MAX));
     let tail_start = len - tail_len;
     let tail = read_at(file, tail_start, tail_len as usize)?;
     let at = (0..=tail.len() - END_SIZE as usize)
         .rev()
+        .take(usize::from(u16::MAX) + 1)
         .find(|&at| {
             u32_at(&tail, at) == Some(END)
                 && u16_at(&tail, at + 20)
@@ -167,19 +170,21 @@ fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
     let mut size = u64::from(u32_at(&tail, at + 12).unwrap_or(0));
     let mut offset = u64::from(u32_at(&tail, at + 16).unwrap_or(0));
     let mut directory_end = end_offset;
-    if (entries == 0xFFFF || size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF)
-        && at >= 20
-        && u32_at(&tail, at - 20) == Some(ZIP64_LOCATOR)
+    // A streaming writer can use Zip64 before it knows that the classic counts
+    // will fit. Only trust a locator whose record ends exactly where it begins,
+    // since an ordinary entry's comment can also end in locator-like bytes.
+    if let Some(locator) = at.checked_sub(LOCATOR)
+        && u32_at(&tail, locator) == Some(ZIP64_LOCATOR)
+        && let Some(record_offset) = u64_at(&tail, locator + 8)
+        && let Some(span) = (tail_start + locator as u64).checked_sub(record_offset)
+        && span >= 56
     {
-        let record_offset = u64_at(&tail, at - 20 + 8).unwrap_or(u64::MAX);
-        if record_offset < end_offset {
-            let record = read_at(file, record_offset, 56)?;
-            if u32_at(&record, 0) == Some(ZIP64_END) {
-                entries = u64_at(&record, 32).unwrap_or(entries);
-                size = u64_at(&record, 40).unwrap_or(size);
-                offset = u64_at(&record, 48).unwrap_or(offset);
-                directory_end = record_offset;
-            }
+        let record = read_at(file, record_offset, 56)?;
+        if u32_at(&record, 0) == Some(ZIP64_END) && u64_at(&record, 4) == Some(span - 12) {
+            entries = u64_at(&record, 32).unwrap_or(entries);
+            size = u64_at(&record, 40).unwrap_or(size);
+            offset = u64_at(&record, 48).unwrap_or(offset);
+            directory_end = record_offset;
         }
     }
     // The directory ends where the end records begin; where it says it starts plus its size
@@ -196,7 +201,7 @@ fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
 
 /// Read the index of the archive at `path`: every entry, with its sizes.
 pub fn read_index(path: &Path) -> io::Result<Index> {
-    index_from(&mut crate::os::open_regular(path)?)
+    index_from(&mut crate::os::open_archive(path)?)
 }
 
 fn index_from(file: &mut File) -> io::Result<Index> {
@@ -480,7 +485,7 @@ fn read_member_capped(
     limit: u64,
     max_uncompressed: Option<u64>,
 ) -> io::Result<(Vec<u8>, Member)> {
-    let mut file = crate::os::open_regular(archive)?;
+    let mut file = crate::os::open_archive(archive)?;
     let index = index_from(&mut file)?;
     let wanted: Vec<String> = inner
         .iter()

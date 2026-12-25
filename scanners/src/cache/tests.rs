@@ -278,6 +278,53 @@ fn a_file_for_another_key_or_a_damaged_one_is_not_used() {
 }
 
 #[test]
+fn streaming_requires_the_root_record_with_its_catch_up_note() {
+    let dir = temp_dir("stream-root");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let cache = dir.join("cache");
+    let saved = save(&root, &cache);
+    let key = key(&root);
+    let stream: Vec<_> = SavedStream::open(&cache, &key, "catch up".into())
+        .unwrap()
+        .collect();
+    assert_eq!(listing_map(&stream), listing_map(&walk_std(&root)));
+    let noted: Vec<_> = stream
+        .iter()
+        .filter(|d| {
+            d.issues
+                .kinds
+                .keys()
+                .any(|(action, _)| *action == NOTE_OWED)
+        })
+        .map(|d| d.path.as_ref())
+        .collect();
+    assert_eq!(noted, [root.as_path()]);
+
+    let path = cache.join(key.file_name());
+    let header = encode_clear(&key, &saved.header.stamp);
+    fs::write(&path, &header).unwrap();
+    assert_eq!(peek(&cache, &key), Some(stamp()));
+    assert_eq!(
+        SavedStream::open(&cache, &key, String::new()).err(),
+        Some(Unusable::Invalid)
+    );
+
+    // Even a well-formed gzip stream with only the footer has no catch-up marker.
+    let mut packed = GzEncoder::new(header, Compression::default());
+    packed
+        .write_all(&encode_footer(0, 0, Fnv::new().finish()))
+        .unwrap();
+    fs::write(&path, packed.finish().unwrap()).unwrap();
+    assert_eq!(
+        SavedStream::open(&cache, &key, String::new()).err(),
+        Some(Unusable::Invalid)
+    );
+    assert_eq!(Saved::open(&cache, &key).err(), Some(Unusable::Invalid));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn nothing_changed_replays_the_saved_scan_whole() {
     let dir = temp_dir("unchanged");
     let root = dir.join("tree");
@@ -454,6 +501,14 @@ fn hard_link_totals_are_independent_of_where_the_log_reports_the_change() {
             let saved = Saved::open(&cache, &key(&root)).unwrap();
             let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
             let replayed = scan.collect::<Vec<_>>();
+            assert!(
+                replayed[0]
+                    .issues
+                    .kinds
+                    .keys()
+                    .any(|(action, _)| *action == NOTE_CAUGHT_UP),
+                "stable link ownership still permits incremental replay"
+            );
             assert_eq!(listing_map(&replayed), listings, "{changes:?}");
             assert_eq!(
                 tree(replayed).total_sizes(),
@@ -465,23 +520,143 @@ fn hard_link_totals_are_independent_of_where_the_log_reports_the_change() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// A write followed by unlink leaves no new size in the only folder the log
+/// names. Check a relisting, a subtree walk, and a removed ancestor.
+#[cfg(unix)]
+#[test]
+fn losing_an_alias_refreshes_the_surviving_single_link() {
+    let dir = temp_dir("lost-alias");
+    let root = dir.join("tree");
+    let cache = dir.join("cache");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b/deep")).unwrap();
+    let original = root.join("a/original");
+    let alias = root.join("b/deep/alias");
+    write(&original, 2 << 20);
+    fs::hard_link(&original, &alias).unwrap();
+    save(&root, &cache);
+    write(&alias, 4 << 20);
+    fs::remove_file(alias).unwrap();
+    for changes in [
+        Changes {
+            listed: vec!["b/deep".into()],
+            ..Changes::default()
+        },
+        Changes {
+            walked: vec!["b".into()],
+            ..Changes::default()
+        },
+        Changes {
+            listed: vec![PathBuf::new()],
+            ..Changes::default()
+        },
+    ] {
+        if changes.listed == [PathBuf::new()] {
+            fs::remove_dir_all(root.join("b")).unwrap();
+        }
+        let saved = Saved::open(&cache, &key(&root)).unwrap();
+        let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+        let replayed: Vec<_> = scan.collect();
+        assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+        let (_, survivor) = replayed
+            .iter()
+            .flat_map(DirEntries::iter)
+            .find(|(name, _)| *name == "original")
+            .unwrap();
+        assert_eq!((survivor.links, survivor.apparent), (1, 4 << 20));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_link_to_a_trimmed_file_is_correct_before_fill_and_after_recording() {
+    let dir = temp_dir("trimmed-origin");
+    let root = dir.join("tree");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    write(&root.join("a/original"), 4096);
+    let saved = save(&root, &dir.join("first"));
+    assert!(saved.directories(&root).any(|d| d.unlisted.count == 1));
+    fs::hard_link(root.join("a/original"), root.join("b/alias")).unwrap();
+    write(&root.join("b/alias"), 4 << 20);
+    let changes = Changes {
+        listed: vec!["b".into()],
+        ..Changes::default()
+    };
+    let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+    let second = dir.join("second");
+    let replayed: Vec<_> = Recorder::new(scan, &second, key(&root), stamp()).collect();
+    let expected = listing_map(&walk_std(&root));
+    assert_eq!(listing_map(&replayed), expected);
+    settle(|| second.join(key(&root).file_name()).exists());
+    let recorded = Saved::open(&second, &key(&root)).unwrap();
+    let directories: Vec<_> = recorded.directories(&root).collect();
+    assert_eq!(listing_map(&directories), expected);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_new_clone_refreshes_its_unreported_origin() {
+    use libduscape::{FileTree, Folder};
+
+    let dir = temp_dir("new-clone");
+    let root = dir.join("tree");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    write(&root.join("a/original"), 2 << 20);
+    let saved = save(&root, &dir.join("cache"));
+    write(&root.join("b/clone"), 2 << 20);
+    // Model APFS reporting the same extent for both files only after cloning.
+    let clones = |directory: DirEntries| {
+        let mut listing = DirEntries::new(Arc::clone(&directory.path));
+        for (name, meta) in directory.iter() {
+            let mut entry = *meta;
+            if !entry.is_dir {
+                entry.shared_extent = 99;
+                entry.size = 2 << 20;
+            }
+            listing.push(name, entry);
+        }
+        listing
+    };
+    let changes = Changes {
+        listed: vec!["b".into()],
+        ..Changes::default()
+    };
+    let walk: Walker<'_> =
+        Box::new(move |path, _| Box::new(walk_std(path).into_iter().map(clones)));
+    let list = |path: &Path, _| list_std(path).map(clones);
+    let scan = CachedScan::new(saved, &root, &changes, &list, 2, walk, "note".into());
+    let mut tree = FileTree::new(Folder::new(&root), &root);
+    for directory in scan {
+        tree.add_dir_entries(directory);
+    }
+    assert_eq!(tree.total_sizes().disk, 2 << 20);
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_in_a_new_subtree_patches_an_earlier_saved_folder() {
     let dir = temp_dir("new-link");
     let root = dir.join("tree");
     make_tree(&root);
-    let saved = save(&root, &dir.join("cache"));
+    let cache = dir.join("cache");
+    save(&root, &cache);
     fs::create_dir(root.join("b/new")).unwrap();
     fs::hard_link(root.join("a/big"), root.join("b/new/also-big")).unwrap();
     write(&root.join("b/new/also-big"), 8192);
-    let changes = Changes {
-        listed: vec!["b".into()],
-        ..Changes::default()
-    };
-    let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
-    let replayed: Vec<_> = scan.collect();
-    assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+    for changed in ["b", "b/new"] {
+        let saved = Saved::open(&cache, &key(&root)).unwrap();
+        let changes = Changes {
+            listed: vec![changed.into()],
+            ..Changes::default()
+        };
+        let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+        let replayed: Vec<_> = scan.collect();
+        assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -778,7 +953,7 @@ fn names(removed: &[Removed]) -> Vec<String> {
     names
 }
 
-/// What can never be read again goes: an older format, a file that is no saved scan, one made
+/// What can never be read again goes: an older format, one made
 /// under another system, one whose volume's log was reset. A newer format (another build's),
 /// another volume's, and what is not ours by name are left alone.
 #[test]
@@ -833,14 +1008,13 @@ fn the_sweep_removes_what_cannot_be_used_again() {
     let mut expected: Vec<String> = [&older, &updated, &reset]
         .iter()
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-        .chain(["garbage.scan".to_string()])
         .collect();
     expected.sort();
     assert_eq!(names(&removed), expected);
     for path in [&current, &newer, &elsewhere] {
         assert!(path.exists(), "{} kept", path.display());
     }
-    assert!(dir.join("notes.txt").exists());
+    assert!(dir.join("notes.txt").exists() && dir.join("garbage.scan").exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -938,12 +1112,13 @@ fn exited_pid() -> i32 {
 fn the_sweep_removes_recordings_cut_short() {
     let dir = temp_dir("sweep-parts");
     let gone = exited_pid();
-    let cut_short = dir.join(format!("abc.scan.{gone}.part"));
-    let mine = dir.join(format!("abc.scan.{}.part", std::process::id()));
+    let part = |pid| dir.join(format!("{}.0.{pid}.part", key(&dir).file_name()));
+    let cut_short = part(gone);
+    let mine = part(std::process::id() as i32);
     // Process 1 is always there, and not ours to signal: alive all the same.
-    let launchd = dir.join("abc.scan.1.part");
+    let launchd = part(1);
     for path in [&cut_short, &mine, &launchd] {
-        fs::write(path, b"part").expect("write");
+        fs::write(path, encode_clear(&key(&dir), &stamp())).expect("write");
     }
     let removed = sweep(&dir, &stamp(), "none", u64::MAX);
     assert_eq!(
@@ -979,6 +1154,46 @@ fn a_save_sweeps_the_directory() {
     settle(|| !older.exists());
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn saving_and_clearing_a_mixed_directory_leave_foreign_files_alone() {
+    let dir = temp_dir("mixed-cache");
+    let root = dir.join("tree");
+    make_tree(&root);
+    let cache = dir.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let foreign = [
+        "personal.scan",
+        "file.2147483646.part",
+        "0000000000000000.scan",
+        "0000000000000000.scan.1.2147483646.part",
+    ];
+    for name in foreign {
+        fs::write(cache.join(name), b"another application's data").unwrap();
+    }
+    fs::write(
+        cache.join("renamed.scan"),
+        encode_clear(&key(&root), &stamp()),
+    )
+    .unwrap();
+    save(&root, &cache);
+    wait_for_saves(std::time::Duration::from_secs(2));
+    assert_eq!(names(&clear(&cache)), [key(&root).file_name()]);
+    for name in foreign {
+        assert_eq!(
+            fs::read(cache.join(name)).unwrap(),
+            b"another application's data"
+        );
+    }
+    assert!(cache.join("renamed.scan").exists());
+
+    let exact = cache.join(key(&root).file_name());
+    fs::write(&exact, b"collision").unwrap();
+    Recorder::new(walk_std(&root).into_iter(), &cache, key(&root), stamp()).count();
+    wait_for_saves(std::time::Duration::from_secs(2));
+    assert_eq!(fs::read(exact).unwrap(), b"collision");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

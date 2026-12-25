@@ -149,7 +149,7 @@ fn scan(root: &Path) -> (Vec<Vec<DirSummary>>, FileTree) {
         move |tree| drop(done.send(tree)),
     )
     .expect("a thread");
-    let tree = finished.recv().unwrap().expect("the scan finished");
+    let (tree, _) = finished.recv().unwrap().expect("the scan finished");
     (batches.try_iter().collect(), tree)
 }
 

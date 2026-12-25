@@ -423,6 +423,7 @@ fn deleting_every_link_in_a_folder_does_not_underflow() {
 
     for name in ["one", "two"] {
         tree.delete_file(&libduscape::FileToDelete {
+            inside_archive: false,
             identity: None,
             path_in_filesystem: dir.clone(),
             path_to_file: vec![std::ffi::OsString::from(name)],
@@ -1618,6 +1619,7 @@ fn outside_scan_is_recorded_for_volume_roots_and_holds_across_deletes() {
     tree.volume_used = Some(total + 500);
     assert_eq!(tree.outside_scan(), Some(500));
     tree.delete_file(&libduscape::FileToDelete {
+        inside_archive: false,
         identity: None,
         path_in_filesystem: dir.clone(),
         path_to_file: vec![std::ffi::OsString::from("file")],
@@ -2089,7 +2091,7 @@ fn the_archive_pass_reads_only_the_archives_wanted() {
     std::fs::write(dir.join("fake.zip"), b"no zip at all").expect("write");
     let (mut tree, _) = scan_into_tree(&dir, ScanOptions::default());
     let total = tree.get_total_size();
-    let mut noted = tree.archives.clone();
+    let mut noted = tree.archives().to_vec();
     noted.sort();
     let app = PathBuf::from("libs").join("app.jar");
     assert_eq!(
@@ -2109,7 +2111,7 @@ fn the_archive_pass_reads_only_the_archives_wanted() {
     });
     let mut rescans = Rescans::default();
     rescans.start_idle(&rescanner, &mut tree, crate::Focus::default());
-    assert!(tree.archives.is_empty(), "taken by the pass");
+    assert!(tree.archives().is_empty(), "taken by the pass");
     assert!(rescans.is_empty(), "the pass is no rescan");
     assert!(rescans.is_unread_archive(&app));
     rescans.want_archives([app, PathBuf::from("fake.zip")]);

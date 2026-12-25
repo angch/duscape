@@ -22,7 +22,7 @@ use ::std::sync::atomic::{AtomicBool, Ordering};
 use ::std::time::{Duration, Instant};
 
 use duscape_scan::Focus as ScanFocus;
-use duscape_scan::rescan::{Rescanner, Rescans};
+use duscape_scan::rescan::{Refiner, Rescanner, Rescans};
 use libduscape::model::SizeKind;
 pub use libduscape::model::drop_later;
 use libduscape::tiles::{Board, Expansion, FileMetadata, Inside, NestedTile, Nesting, Plans, Row};
@@ -258,6 +258,7 @@ pub struct Viewer {
     message: Option<(String, Instant)>,
     rescanner: Option<Rescanner>,
     rescans: Rescans,
+    pub(crate) refiner: Option<Refiner>,
     /// The delete under way, if one is: while it runs a window takes no input but its box's
     /// Cancel ([`Viewer::deleting`]).
     deleting: Option<Deletion>,
@@ -343,6 +344,7 @@ impl Viewer {
             message: None,
             rescanner: None,
             rescans: Rescans::default(),
+            refiner: None,
             deleting: None,
             deletions: 0,
             preview_for: None,

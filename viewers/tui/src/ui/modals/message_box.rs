@@ -153,6 +153,7 @@ mod tests {
 
     fn file(name: &str, size: u128) -> FileToDelete {
         FileToDelete {
+            inside_archive: false,
             identity: None,
             path_in_filesystem: PathBuf::from("/data"),
             path_to_file: vec![name.into()],

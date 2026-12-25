@@ -185,6 +185,125 @@ needs a live APFS and FSEvents run, including the first scan after upgrading.
 Native Windows still needs NTFS link and delete checks. Interactive confirmation,
 cancellation and painting remain unverified on Wayland, Windows and macOS.
 
+## Follow-up after `caa0789`
+
+### High severity
+
+1. **A replacement directory could be deleted under a file prompt.** The selection
+   check now compares the scanned kind with the kind on the opened target before
+   presenting a question. Failure to identify any target stops the batch. An expanded
+   ZIP counts as a single file, and its virtual members stay ineligible even if a real
+   directory replaces it. Tests cover replacement before and after confirmation.
+2. **Linux could accept a queued answer before displaying the question.** The window
+   timestamps input at receipt and accepts affirmative keys and clicks only after
+   presenting the first frame of that question. Escape still works while waiting.
+   Tests cover both Trash and permanent deletion, queued and fresh answers, clicks
+   and repeated paints. The controller probe with a mock display and Trash handler
+   went from one premature call to zero, with the prompt on the second frame.
+3. **Cache cleanup could delete unrelated files.** Automatic sweeps and explicit
+   clearing require the recorder's full naming pattern and file signature. Publishing
+   a recording also checks an existing destination. The mixed-directory tests cover
+   unrelated `.scan` and `.part` files, including collisions with generated names.
+
+### Selection, accounting and rescans
+
+4. **Desktop Shift ranges.** A refresh reconciles the range anchor and the original
+   marks as well as the visible selection. Removing and recreating a marked path
+   between rescans no longer includes the new entry in a later range.
+5. **Desktop shared blocks.** Initial scans and whole-tree recounts now deliver
+   pending small files to the background refiner. The terminal and desktop share
+   cancellation, generation checks and the exclusion of separately rescanned
+   folders. Tests exercise controlled late results and a Linux reflink pair where
+   the filesystem supports it.
+6. **ZIP expansion during refinement.** An expanded archive retains its identity
+   as a file for block accounting. On XFS two reflinked 6,306-byte ZIPs counted
+   8,192 bytes on disk in either delivery order, and each parent required a recount.
+   Tests also distinguish a real directory of matching size.
+7. **Rescan errors and replacements.** A lost scan root produces an empty tree
+   with a reported failure. An inaccessible parent or a folder replaced by a file
+   triggers a walk from the root to recover the entry, totals and issue report.
+   A missing folder with an accessible parent can still be removed locally.
+8. **Saved shared files.** Catch-up compares the membership of hard links and
+   shared extents before replay. A change in ownership triggers a fresh walk.
+   Stable ownership still permits incremental size updates. Tests cover a removed
+   alias, a newly linked file whose origin was trimmed, a new subtree, and a
+   simulated APFS clone. Saved scans move to version 7, so the first scan after
+   upgrading rebuilds any version 6 cache that might contain incorrect totals.
+9. **Truncated saved scans.** Streaming requires a decoded root record carrying
+   the catch-up request. A header alone falls back to a fresh scan. Empty streams
+   cannot be published or loaded as complete scans.
+10. **Incremental fill.** Both viewers refresh a visible ancestor when a descendant
+    is filled. New archives enter the reader queue with each batch. A regression
+    holds back the final batch and checks the expanded list, nested tiles and
+    actual ZIP contents before releasing it.
+
+### Archives, previews and repeated operations
+
+11. **Removed ZIPs.** Rescans locate the backing archive in the displayed tree,
+    so even a request from a nested member of a vanished archive relists its
+    containing directory. The regression compares the result with a fresh walk.
+12. **ZIP64.** The end-record search keeps an extra 20 bytes for the locator and
+    validates the referenced record even when classic counts fit. Tests cover
+    streaming writers and maximum-length comments. Independent checks read
+    an Info-ZIP stdin archive and a Python ZIP with 65,536 members and a
+    65,535-byte comment, including member contents.
+13. **Hover details.** A stationary pointer gets refreshed metadata when the
+    underlying entry changes. A regression replaces a file with a same-name
+    directory and checks that it no longer requests a file preview.
+14. **Batch removal.** Removing an entry flags pending ZIP paths for a single
+    check against the tree at transfer. This avoids a full list traversal per
+    deletion. Tests cover path prefixes, replacements and expanded members.
+15. **Archive symlinks.** Links remain leaves. Archive indexing and member reads
+    require a regular file without following a final symlink. Ordinary file
+    previews retain their previous link behavior.
+16. **Repeated rescans.** A graft discards the incoming tree's private directory
+    identifiers. A later shared-block charge allocates only the identifiers it
+    needs. The regression checks stable ledger size and a subsequent refinement.
+
+### Measurements and verification gaps
+
+In release probes, removing 1,000, 2,000, 4,000 and 8,000 pending ZIP paths
+and transferring the survivors took median times of 0.12, 0.25, 0.64 and
+2.18 ms over nine runs. The earlier 8,000-path probe took 1,160 ms. These are
+in-memory operations. The same 2,000-leaf branch grafted 160 times used
+4,200 KiB resident at graft 10 and 4,220 KiB at grafts 40, 80 and 160.
+
+Sharded and pipeline release walks agreed before and after on `/usr` (306,290
+entries, 14,293,610,496 bytes) and a fixture with 20,000 ZIP names. During
+concurrent builds the sharded walk took 0.468–0.646 s before and 0.606–0.701 s
+after, and the pipeline took 0.564–0.598 s before and 0.521–0.586 s after.
+Building the synthetic archive tree alone took 6–11 ms in both versions.
+
+The Linux workspace passed 679 tests with five ignored on both glibc and musl.
+All 20 Kani proofs passed across two runs (seven core proofs, twelve scanner
+proofs and one viewer proof). All 11 Shuttle checks passed, along with the
+build, formatting, spelling and dependency checks. Clippy and documentation
+builds with warnings denied passed for Linux, Windows GNU and macOS ARM64.
+The desktop refinement test also passed with its temporary directory on XFS.
+The rebuilt filesystem image passed 79 checks. Unprivileged Btrfs scans still
+report uncompressed sizes for compressed files.
+
+Core and scanner tests ran under QEMU on i686, ARMv7 and big-endian s390x.
+This Cargo layout placed test executables under `debug/build` outside the
+cross-architecture script's `debug/deps` search. They were run directly. On
+ARMv7 and s390x the host shell could not relaunch the foreign executable, so
+the deep-directory child ran directly under the same 100-descriptor limit.
+On s390x invoking the target loader directly also avoided redirecting opens
+of `/` into QEMU's library directory.
+
+On X11 under Xvfb the Linux viewer displayed the Trash question. Escape restored
+the original frame pixel for pixel. The file retained its contents, modification
+time and inode. Seven debug paints of the one-tile window at 1180 × 760 took
+12.24–43.97 ms. Release layouts of `/usr/bin` at 1.5× took 0.39 ms at 1600 × 1000
+and 0.43 ms at 2560 × 1400 in the best of five runs.
+
+The X11 check cancelled the operation. Actual Trash delivery, live Wayland
+presentation timing and native Windows and macOS dialogs still need testing.
+Windows handle and reparse-point behavior needs a native NTFS run. Saved-scan
+tests use controlled change records on Linux. A native macOS run still needs
+to verify FSEvents coverage, APFS clone reporting and the first cache rebuild
+after upgrading. The earlier open items below remain outstanding.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

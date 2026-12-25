@@ -917,7 +917,10 @@ impl DiskView {
                     });
                 }
             }
-            Some(Report::Done(tree)) => self.scan_done(*tree),
+            Some(Report::Done(tree, small)) => self.scan_done(*tree, small),
+            Some(Report::Refined(generation, found, left)) => {
+                self.update(|viewer| viewer.refined(generation, found, left));
+            }
             Some(Report::Rescanned(id, outcome)) => {
                 self.update(|viewer| viewer.rescan_done(id, outcome));
                 self.reload_quick_look();
@@ -926,8 +929,8 @@ impl DiskView {
         }
     }
 
-    fn scan_done(&self, tree: FileTree) {
-        self.update(|viewer| viewer.finish_scan(tree));
+    fn scan_done(&self, tree: FileTree, small: duscape_scan::refine::SmallFiles) {
+        self.update(|viewer| viewer.finish_scan_with(tree, small));
         if duscape_viewer::passes::paint_times() {
             self.with(|viewer| eprintln!("scan done: {}", viewer.subtitle()));
         }

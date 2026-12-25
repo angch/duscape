@@ -5,7 +5,6 @@ use std::ffi::{OsStr, OsString};
 use std::mem::{self, ManuallyDrop};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use duscape_scan::Focus as ScanFocus;
 use duscape_scan::refine::{Found, SmallFiles};
@@ -97,48 +96,16 @@ impl<B: Backend> App<B> {
     /// Start the second pass over the whole tree's small files, stopping any already under way:
     /// a new whole tree has just replaced the one it was refining.
     pub fn start_refining(&mut self, small: SmallFiles) {
-        if let Some(cancel) = self.refine_cancel.take() {
-            cancel.store(true, Ordering::Release);
+        if let Some(refiner) = &mut self.refiner {
+            refiner.start(small, self.scan_focus.clone());
         }
-        self.refine_generation += 1;
-        self.refine_skip.clear();
-        self.refining = None;
-        let Some(refiner) = &self.refiner else {
-            return;
-        };
-        if small.is_empty() {
-            return;
-        }
-        self.refining = Some(small.len());
-        let cancel = Arc::new(AtomicBool::new(false));
-        refiner.spawn(
-            self.refine_generation,
-            small,
-            self.scan_focus.clone(),
-            Arc::clone(&cancel),
-        );
-        self.refine_cancel = Some(cancel);
     }
 
     /// Findings of the second pass: fold them in and redraw, keeping the entry in hand.
-    pub fn refined(&mut self, generation: u64, mut found: Vec<Found>, left: Option<usize>) {
-        if generation != self.refine_generation {
-            return;
-        }
-        self.refining = left;
-        if left.is_none() {
-            self.refine_cancel = None;
-        }
-        found.retain(|found| {
-            !self
-                .refine_skip
-                .iter()
-                .any(|skipped| found.dir.starts_with(skipped))
-        });
-        let here = self.file_tree.get_current_path();
-        let on_screen = found.iter().any(|found| found.dir.starts_with(&here));
-        // Findings elsewhere change only totals above the folder shown, which the title draws.
-        if self.file_tree.apply_found(&found) > 0 && on_screen {
+    pub fn refined(&mut self, generation: u64, found: Vec<Found>, left: Option<usize>) {
+        if let Some(refiner) = &mut self.refiner
+            && refiner.apply(&mut self.file_tree, generation, found, left)
+        {
             self.update_board();
         }
         self.render();
@@ -155,13 +122,13 @@ impl<B: Backend> App<B> {
             drop_later(old);
         }
         self.describe_rescans();
-        // A fill's batch changes no size and moves nothing: only the folder shown, if it was
-        // among those filled, is laid out again, and the file in hand is left as it is.
+        // A descendant may now have visible nested tiles. Let its archives be read
+        // immediately, even if the rest of the fill will take minutes.
         if let Some((filled, left)) = finished.filled {
             let here = self.file_tree.get_current_path();
-            // The last batch is the fill's end, and the snapshots' folder may come next.
-            let idle = left.is_none() && self.start_idle();
-            if filled.contains(&here) || idle {
+            let idle =
+                (left.is_none() || !self.file_tree.archives().is_empty()) && self.start_idle();
+            if filled.iter().any(|folder| folder.starts_with(&here)) || idle {
                 self.update_board();
             }
             self.render();
@@ -171,8 +138,10 @@ impl<B: Backend> App<B> {
             self.scan_duration = Some(duration);
             self.start_refining(small);
         }
-        if let Some(folder) = finished.refined_folder {
-            self.refine_skip.push(folder);
+        if let Some(folder) = finished.refined_folder
+            && let Some(refiner) = &mut self.refiner
+        {
+            refiner.skip(folder);
         }
         // The tree is current now: what the saved scan trimmed is put back behind it, or the
         // volume's snapshots read, if nothing else is under way.

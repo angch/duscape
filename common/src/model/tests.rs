@@ -56,6 +56,7 @@ fn file_tree_delete_path() {
     assert_eq!(tree.get_total_descendants(), 1);
 
     let to_delete = crate::FileToDelete {
+        inside_archive: false,
         identity: None,
         path_in_filesystem: dir.clone(),
         path_to_file: vec!["gone.txt".into()],
@@ -1057,6 +1058,58 @@ fn found_small_files_are_charged_once_and_only_to_the_files_they_name() {
     assert_eq!(tree.get_total_size(), 12288);
 }
 
+#[test]
+fn expanding_an_archive_and_refining_its_blocks_commute() {
+    use crate::model::Sizes;
+    use crate::scan::{EntryMeta, Found, FoundFile};
+
+    let root = Path::new("/nonexistent/archive_refine");
+    let meta = EntryMeta {
+        size: 8192,
+        apparent: 6262,
+        links: 1,
+        ..EntryMeta::default()
+    };
+    let sizes = Sizes::of(meta.size, meta.apparent);
+    let members = [crate::archive::Member::for_test(&["item"], 6000, false)];
+    // Expand neither, either or both copies before the extent worker reports.
+    for before in 0..=3 {
+        let mut tree = FileTree::new(Folder::default(), root);
+        let mut found = Vec::new();
+        for (index, folder) in ["a", "b", "c"].iter().enumerate() {
+            let dir = root.join(folder);
+            let file = dir.join("copy.zip");
+            if index == 2 {
+                // A real directory of the same name and sizes is no longer this file.
+                tree.add_entry(meta, &file.join("other"));
+            } else {
+                tree.add_entry(meta, &file);
+                if before & (1 << index) != 0 {
+                    assert!(tree.expand_archive(&Path::new(folder).join("copy.zip"), &members));
+                }
+            }
+            found.push(Found {
+                dir: dir.into(),
+                files: vec![FoundFile {
+                    name: "copy.zip".into(),
+                    sizes,
+                    identity: 42,
+                }],
+            });
+        }
+        assert_eq!(tree.apply_found(&found), 1);
+        for (index, folder) in ["a", "b"].iter().enumerate() {
+            if before & (1 << index) == 0 {
+                assert!(tree.expand_archive(&Path::new(folder).join("copy.zip"), &members));
+            }
+            assert_eq!(folder_at(&tree, &[folder, "copy.zip"]).sizes, sizes);
+            assert!(tree.needs_recount(&[OsString::from(folder)]));
+        }
+        assert!(!tree.needs_recount(&["c".into()]));
+        assert_eq!(tree.total_sizes(), sizes + sizes);
+    }
+}
+
 /// What every entry of every folder costs: two sizes must not make it grow. Sixteen bytes on
 /// 32-bit targets as well (i686 and armv7, run under QEMU on 2026-10-04).
 #[test]
@@ -1090,6 +1143,7 @@ fn a_whole_rescan_does_not_count_earlier_frees_against_the_volume_again() {
     let mut tree = tree_of(&[("big", 1000), ("small", 10)]);
     tree.volume_used = Some(1010);
     tree.delete_file(&crate::FileToDelete {
+        inside_archive: false,
         identity: None,
         path_in_filesystem: tree.path_in_filesystem.clone(),
         path_to_file: vec![OsString::from("big")],
@@ -1205,7 +1259,7 @@ fn an_archive_is_noted_and_expanded_into_its_entries() {
     tree.add_entry(file(1000), &root.join("libs").join("app.JAR"));
     tree.add_entry(file(50), &root.join("libs").join("notes.txt"));
     tree.add_entry(file(70), &root.join("top.zip"));
-    let mut noted = tree.archives.clone();
+    let mut noted = tree.archives().to_vec();
     noted.sort();
     assert_eq!(
         noted,
@@ -1255,7 +1309,7 @@ fn a_grafted_folder_brings_its_archives() {
     rescanned.add_entry(file, &sub.join("new.zip"));
     tree.graft(&[OsString::from("a")], rescanned)
         .expect("grafted");
-    let mut noted = tree.archives.clone();
+    let mut noted = tree.archives().to_vec();
     noted.sort();
     assert_eq!(
         noted,
@@ -1276,11 +1330,41 @@ fn a_removed_folder_cannot_leave_pending_archives_or_bring_them_back() {
     tree.add_entry(file, &root.join("kept.zip"));
     let path = [OsString::from("a")];
     assert!(tree.remove_path(&path));
-    assert_eq!(tree.archives, [PathBuf::from("kept.zip")]);
+    assert_eq!(tree.archives(), [PathBuf::from("kept.zip")]);
     let mut late = FileTree::new(Folder::new(&sub), sub.clone());
     late.add_entry(file, &sub.join("new.zip"));
     assert!(tree.graft(&path, late).is_none());
-    assert_eq!(tree.archives, [PathBuf::from("kept.zip")]);
+    assert_eq!(tree.archives(), [PathBuf::from("kept.zip")]);
+}
+
+#[test]
+fn removing_many_paths_only_drops_their_own_pending_archives() {
+    let root = Path::new("/nonexistent/archive_batch");
+    let mut tree = FileTree::new(Folder::default(), root);
+    let meta = crate::scan::EntryMeta::default();
+    for folder in ["a", "a!", "a.zip", "aa"] {
+        for n in 0..1024 {
+            tree.add_entry(meta, &root.join(folder).join(format!("{n}.zip")));
+        }
+    }
+    for n in 0..1024 {
+        assert!(tree.remove_path(&["a.zip".into(), format!("{n}.zip").into()]));
+    }
+    // An expanded archive can replace a real folder before the pending paths are
+    // handed off. Even its same-named members must not enter the disk reader.
+    assert!(tree.remove_path(&["a.zip".into()]));
+    tree.add_entry(meta, &root.join("a.zip"));
+    let member = crate::archive::Member::for_test(&["0.zip"], 10, false);
+    assert!(tree.expand_archive(Path::new("a.zip"), &[member]));
+    assert!(tree.remove_path(&["a".into()]));
+    let pending: std::collections::HashSet<_> = tree.take_archives().into_iter().collect();
+    assert!(tree.archives().is_empty());
+    assert_eq!(pending.len(), 2048);
+    for folder in ["a!", "aa"] {
+        for n in 0..1024 {
+            assert!(pending.contains(&Path::new(folder).join(format!("{n}.zip"))));
+        }
+    }
 }
 
 /// A zip that names `a` a file and also holds `a/b`, in either order, or names an entry twice,

@@ -435,6 +435,7 @@ mod tests {
 
     fn file(name: &str, descendants: Option<u64>) -> FileToDelete {
         FileToDelete {
+            inside_archive: false,
             identity: None,
             path_in_filesystem: "/data".into(),
             path_to_file: vec![name.into()],

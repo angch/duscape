@@ -1218,6 +1218,24 @@ fn d_deletes_every_marked_entry() {
 }
 
 #[test]
+fn a_directory_replacing_a_file_before_the_prompt_is_refused() {
+    let (dir, mut app) = app_with_two_folders("delete_stale_kind");
+    let (column, row) = list_row_of(&app, "loose.txt");
+    app.ctrl_click(column, row);
+    let file = dir.join("loose.txt");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("keep"), "contents").unwrap();
+    prompt_delete(&mut app);
+    let UiMode::ErrorMessage(message) = &app.ui_mode else {
+        panic!("a stale selection must never ask for confirmation");
+    };
+    assert!(message.contains("rescan"));
+    assert!(file.join("keep").is_file());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn confirmation_leaves_a_replacement_at_the_selected_name_alone() {
     let (dir, mut app) = app_with_two_folders("delete_replaced_file");
     let _recorder = recording(&mut app, &dir);
@@ -1940,20 +1958,33 @@ mod refining {
         fs::write(dir.join("a/one"), vec![1u8; 8192]).unwrap();
         fs::write(dir.join("b/two"), vec![1u8; 8192]).unwrap();
         let mut app = app_with_scanned_dir(&dir, 100, 30);
-        app.refine_generation = 3;
-        app.refining = Some(2);
+        // Hold real delivery stopped while we inject the reports in order.
+        app.enable_refining(duscape_scan::rescan::Refiner::new(
+            1,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            |_, _, _| {},
+        ));
+        let mut small = duscape_scan::refine::SmallFiles::default();
+        for (folder, file) in [("a", "one"), ("b", "two")] {
+            let mut listing = libduscape::DirEntries::new(Arc::from(dir.join(folder)));
+            listing.push(OsStr::new(file), Default::default());
+            listing.later.push(0);
+            small.note(&listing);
+        }
+        app.start_refining(Default::default());
+        app.start_refining(small);
 
         // An older generation's answer is about a tree that has been replaced.
-        app.refined(2, vec![found(&dir.join("a"), "one", 8192)], Some(1));
+        app.refined(1, vec![found(&dir.join("a"), "one", 8192)], Some(1));
         assert_eq!(app.file_tree.get_total_size(), 16384);
-        assert_eq!(app.refining, Some(2));
+        assert_eq!(app.refiner.as_ref().unwrap().remaining(), Some(2));
 
-        app.refined(3, vec![found(&dir.join("a"), "one", 8192)], Some(1));
+        app.refined(2, vec![found(&dir.join("a"), "one", 8192)], Some(1));
         // A folder rescanned since had a second pass of its own.
-        app.refine_skip.push(dir.join("b"));
-        app.refined(3, vec![found(&dir.join("b"), "two", 8192)], None);
+        app.refiner.as_mut().unwrap().skip(dir.join("b"));
+        app.refined(2, vec![found(&dir.join("b"), "two", 8192)], None);
         assert_eq!(app.file_tree.get_total_size(), 16384);
-        assert_eq!(app.refining, None, "finished");
+        assert_eq!(app.refiner.as_ref().unwrap().remaining(), None, "finished");
         let _ = fs::remove_dir_all(&dir);
     }
 }

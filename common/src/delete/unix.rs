@@ -137,6 +137,12 @@ pub struct Identity {
     entry: Entry,
 }
 
+impl Identity {
+    pub(super) fn is_folder(&self) -> bool {
+        self.entry.kind == fs::FileType::Directory
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Location {
     device: fs::Dev,
@@ -244,7 +250,7 @@ pub(super) fn identity(file: &FileToDelete) -> io::Result<Identity> {
 pub(super) fn remove(file: &FileToDelete, tally: &Tally) -> io::Result<()> {
     let (current, parent, name) = target(file)?;
     check_identity(file, &current)?;
-    if current.entry.kind == fs::FileType::Directory {
+    if current.is_folder() {
         let path = current
             .root
             .join(file.path_to_file.iter().collect::<PathBuf>());
@@ -268,6 +274,7 @@ fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
     let file = FileToDelete {
         path_in_filesystem: above.to_path_buf(),
         path_to_file: vec![root.file_name().unwrap_or_default().to_os_string()],
+        inside_archive: false,
         identity: None,
         file_type: crate::tiles::FileType::Folder,
         num_descendants: None,

@@ -20,8 +20,10 @@ pub enum Outcome {
     /// a whole-tree rescan — the small files left for a second pass. A folder's rescan has had
     /// its second pass already.
     Scanned(Box<FileTree>, Duration, SmallFiles),
-    /// The folder is no longer there, or is no longer a folder.
+    /// The selected folder is no longer there.
     Gone,
+    /// Only a new walk can account for a replacement entry or an inaccessible parent.
+    Recount,
     /// The scan does not go into this folder — a pseudo or network filesystem, another
     /// filesystem under `-x`, a bind mount of a folder it reaches anyway, or past `--max-depth` —
     /// so neither does its rescan.
@@ -103,8 +105,8 @@ impl Rescanner {
         let _ = thread::Builder::new()
             .name(format!("rescan_{id}"))
             .spawn(move || {
-                if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-                    done(id, Outcome::Gone);
+                if let Some(result) = unavailable(&path, depth) {
+                    done(id, result);
                     return;
                 }
                 // Depth counts from the scan root: a folder the scan reads to depth `max` below
@@ -153,6 +155,40 @@ impl Rescanner {
                 }
             });
     }
+}
+
+/// A local graft cannot turn a directory into a file or attribute an inaccessible
+/// ancestor's failure. Let the walk see the parent in those cases. If even the
+/// root is gone, replace it with the empty, failed scan that the viewer can retry.
+fn unavailable(path: &Path, depth: usize) -> Option<Outcome> {
+    let error = match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => return None,
+        Ok(_) => std::io::Error::from(std::io::ErrorKind::NotADirectory),
+        Err(error) => error,
+    };
+    if depth > 0 {
+        return Some(
+            if error.kind() == std::io::ErrorKind::NotFound
+                && path.parent().is_some_and(Path::is_dir)
+            {
+                Outcome::Gone
+            } else {
+                Outcome::Recount
+            },
+        );
+    }
+    let mut tree = FileTree::new(Folder::new(path), path);
+    // Preserve the original root even if a link has appeared at the old name.
+    tree.path_in_filesystem = path.to_path_buf();
+    let mut listing = DirEntries::new(Arc::from(path));
+    listing.fail("open directory", None, error);
+    tree.failed_to_read = listing.failed;
+    tree.add_dir_entries(listing);
+    Some(Outcome::Scanned(
+        Box::new(tree),
+        Duration::ZERO,
+        SmallFiles::default(),
+    ))
 }
 
 impl Rescanner {
@@ -346,20 +382,8 @@ impl Rescans {
         // An archive is a file on disk, and what is in one no path at all: the folder holding
         // the archive is what a walk can read again.
         let mut relative = relative;
-        let full = relative
-            .iter()
-            .fold(tree.path_in_filesystem.clone(), |path, name| {
-                path.join(name)
-            });
-        if let Some(archive) = libduscape::archive::archive_of(&full)
-            && let Ok(inside) = archive.strip_prefix(&tree.path_in_filesystem)
-        {
-            relative = inside.parent().map_or_default(|parent| {
-                parent
-                    .components()
-                    .map(|c| c.as_os_str().to_os_string())
-                    .collect()
-            });
+        if let Some(depth) = tree.archive_depth(&relative) {
+            relative.truncate(depth);
         }
         // A fill adds what the tree lacks, folder by folder, and covers nothing: it neither
         // stands in a rescan's way (it runs for minutes on a whole disk) nor is stopped by one.
@@ -623,7 +647,7 @@ impl Rescans {
     /// Take the archives noted in `tree` as unread, and start the pass that reads them as the
     /// viewer asks, if it is not running already.
     fn start_archives(&mut self, rescanner: &Rescanner, tree: &mut FileTree) {
-        self.unread_archives.extend(tree.archives.drain(..));
+        self.unread_archives.extend(tree.take_archives());
         if self.unread_archives.is_empty() || self.archive_pass.is_some() {
             return;
         }
@@ -825,6 +849,7 @@ impl Rescans {
         }
         match outcome {
             Outcome::NotWalked => {}
+            Outcome::Recount => self.recount_owed = true,
             Outcome::Scanned(rescanned, duration, small) => {
                 if rescan.kind == Kind::CatchUp {
                     self.fill_owed = true;
@@ -943,6 +968,11 @@ pub struct Refiner {
     threads: usize,
     running: Arc<AtomicBool>,
     deliver: Arc<Deliver>,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    left: Option<usize>,
+    // Grafted folders were refined by the rescan before they reached the viewer.
+    skipped: Vec<PathBuf>,
 }
 
 /// Where a [`Refiner`] sends findings: generation, findings, files left (`None` when done).
@@ -958,7 +988,61 @@ impl Refiner {
             threads,
             running,
             deliver: Arc::new(deliver),
+            generation: 0,
+            cancel: None,
+            left: None,
+            skipped: Vec::new(),
         }
+    }
+
+    /// A new tree invalidates even results already queued for delivery.
+    pub fn start(&mut self, small: SmallFiles, focus: Focus) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.generation += 1;
+        self.skipped.clear();
+        self.left = None;
+        if !small.is_empty() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.cancel = Some(Arc::clone(&cancel));
+            self.left = Some(small.len());
+            self.spawn(self.generation, small, focus, cancel);
+        }
+    }
+
+    pub fn skip(&mut self, folder: PathBuf) {
+        if self.cancel.is_some() {
+            self.skipped.push(folder);
+        }
+    }
+
+    #[must_use]
+    pub fn remaining(&self) -> Option<usize> {
+        self.left
+    }
+
+    /// Apply a batch from the current tree. Returns whether the visible folder
+    /// needs a new layout. Findings elsewhere can still change the root total.
+    pub fn apply(
+        &mut self,
+        tree: &mut FileTree,
+        generation: u64,
+        mut found: Vec<Found>,
+        left: Option<usize>,
+    ) -> bool {
+        if generation != self.generation || self.cancel.is_none() {
+            return false;
+        }
+        self.left = left;
+        found.retain(|item| !self.skipped.iter().any(|path| item.dir.starts_with(path)));
+        if left.is_none() {
+            self.cancel = None;
+            self.skipped.clear();
+        }
+        let here = tree.get_current_path();
+        let visible = found.iter().any(|item| item.dir.starts_with(&here));
+        tree.apply_found(&found) > 0 && visible
     }
 
     /// Probe `small` in the background. `focus` is read before each directory is chosen, so the
@@ -1145,12 +1229,19 @@ mod landing_tests {
         Outcome::Scanned(Box::new(tree), Duration::ZERO, SmallFiles::default())
     }
 
-    #[cfg(unix)]
     impl Fixture {
         /// Drive the same sequence as a viewer, including a recount requested by the result.
         fn rescan_folder(&self, tree: &mut FileTree) -> usize {
+            self.rescan(tree, &["folder"])
+        }
+
+        fn rescan(&self, tree: &mut FileTree, path: &[&str]) -> usize {
             let mut scans = Rescans::default();
-            assert!(scans.start(&self.rescanner, tree, vec!["folder".into()]));
+            assert!(scans.start(
+                &self.rescanner,
+                tree,
+                path.iter().map(OsString::from).collect()
+            ));
             let mut passes = 0;
             while !scans.is_empty() {
                 let (id, result) = self.next();
@@ -1169,6 +1260,77 @@ mod landing_tests {
             assert_eq!(tree.issues.total(), fresh.issues.total());
             passes
         }
+    }
+
+    #[test]
+    fn rescanning_a_folder_replaced_by_a_file_accounts_for_its_new_contents() {
+        let fixture = fixture("rescan-now-file");
+        let mut tree = fixture.tree();
+        let path = fixture.root.join("folder");
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(path, [3; 32768]).unwrap();
+        assert_eq!(fixture.rescan_folder(&mut tree), 2);
+        assert!(has(&tree, "folder"));
+        assert_eq!(tree.total_sizes().apparent, 32768);
+    }
+
+    #[test]
+    fn a_lost_scan_root_clears_the_previous_tree_and_records_the_error() {
+        let fixture = fixture("rescan-lost-root");
+        let mut tree = fixture.tree();
+        std::fs::remove_dir_all(&fixture.root).unwrap();
+        let mut scans = Rescans::default();
+        assert!(scans.start(&fixture.rescanner, &tree, Vec::new()));
+        let (id, result) = fixture.next();
+        assert!(scans.finish(id, result, &mut tree).unwrap().changed);
+        assert_eq!(tree.get_total_size(), 0);
+        assert_eq!(tree.failed_to_read, 1);
+        assert_eq!(tree.issues.total(), 1);
+        assert_eq!(tree.path_in_filesystem, fixture.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inaccessible_parent_is_reported_by_the_recount() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = fixture("rescan-lost-parent");
+        let parent = fixture.root.join("folder");
+        let inner = parent.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&fixture.root, ScanOptions::default());
+        let permissions = parent.metadata().unwrap().permissions();
+        std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o000)).unwrap();
+        // A privileged user may still see through the parent.
+        if inner.symlink_metadata().is_err() {
+            assert_eq!(fixture.rescan(&mut tree, &["folder", "inner"]), 2);
+            assert_eq!(tree.failed_to_read, 1);
+        }
+        std::fs::set_permissions(parent, permissions).unwrap();
+    }
+
+    #[test]
+    fn a_rescan_inside_a_vanished_archive_relists_the_backing_directory() {
+        let fixture = fixture("rescan-lost-archive");
+        let archive = Path::new("folder/app.zip");
+        let disk = fixture.root.join(archive);
+        std::fs::write(
+            &disk,
+            libduscape::archive::stored_zip(&[("inside/example", b"text"), ("sibling", b"other")]),
+        )
+        .unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&fixture.root, ScanOptions::default());
+        assert!(tree.expand_archive(
+            archive,
+            &libduscape::archive::read_index(&disk).unwrap().members
+        ));
+        assert!(has(&tree, "folder/app.zip/inside/example"));
+        std::fs::remove_file(disk).unwrap();
+        assert_eq!(
+            fixture.rescan(&mut tree, &["folder", "app.zip", "inside"]),
+            1
+        );
+        assert!(!has(&tree, "folder/app.zip"));
+        assert!(has(&tree, "folder/kept"));
     }
 
     #[cfg(unix)]

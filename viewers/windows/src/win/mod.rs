@@ -227,10 +227,13 @@ impl Window {
         match message {
             AppMsg::Scan(scan_id, report) => match self.viewer.current(scan_id, report) {
                 Some(Report::Batch(summaries)) => return self.on_batch(hwnd, summaries),
-                Some(Report::Done(tree)) => {
+                Some(Report::Refined(generation, found, left)) => {
+                    self.viewer.refined(generation, found, left);
+                }
+                Some(Report::Done(tree, small)) => {
                     self.outline_caught_up(hwnd);
                     trace("finished tree");
-                    self.viewer.finish_scan(*tree);
+                    self.viewer.finish_scan_with(*tree, small);
                     trace("finished tree laid out");
                 }
                 Some(Report::Rescanned(id, outcome)) => self.viewer.rescan_done(id, outcome),

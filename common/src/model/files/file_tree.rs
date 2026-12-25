@@ -117,11 +117,10 @@ pub struct FileTree {
     /// The volume's local snapshots, once noted ([`Self::note_snapshots`]): `None` until a
     /// viewer has asked, which it does once nothing else is being read.
     pub snapshots: Option<crate::snapshots::Noted>,
-    /// The archives found ([`crate::archive::is_archive_name`]), as paths from the root, that
-    /// are still files in the tree: noted as each directory is added, a name check a file, and
-    /// read by an idle pass after the tree is on screen ([`Self::expand_archive`]), so the walk
-    /// pays nothing for them. A pass takes the list; a rescan's tree brings its own.
-    pub archives: Vec<PathBuf>,
+    /// Append as directories arrive. Only a removal before the archive pass needs a
+    /// second look at the paths. See [`Self::archives`].
+    archives: Vec<PathBuf>,
+    archives_dirty: bool,
     /// What the system says it could free on the volume a scan of its root covered — its
     /// snapshots and purgeable files ([`crate::os::volume_purgeable`]), asked when the tree was
     /// built, off the thread that draws: a bound on the unseen space snapshots hold.
@@ -162,6 +161,7 @@ impl FileTree {
             from_saved_scan: false,
             snapshots: None,
             archives: Vec::new(),
+            archives_dirty: false,
             purgeable: None,
             hard_links: HardLinks::default(),
             size_at_depth: Vec::new(),
@@ -186,6 +186,7 @@ impl FileTree {
     /// has any — are carried over so that one `replay_deferred` on the result settles everything.
     pub fn merge_from(&mut self, mut other: Self) {
         self.archives.append(&mut other.archives);
+        self.archives_dirty |= other.archives_dirty;
         // The other tree's folders get ids in this tree's ledger as they come in; `remap` says
         // what each of their old ids became, so their sightings can follow.
         let mut remap = vec![DirRef::NONE; other.hard_links.directories()];
@@ -295,8 +296,14 @@ impl FileTree {
             let present: Vec<&crate::scan::FoundFile> = directory
                 .files
                 .iter()
-                .filter(|found| {
-                    matches!(folder.contents.get(&found.name), Some(FileOrFolder::File(file)) if file.sizes() == found.sizes)
+                .filter(|found| match folder.contents.get(&found.name) {
+                    Some(FileOrFolder::File(file)) => file.sizes() == found.sizes,
+                    // The archive worker can finish before the second pass. Its virtual
+                    // folder still represents the exact same file for block accounting.
+                    Some(FileOrFolder::Folder(folder)) => {
+                        folder.is_archive() && folder.sizes == found.sizes
+                    }
+                    None => false,
                 })
                 .collect();
             if present.is_empty() {
@@ -365,6 +372,22 @@ impl FileTree {
     #[must_use]
     pub fn contains_path(&self, relative: &[OsString]) -> bool {
         self.base_folder.path(relative).is_some()
+    }
+    /// The number of components before an expanded archive in this path. Even after
+    /// the backing file disappears, its containing directory is the one to rescan.
+    #[must_use]
+    pub fn archive_depth(&self, relative: &[OsString]) -> Option<usize> {
+        let mut folder = &self.base_folder;
+        for (depth, name) in relative.iter().enumerate() {
+            let FileOrFolder::Folder(child) = folder.contents.get(name)? else {
+                return None;
+            };
+            if child.is_archive() {
+                return Some(depth);
+            }
+            folder = child;
+        }
+        None
     }
     pub fn enter_folder(&mut self, folder_name: &OsStr) {
         self.current_folder_names.push(folder_name.to_os_string());
@@ -495,32 +518,28 @@ impl FileTree {
         }
         let Self {
             base_folder: mut new_folder,
-            hard_links: new_ledger,
             archives: new_archives,
+            archives_dirty: new_dirty,
             ..
         } = rescanned;
         let old = self.base_folder.folder_at(relative)?;
+        let (old_size, old_descendants) = (old.sizes, old.num_descendants);
         let under: PathBuf = relative.iter().collect();
         self.archives.retain(|archive| !archive.starts_with(&under));
+        self.archives_dirty |= new_dirty;
         self.archives
             .extend(new_archives.into_iter().map(|archive| under.join(archive)));
-        let (old_size, old_descendants) = (old.sizes, old.num_descendants);
         let (new_size, new_descendants) = (new_folder.sizes, new_folder.num_descendants);
-        let ledger = &mut self.hard_links;
-        let mut parent = DirRef::ROOT;
         let (last, parents) = relative.split_last()?;
         let folder = self.base_folder.change_along(parents, |folder| {
             folder.sizes = folder.sizes.saturating_sub(old_size) + new_size;
             folder.num_descendants =
                 folder.num_descendants.saturating_sub(old_descendants) + new_descendants;
-            if folder.dir == DirRef::NONE {
-                folder.dir = ledger.child(parent);
-            }
-            parent = folder.dir;
         })?;
-        // The grafted folders' ids were the rescan's own; they get this tree's, under the parent.
-        let mut remap = vec![DirRef::NONE; new_ledger.directories()];
-        new_folder.renumber(parent, ledger, &mut remap);
+        // Partial rescans carry no shared-block sightings into this ledger. Forget their
+        // private ids and let resolve_path allocate only those later needed for a charge.
+        // Allocating them all here retained one set for every rescan of the same folder.
+        new_folder.renumber(DirRef::NONE, &mut self.hard_links, &mut []);
         match folder.contents.get_mut(last) {
             Some(FileOrFolder::Folder(target)) => {
                 Some(::std::mem::replace(&mut **target, new_folder))
@@ -535,11 +554,39 @@ impl FileTree {
         if self.base_folder.delete_path(relative).is_none() {
             return false;
         }
-        if !self.archives.is_empty() {
-            let removed: PathBuf = relative.iter().collect();
-            self.archives.retain(|path| !path.starts_with(&removed));
-        }
+        self.archives_dirty |= !self.archives.is_empty();
         true
+    }
+
+    /// Paths from the root of archives awaiting the reader. A catch-up or fill can
+    /// remove many entries before these paths reach the reader. Check the pending
+    /// paths once here, rather than once per removal on the drawing thread.
+    pub fn archives(&mut self) -> &[PathBuf] {
+        if ::std::mem::take(&mut self.archives_dirty) {
+            self.archives.retain(|path| {
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                    return false;
+                };
+                let mut folder = &self.base_folder;
+                for part in parent {
+                    let Some(FileOrFolder::Folder(child)) = folder.contents.get(part) else {
+                        return false;
+                    };
+                    if child.is_archive() {
+                        return false;
+                    }
+                    folder = child;
+                }
+                matches!(folder.contents.get(name), Some(FileOrFolder::File(_)))
+            });
+        }
+        &self.archives
+    }
+
+    /// Transfer the pending paths to the archive pass.
+    pub fn take_archives(&mut self) -> Vec<PathBuf> {
+        self.archives();
+        ::std::mem::take(&mut self.archives)
     }
 
     /// The archive file at `relative` (from the root) as a folder of its entries, `members`
@@ -573,6 +620,8 @@ impl FileTree {
         };
         let ArchiveContents(mut inside) = contents;
         inside.sizes = entry.sizes();
+        inside.archive = true;
+        self.archives_dirty |= !self.archives.is_empty();
         let added = inside.num_descendants;
         *entry = FileOrFolder::Folder(inside);
         self.base_folder
@@ -862,5 +911,50 @@ impl FileTree {
             }
             profile.place += ledgered.elapsed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{Found, FoundFile};
+
+    #[test]
+    fn repeated_grafts_allocate_ledger_ids_only_when_a_charge_needs_them() {
+        let root = Path::new("/nonexistent/graft_ledger");
+        let branch = root.join("branch");
+        let build = |base: &Path| {
+            let mut tree = FileTree::new(Folder::default(), base);
+            for i in 0..64 {
+                tree.add_entry(
+                    EntryMeta {
+                        size: 4096,
+                        apparent: 4096,
+                        links: 1,
+                        ..EntryMeta::default()
+                    },
+                    &branch.join(i.to_string()).join("file"),
+                );
+            }
+            tree
+        };
+        let mut tree = build(root);
+        let original = tree.hard_links.directories();
+        for _ in 0..16 {
+            tree.graft(&["branch".into()], build(&branch)).unwrap();
+            assert_eq!(tree.hard_links.directories(), original);
+        }
+        let found = |name: &str| Found {
+            dir: branch.join(name).into(),
+            files: vec![FoundFile {
+                name: "file".into(),
+                sizes: Sizes::of(4096, 4096),
+                identity: 42,
+            }],
+        };
+        assert_eq!(tree.apply_found(&[found("1"), found("2")]), 1);
+        assert_eq!(tree.hard_links.directories(), original + 3);
+        assert_eq!(tree.get_total_size(), 63 * 4096);
+        assert!(tree.needs_recount(&["branch".into()]));
     }
 }
