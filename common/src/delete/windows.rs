@@ -24,6 +24,10 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub(super) fn inode(&self) -> u64 {
+        self.entry.index
+    }
+
     pub(super) fn is_folder(&self) -> bool {
         self.entry.directory
     }

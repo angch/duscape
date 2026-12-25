@@ -115,6 +115,7 @@ impl Viewer {
     /// rest on is what the details panel shows after [`PEEK`] (a viewer wakes for
     /// [`Viewer::peek_tick`] when [`Viewer::peek_due`] says).
     pub fn hover_at(&mut self, x: f64, y: f64) -> bool {
+        self.pointer = Some((x, y));
         let (hover, hover_row, hover_nested, target) = match self.hit(x, y) {
             Hit::Row(index) | Hit::Expander(index) => (
                 Some(self.rows[index].path[0].clone()),
@@ -150,6 +151,23 @@ impl Viewer {
             }
         }
         changed
+    }
+
+    /// A relayout moves the tiles even when the pointer does not move.
+    /// Stop showing the old tile immediately and let the new one earn its delay.
+    pub(super) fn refresh_hover(&mut self) {
+        if let Some((x, y)) = self.pointer {
+            self.hover_at(x, y);
+            if let Some((path, _)) = self.peek.take()
+                && self
+                    .hover_target
+                    .as_ref()
+                    .is_some_and(|(hit, _)| *hit == path)
+                && let Some(entry) = self.entry_at(&path)
+            {
+                self.peek = Some((path, entry));
+            }
+        }
     }
 
     /// How long until [`Viewer::peek_tick`] has something to do: the pointer's rest on a tile
@@ -198,6 +216,7 @@ impl Viewer {
 
     /// The details panel back on the entry in hand at once.
     pub(super) fn drop_peek(&mut self) {
+        self.pointer = None;
         self.peek = None;
         self.peek_left = None;
         self.hover_target = None;

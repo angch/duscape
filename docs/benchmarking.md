@@ -23,7 +23,7 @@ duscape --benchmark --threads 6 --bench-repeat 3 /
 
 | `ext4-raw`  | root, Linux, ext4: every live inode's size read straight from the device's inode tables, no names — the floor |
 
-Other flags: `--max-depth N` stops the descent (a partial scan), `--threads N` sets the worker
+Other flags: `--max-depth N` stops descent at that depth (0 and 1 both list only the root), `--threads N` sets the worker
 count, `--bench-repeat N` repeats each stage, `--single-thread` forces one worker,
 `--no-device-read` asks the kernel for every entry even as root on ext4, or elevated on NTFS,
 where the scan otherwise reads the master file table (the two rows the harness prints as root

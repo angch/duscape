@@ -298,7 +298,11 @@ impl Catalog {
             let meta = EntryMeta {
                 size,
                 apparent,
-                inode: file_id(parsed.number, parsed.sequence, volume),
+                inode: if parsed.is_dir && !parsed.link {
+                    u64::from(parsed.number) | (u64::from(parsed.sequence) << 48)
+                } else {
+                    file_id(parsed.number, parsed.sequence, volume)
+                },
                 links: kept.len() as u64,
                 is_dir: parsed.is_dir && !parsed.link,
                 shared_extent: 0,

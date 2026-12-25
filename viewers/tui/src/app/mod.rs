@@ -13,6 +13,7 @@ use ::std::sync::atomic::{AtomicBool, Ordering};
 use libduscape::delete::Tally;
 use libduscape::format::{DisplayCount, copied_path};
 use libduscape::model::SizeKind;
+use libduscape::preview::Target;
 use libduscape::tiles::{Board, Direction, FileMetadata, Marks, swept};
 use libduscape::{FileOrFolder, FileToDelete, FileTree, Folder};
 use ratatui::crossterm::event::MouseButton;
@@ -50,6 +51,13 @@ pub enum ListJump {
     End,
 }
 
+enum ListCursor {
+    Top,
+    Named(OsString),
+    /// A different kind of entry now has the same path. Wait for a new choice.
+    Cleared,
+}
+
 #[derive(Clone)]
 pub enum UiMode {
     Loading,
@@ -59,7 +67,11 @@ pub enum UiMode {
     /// its reply if a new request starts before the previous one has stopped.
     PreparingDelete(Arc<AtomicBool>),
     /// Asking to delete these: the marked entries, or the one in hand.
-    DeleteFiles(Arc<[FileToDelete]>),
+    DeleteFiles {
+        files: Arc<[FileToDelete]>,
+        /// Only a key received after the first completed draw may answer this question.
+        presented_at: Option<Instant>,
+    },
     ErrorMessage(String),
     Exiting {
         app_loaded: bool,
@@ -100,8 +112,7 @@ where
     focus: Focus,
     /// The list's highlighted entry, by name: the list re-sorts as a scan adds to it, and a
     /// position would then point at another entry. Kept by name for the same reason as clicks.
-    /// `None` is the top of the list, which is highlighted until the cursor is moved.
-    list_cursor: Option<OsString>,
+    list_cursor: ListCursor,
     /// A multi-selection, in the order its entries were added: made with Ctrl+click and
     /// Shift+Up/Down, and copied to the clipboard as it changes. Each mark is a path of one name,
     /// an entry of the folder shown.
@@ -156,7 +167,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const CLIPBOARD_FLASH: Duration = Duration::from_secs(2);
 
 /// What a preview was asked for: the file, the picture area in cells, and the cell size in pixels.
-type PreviewKey = (PathBuf, (u16, u16), (u16, u16));
+type PreviewKey = (Target, (u16, u16), (u16, u16));
 
 impl<B> App<B>
 where
@@ -196,7 +207,7 @@ where
             scan_duration: None,
             last_click: None,
             focus: Focus::List,
-            list_cursor: None,
+            list_cursor: ListCursor::Top,
             marked: Marks::default(),
             cursor_chosen: false,
             mark_range: None,
@@ -276,7 +287,7 @@ where
         }
     }
     /// The file to preview: the entry in hand, when it is a file and it is the only one chosen.
-    fn preview_target(&self) -> Option<PathBuf> {
+    fn preview_target(&self) -> Option<Target> {
         if self.marked.len() > 1 {
             return None;
         }
@@ -284,9 +295,7 @@ where
         if entry.file_type != libduscape::tiles::FileType::File {
             return None;
         }
-        let mut path = self.file_tree.get_current_path();
-        path.push(&entry.name);
-        Some(path)
+        Some(Target::in_tree(&self.file_tree, &[entry.name]))
     }
     /// Ask for a preview if what should be shown has changed since it was last asked for.
     fn update_preview(&mut self) {
@@ -297,17 +306,17 @@ where
             .preview
             .map(picture_area)
             .zip(self.preview_target())
-            .map(|(area, path)| (path, (area.width, area.height), cell_pixels));
+            .map(|(area, target)| (target, (area.width, area.height), cell_pixels));
         if key == self.preview_key {
             return;
         }
         self.preview_key = key.clone();
         self.preview_generation += 1;
         self.preview = match (key, &self.previewer) {
-            (Some((path, cells, cell_pixels)), Some(previewer)) => {
+            (Some((target, cells, cell_pixels)), Some(previewer)) => {
                 previewer.request(Request {
                     generation: self.preview_generation,
-                    path,
+                    target,
                     cells,
                     cell_pixels,
                     pictures: self.pictures,
@@ -357,7 +366,7 @@ where
         let dialog = matches!(
             self.ui_mode,
             UiMode::PreparingDelete(_)
-                | UiMode::DeleteFiles(_)
+                | UiMode::DeleteFiles { .. }
                 | UiMode::ErrorMessage(_)
                 | UiMode::Exiting { .. }
                 | UiMode::WarningMessage
@@ -444,6 +453,9 @@ where
         );
         // Drawn over the frame just drawn, or taken away.
         self.graphics.show(placement);
+        if let UiMode::DeleteFiles { presented_at, .. } = &mut self.ui_mode {
+            presented_at.get_or_insert_with(Instant::now);
+        }
     }
     pub fn flash_space_freed(&mut self) {
         self.ui_effects.flash_space_freed = true;
@@ -507,66 +519,68 @@ where
         self.enter_selected();
     }
     pub fn move_selected_right(&mut self) {
-        self.cursor_chosen = true;
-        match self.focus() {
-            // Right from the list goes back to the treemap it sits beside.
-            Focus::List => self.focus_treemap(),
-            Focus::Treemap => self.board.move_selected(Direction::Right),
-        }
-        self.render();
+        self.move_selected(Direction::Right);
     }
     pub fn move_selected_left(&mut self) {
-        self.cursor_chosen = true;
+        self.move_selected(Direction::Left);
+    }
+    pub fn move_selected_down(&mut self) {
+        self.move_selected(Direction::Down);
+    }
+    pub fn move_selected_up(&mut self) {
+        self.move_selected(Direction::Up);
+    }
+    fn move_selected(&mut self, direction: Direction) {
         match self.focus() {
-            Focus::List => {}
+            Focus::List => match direction {
+                Direction::Left => return,
+                Direction::Right => self.focus_treemap(),
+                Direction::Up => self.move_in_list(-1),
+                Direction::Down => self.move_in_list(1),
+            },
             Focus::Treemap => {
                 // Left off the treemap's left edge would clear the selection; with the list
                 // there, it moves into the list instead.
                 let before = self.board.get_selected_index();
-                self.board.move_selected(Direction::Left);
-                if let (Some(index), None) = (before, self.board.get_selected_index())
+                self.board.move_selected(direction);
+                let after = self.board.get_selected_index();
+                if direction == Direction::Left
+                    && let (Some(index), None) = (before, after)
                     && self.side_panel_visible()
                 {
                     self.board.set_selected_index(&index);
                     self.focus_list();
+                } else if before != after {
+                    self.clear_marks();
+                    self.cursor_chosen = after.is_some();
+                    self.list_cursor = self
+                        .board
+                        .currently_selected()
+                        .map_or(ListCursor::Top, |tile| ListCursor::Named(tile.name.clone()));
                 }
             }
         }
         self.render();
     }
-    pub fn move_selected_down(&mut self) {
-        self.clear_marks();
-        self.cursor_chosen = true;
-        match self.focus() {
-            Focus::List => self.move_list_cursor(1),
-            Focus::Treemap => self.board.move_selected(Direction::Down),
+    /// A plain move starts over. Hitting an edge doesn't choose an automatically placed row.
+    fn move_in_list(&mut self, delta: isize) {
+        if self.move_list_cursor(delta) {
+            self.clear_marks();
+            self.cursor_chosen = true;
         }
-        self.render();
-    }
-    pub fn move_selected_up(&mut self) {
-        self.clear_marks();
-        self.cursor_chosen = true;
-        match self.focus() {
-            Focus::List => self.move_list_cursor(-1),
-            Focus::Treemap => self.board.move_selected(Direction::Up),
-        }
-        self.render();
     }
     /// Page Up, Page Down, Home and End: through the list when it has the keyboard.
     pub fn jump_list(&mut self, jump: ListJump) {
         if self.focus() != Focus::List {
             return;
         }
-        // A plain move, like the arrow keys: it starts over.
-        self.clear_marks();
-        self.cursor_chosen = true;
         let page = isize::try_from(self.list_rows().saturating_sub(1).max(1)).unwrap_or(1);
-        match jump {
-            ListJump::PageUp => self.move_list_cursor(-page),
-            ListJump::PageDown => self.move_list_cursor(page),
-            ListJump::Home => self.move_list_cursor(isize::MIN),
-            ListJump::End => self.move_list_cursor(isize::MAX),
-        }
+        self.move_in_list(match jump {
+            ListJump::PageUp => -page,
+            ListJump::PageDown => page,
+            ListJump::Home => isize::MIN,
+            ListJump::End => isize::MAX,
+        });
         self.render();
     }
     /// Shift+Down (`delta` 1) or Shift+Up (-1) in the list: move the cursor and mark every entry
@@ -644,15 +658,7 @@ where
         self.mark_from(&anchor, base, to, now);
         self.last_click = None;
         self.cursor_chosen = true;
-        self.focus = clicked_in;
-        if clicked_in == Focus::List {
-            self.list_cursor = Some(name);
-        }
-        match tile {
-            Some(index) => self.board.set_selected_index(&index),
-            None if clicked_in == Focus::List => self.board.reset_selected_index(),
-            None => {}
-        }
+        self.select_clicked(clicked_in, tile, name);
         self.render();
     }
     /// Ctrl+click: add the entry under the pointer to the multi-selection, or take it out, and
@@ -666,13 +672,7 @@ where
             return;
         };
         if self.marked.is_empty() && self.cursor_chosen {
-            let chosen = match self.focus() {
-                Focus::List => self.list_cursor.clone(),
-                Focus::Treemap => self
-                    .board
-                    .currently_selected()
-                    .map(|tile| tile.name.clone()),
-            };
+            let chosen = self.selected_entry().map(|entry| entry.name);
             if let Some(chosen) = chosen.filter(|chosen| *chosen != name) {
                 self.marked.push(vec![chosen]);
             }
@@ -684,13 +684,7 @@ where
         self.last_click = None;
         // Toggling the last mark off leaves nothing chosen to start the next selection from.
         self.cursor_chosen = false;
-        self.focus = clicked_in;
-        if clicked_in == Focus::List {
-            self.list_cursor = Some(name);
-        }
-        if let Some(index) = tile {
-            self.board.set_selected_index(&index);
-        }
+        self.select_clicked(clicked_in, tile, name);
         if !self.marked.is_empty() {
             self.copy_marked(now);
         }
@@ -746,28 +740,26 @@ where
     }
     fn focus_list(&mut self) {
         self.focus = Focus::List;
-        if self.list_cursor_index().is_none() {
-            // Start where the treemap's selection is, or at the top.
-            if let Some(index) =
-                self.board
-                    .selected_listing_index()
-                    .or((!self.board.listing().is_empty()).then_some(0))
-            {
-                self.set_list_cursor(index);
-            }
+        // Carry over the selected tile even when the list remembered a different entry.
+        if let Some(index) = self.board.selected_listing_index() {
+            self.set_list_cursor(index);
+        } else if !matches!(self.list_cursor, ListCursor::Cleared)
+            && self.list_cursor_index().is_none()
+        {
+            self.cursor_chosen = false;
+            self.set_list_cursor(0);
         }
     }
     fn focus_treemap(&mut self) {
         self.focus = Focus::Treemap;
         // Carry the list's entry over, if it has a tile to select.
-        if let Some(name) = &self.list_cursor
-            && let Some(tile) = self.board.tiles.iter().position(|tile| &tile.name == name)
-        {
-            self.board.set_selected_index(&tile);
-        }
+        self.sync_board_to_list();
     }
     /// Where the list's cursor is: the entry moved to, or the top of the list until then.
     fn list_position(&self) -> Option<usize> {
+        if matches!(self.list_cursor, ListCursor::Cleared) {
+            return None;
+        }
         self.list_cursor_index()
             .or((!self.board.listing().is_empty()).then_some(0))
     }
@@ -780,7 +772,9 @@ where
     }
     /// Where the list's highlighted entry now sits in the listing, if it has been moved.
     fn list_cursor_index(&self) -> Option<usize> {
-        let name = self.list_cursor.as_ref()?;
+        let ListCursor::Named(name) = &self.list_cursor else {
+            return None;
+        };
         self.board
             .listing()
             .iter()
@@ -802,20 +796,18 @@ where
         };
         let name = entry.name.clone();
         self.board.select_named(Some(&name));
-        self.list_cursor = Some(name);
+        self.list_cursor = ListCursor::Named(name);
     }
-    /// Move the list's highlight by `delta` rows, stopping at either end. With nothing
-    /// highlighted, the first move lands on the first entry.
-    fn move_list_cursor(&mut self, delta: isize) {
+    /// Move the list's highlight by `delta` rows, reporting whether it moved.
+    fn move_list_cursor(&mut self, delta: isize) -> bool {
         let len = self.board.listing().len();
         if len == 0 {
-            return;
+            return false;
         }
-        let next = match self.list_position() {
-            Some(current) => current.saturating_add_signed(delta).min(len - 1),
-            None => 0,
-        };
+        let current = self.list_position();
+        let next = current.map_or(0, |index| index.saturating_add_signed(delta).min(len - 1));
         self.set_list_cursor(next);
+        Some(next) != current
     }
     /// A mouse press at a screen cell, on the tile there. A press on no tile does nothing.
     ///
@@ -840,6 +832,16 @@ where
                 let tile = self.board.tiles.iter().position(|tile| tile.name == name);
                 (Focus::List, tile, name)
             }),
+        }
+    }
+    /// The keyboard follows the click. Keep both panels on its entry, even when a zoom
+    /// leaves the row without a corresponding tile.
+    fn select_clicked(&mut self, panel: Focus, tile: Option<usize>, name: OsString) {
+        self.focus = panel;
+        self.list_cursor = ListCursor::Named(name);
+        match tile {
+            Some(index) => self.board.set_selected_index(&index),
+            None => self.board.reset_selected_index(),
         }
     }
     fn click_at(&mut self, button: MouseButton, column: u16, row: u16, now: Instant) {
@@ -868,22 +870,11 @@ where
                 if !double {
                     self.last_click = Some((button, name.clone(), now));
                 }
-                // An entry the zoom leaves off the board, or too small for a tile, has nothing
-                // to select; it can still be entered or copied.
-                // The keyboard follows the mouse to whichever panel was clicked.
-                self.focus = clicked_in;
-                self.cursor_chosen = true;
-                if clicked_in == Focus::List {
-                    self.list_cursor = Some(name.clone());
-                }
-                match tile {
-                    Some(index) => self.board.set_selected_index(&index),
-                    None if clicked_in == Focus::List => self.board.reset_selected_index(),
-                    None => {}
-                }
                 if button == MouseButton::Right {
                     self.copy_path(&name, double, now);
                 }
+                self.cursor_chosen = true;
+                self.select_clicked(clicked_in, tile, name);
                 self.render();
             }
             (MouseButton::Middle, _) => {}
@@ -951,7 +942,7 @@ where
             self.file_tree.enter_folder(name);
             self.board.reset_zoom_index();
             self.board.reset_selected_index();
-            self.list_cursor = None;
+            self.list_cursor = ListCursor::Top;
             self.cursor_chosen = false;
             self.render_and_update_board();
             // Arriving with the list in hand, start at its top, so the highlight is visible.
@@ -973,7 +964,7 @@ where
         // Back in the parent, what is in hand is the folder just left, in either panel.
         if let Some(left) = left {
             self.board.select_named(Some(&left));
-            self.list_cursor = (self.focus() == Focus::List).then_some(left);
+            self.list_cursor = ListCursor::Named(left);
         }
         self.render();
         if !succeeded {
@@ -1053,7 +1044,10 @@ where
             return;
         }
         self.ui_mode = match prepared.result {
-            Ok(files) => UiMode::DeleteFiles(files),
+            Ok(files) => UiMode::DeleteFiles {
+                files,
+                presented_at: None,
+            },
             Err(error) => UiMode::ErrorMessage(error),
         };
         self.render();

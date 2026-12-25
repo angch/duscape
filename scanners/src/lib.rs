@@ -404,6 +404,7 @@ pub fn scan_directories(
     options: ScanOptions,
     focus: &Focus,
 ) -> impl Iterator<Item = DirEntries> {
+    let options = options.at_root();
     #[cfg(target_os = "macos")]
     {
         macos_scan(root, options, focus)
@@ -535,11 +536,7 @@ fn macos_mount_stamp(root: &Path) -> Option<Vec<cache::MountStamp>> {
     let real_root = disk_image::real_path(root);
     let mut stamps = Vec::new();
     for mount in mounts {
-        let below = mount.on != root && mount.on.starts_with(root)
-            || real_root
-                .as_ref()
-                .is_some_and(|real| mount.on != *real && mount.on.starts_with(real));
-        if !below || real_root.as_ref().is_some_and(|real| mount.on == *real) {
+        if cache::nested_mount(root, real_root.as_deref(), &mount.on).is_none() {
             continue;
         }
         let pseudo = matches!(mount.kind.to_str(), Some("autofs" | "devfs" | "fdesc"));
@@ -616,9 +613,11 @@ fn macos_cached<'a>(
     if saved.header.stamp != then {
         return None;
     }
-    let fsevents::Replay::Changes(changes) = replay? else {
+    let fsevents::Replay::Changes(mut changes) = replay? else {
         return None;
     };
+    changes.listed.retain(|path| saved.includes(path));
+    changes.walked.retain(|path| saved.includes(path));
     if timing {
         eprintln!(
             "cache: log replayed by {:.3}s: {} events, {} folders to list, {} to walk",
@@ -812,6 +811,7 @@ pub fn scan_into_tree(root: impl AsRef<Path>, options: ScanOptions) -> (FileTree
     let purgeable = ask_purgeable(&root_path);
     let mut tree = FileTree::new(Folder::new(&root_path), root_path.clone());
     let mut failed_to_read = 0u64;
+    let mut small = refine::SmallFiles::default();
 
     for directory in scan_directories(&root_path, options, &Focus::default()) {
         // A running total is for a live view, which this has none of.
@@ -819,8 +819,11 @@ pub fn scan_into_tree(root: impl AsRef<Path>, options: ScanOptions) -> (FileTree
             continue;
         }
         failed_to_read += directory.failed;
+        small.note(&directory);
         tree.add_dir_entries(directory);
     }
+    tree.failed_to_read = failed_to_read;
+    refine::finish(&mut tree, small, options);
     note_volume(&mut tree, &root_path, options);
     tree.purgeable = purgeable.and_then(|asked| asked.join().ok()).flatten();
     tree.shown = options.shown();

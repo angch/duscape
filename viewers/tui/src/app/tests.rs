@@ -133,7 +133,7 @@ fn prompt_file_deletion_shows_confirmation() {
     prompt_delete(&mut app);
 
     assert!(target.exists(), "file should remain until user confirms");
-    assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
+    assert!(matches!(app.ui_mode, UiMode::DeleteFiles { .. }));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -844,7 +844,7 @@ fn delete_from_the_list_offers_the_listed_entry() {
     prompt_delete(&mut app);
 
     match &app.ui_mode {
-        UiMode::DeleteFiles(files) => {
+        UiMode::DeleteFiles { files, .. } => {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].path_to_file, vec![OsString::from("big")]);
         }
@@ -897,6 +897,74 @@ fn marked(app: &App<TestBackend>) -> Vec<String> {
         .iter()
         .map(|path| path[0].to_string_lossy().into_owned())
         .collect()
+}
+
+fn delete_targets(app: &App<TestBackend>) -> Vec<String> {
+    app.get_files_to_delete()
+        .iter()
+        .map(|file| file.path_to_file[0].to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn horizontal_moves_drop_old_marks_and_delete_the_highlighted_entry() {
+    let (dir, mut app) = app_with_two_folders("horizontal_marks");
+    let _recorder = recording(&mut app, &dir);
+    let (x, y) = centre_of(&app, "big");
+    app.ctrl_click(x, y);
+    assert_eq!(marked(&app), ["big"]);
+    app.move_selected_right();
+    assert!(marked(&app).is_empty());
+    assert_eq!(selected_name(&app), Some("small".into()));
+    assert_eq!(delete_targets(&app), ["small"]);
+    let (x, y) = centre_of(&app, "small");
+    app.ctrl_click(x, y);
+    assert_eq!(marked(&app), ["small"]);
+    app.move_selected_left();
+    assert!(marked(&app).is_empty());
+    assert_eq!(selected_name(&app), Some("big".into()));
+    assert_eq!(delete_targets(&app), ["big"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tab_carries_the_clicked_tile_to_the_list_and_next_ctrl_click() {
+    let (dir, mut app) = app_with_two_folders("tab_after_click");
+    let _recorder = recording(&mut app, &dir);
+    app.move_selected_down();
+    assert_eq!(list_cursor_name(&app), Some("loose.txt".into()));
+    let (x, y) = centre_of(&app, "big");
+    app.click(MouseButton::Left, x, y);
+    app.switch_focus();
+    assert_eq!(list_cursor_name(&app), Some("big".into()));
+    assert_eq!(delete_targets(&app), ["big"]);
+    let (x, y) = list_row_of(&app, "small");
+    app.ctrl_click(x, y);
+    assert_eq!(marked(&app), ["big", "small"]);
+    assert_eq!(delete_targets(&app), ["big", "small"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_op_keys_and_focus_changes_do_not_choose_an_automatically_placed_row() {
+    let (dir, mut app) = app_with_two_folders("left_after_go_up");
+    let _recorder = recording(&mut app, &dir);
+    let (x, y) = list_row_of(&app, "big");
+    app.click(MouseButton::Left, x, y);
+    app.handle_enter();
+    app.go_up();
+    app.move_selected_left();
+    app.move_selected_up();
+    app.jump_list(super::ListJump::Home);
+    app.move_selected_right();
+    app.move_selected_left();
+    assert_eq!(list_cursor_name(&app), Some("big".into()));
+    assert!(!app.cursor_chosen);
+    let (x, y) = list_row_of(&app, "small");
+    app.ctrl_click(x, y);
+    assert_eq!(marked(&app), ["small"]);
+    assert_eq!(delete_targets(&app), ["small"]);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Shift+Down marks from where it started to the cursor and copies them; Shift+Up takes back
@@ -1112,8 +1180,8 @@ fn press(app: &mut App<TestBackend>, c: char) {
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let evt = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     match app.ui_mode {
-        UiMode::PreparingDelete(_) | UiMode::DeleteFiles(_) => {
-            crate::input::handle_keypress_delete_file_mode(&evt, app);
+        UiMode::PreparingDelete(_) | UiMode::DeleteFiles { .. } => {
+            crate::input::handle_keypress_delete_file_mode(&evt, std::time::Instant::now(), app);
         }
         _ => crate::input::handle_keypress_board(&evt, app),
     }
@@ -1140,6 +1208,106 @@ fn prompt_delete(app: &mut App<TestBackend>) {
 }
 
 #[test]
+fn deletion_requires_a_press_received_after_this_questions_first_draw() {
+    use crate::messages::{Instruction, handle_instructions};
+    use ::std::time::{Duration, Instant};
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    let (dir, mut app) = app_with_two_folders("delete_queued_answer");
+    let answer = |kind, at| {
+        Instruction::Keypress(
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+                kind,
+            )),
+            at,
+        )
+    };
+    let (send, receive) = mpsc::sync_channel(3);
+    // End each trip through the real dispatch loop at the first key.
+    app.is_running = false;
+    let reply = prepared_delete(&mut app);
+    send.send(answer(KeyEventKind::Press, Instant::now()))
+        .unwrap();
+    send.send(Instruction::DeletePrepared(reply)).unwrap();
+    send.send(answer(KeyEventKind::Press, Instant::now()))
+        .unwrap();
+    handle_instructions(&mut app, &receive);
+    assert!(matches!(app.ui_mode, UiMode::PreparingDelete(_)));
+    handle_instructions(&mut app, &receive);
+    let UiMode::DeleteFiles {
+        presented_at: Some(drawn),
+        ..
+    } = app.ui_mode
+    else {
+        panic!("the queued key following the worker reply must not answer the question");
+    };
+    assert!(dir.join("big").exists());
+    send.send(answer(KeyEventKind::Press, drawn)).unwrap();
+    handle_instructions(&mut app, &receive);
+    let fresh = drawn + Duration::from_nanos(1);
+    send.send(answer(KeyEventKind::Repeat, fresh)).unwrap();
+    handle_instructions(&mut app, &receive);
+    assert!(dir.join("big").exists());
+    send.send(Instruction::Render).unwrap();
+    send.send(answer(KeyEventKind::Press, fresh)).unwrap();
+    handle_instructions(&mut app, &receive);
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+    assert!(!dir.join("big").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn escape_during_preparation_cancels_even_before_the_question_is_drawn() {
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let (dir, mut app) = app_with_two_folders("delete_esc_before_draw");
+    let reply = prepared_delete(&mut app);
+    crate::input::handle_keypress_delete_file_mode(
+        &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        std::time::Instant::now(),
+        &mut app,
+    );
+    app.delete_prepared(reply);
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+    assert!(dir.join("big").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_remapped_confirm_pressed_during_the_next_draw_is_too_early() {
+    use crate::preview::{Graphics, Placement};
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    struct DuringDraw(mpsc::Sender<Instant>);
+    impl Graphics for DuringDraw {
+        fn prepare(&mut self, _: Option<&Placement>) {
+            self.0.send(Instant::now()).unwrap();
+        }
+        fn show(&mut self, _: Option<Placement>) {}
+    }
+
+    let (dir, mut app) = app_with_two_folders("delete_during_draw");
+    app.keybinds.confirm = crate::config::KeyBinding::char('n');
+    app.keybinds.cancel = crate::config::KeyBinding::char('y');
+    prompt_delete(&mut app);
+    press(&mut app, 'y');
+    assert!(matches!(app.ui_mode, UiMode::Normal));
+    let reply = prepared_delete(&mut app);
+    let (tx, rx) = mpsc::channel();
+    app.graphics = Box::new(DuringDraw(tx));
+    app.delete_prepared(reply);
+    let n = Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    crate::input::handle_keypress_delete_file_mode(&n, rx.try_recv().unwrap(), &mut app);
+    assert!(matches!(app.ui_mode, UiMode::DeleteFiles { .. }));
+    assert!(dir.join("big").exists());
+    press(&mut app, 'n');
+    assert!(!dir.join("big").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn checking_deletion_can_be_cancelled_and_its_late_reply_is_ignored() {
     let (dir, mut app) = app_with_two_folders("delete_cancel_check");
     assert!(app.get_files_to_delete()[0].identity.is_none());
@@ -1156,7 +1324,7 @@ fn checking_deletion_can_be_cancelled_and_its_late_reply_is_ignored() {
     app.delete_prepared(old);
     assert!(matches!(app.ui_mode, UiMode::PreparingDelete(_)));
     app.delete_prepared(current);
-    let UiMode::DeleteFiles(files) = &app.ui_mode else {
+    let UiMode::DeleteFiles { files, .. } = &app.ui_mode else {
         panic!("expected the checked selection");
     };
     assert_eq!(files[0].path_to_file, ["loose.txt"]);
@@ -1188,7 +1356,7 @@ fn d_deletes_every_marked_entry() {
     app.ctrl_click(column, row);
     prompt_delete(&mut app);
 
-    let UiMode::DeleteFiles(files) = &app.ui_mode else {
+    let UiMode::DeleteFiles { files, .. } = &app.ui_mode else {
         panic!("expected the delete prompt");
     };
     let names: Vec<_> = files.iter().map(|file| file.path_to_file.clone()).collect();
@@ -1242,7 +1410,7 @@ fn confirmation_leaves_a_replacement_at_the_selected_name_alone() {
     let (column, row) = list_row_of(&app, "loose.txt");
     app.ctrl_click(column, row);
     prompt_delete(&mut app);
-    assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
+    assert!(matches!(app.ui_mode, UiMode::DeleteFiles { .. }));
 
     fs::rename(dir.join("loose.txt"), dir.join("original.txt")).unwrap();
     fs::write(dir.join("loose.txt"), "replacement").unwrap();
@@ -1281,7 +1449,7 @@ fn a_failure_part_way_deletes_the_rest_and_says_so() {
     let (column, row) = list_row_of(&app, "small");
     app.ctrl_click(column, row);
     prompt_delete(&mut app);
-    let UiMode::DeleteFiles(files) = app.ui_mode.clone() else {
+    let UiMode::DeleteFiles { files, .. } = app.ui_mode.clone() else {
         panic!("expected the delete prompt");
     };
     let small = files[1].size;
@@ -1315,7 +1483,7 @@ fn a_non_utf8_name_can_be_offered_for_deletion() {
     }
     let mut app = app_with_scanned_dir(&dir, 120, 30);
     prompt_delete(&mut app);
-    assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
+    assert!(matches!(app.ui_mode, UiMode::DeleteFiles { .. }));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1516,7 +1684,7 @@ fn a_sixel_picture_makes_way_for_a_dialog() {
 
     prompt_delete(&mut app);
     app.render();
-    assert!(matches!(app.ui_mode, UiMode::DeleteFiles(_)));
+    assert!(matches!(app.ui_mode, UiMode::DeleteFiles { .. }));
     assert_eq!(recorder.last(), Some(None), "gone while the dialog is up");
     press(&mut app, 'n');
     app.render();
@@ -1568,6 +1736,31 @@ fn a_stale_preview_is_dropped() {
     app.preview_ready(stale, Preview::Text(vec!["old".into()]));
     assert_eq!(app.preview, Preview::Loading, "still waiting for the photo");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_does_not_read_a_real_file_replacing_a_virtual_member() {
+    use crate::preview::{Pictures, Preview};
+    use libduscape::archive::Member;
+    let dir = temp_app_dir("preview_replaced_archive");
+    let archive = dir.join("books.zip");
+    fs::write(&archive, "archive").unwrap();
+    let mut app = app_with_scanned_dir(&dir, 120, 30);
+    let members = [Member::for_test(&["chapter.txt"], 6, false)];
+    assert!(
+        app.file_tree
+            .expand_archive(Path::new("books.zip"), &members)
+    );
+    app.render_and_update_board();
+    fs::remove_file(&archive).unwrap();
+    fs::create_dir(&archive).unwrap();
+    fs::write(archive.join("chapter.txt"), "replacement").unwrap();
+    let (answers, _) = previewing(&mut app, Pictures::Described);
+    app.handle_enter();
+    assert_eq!(list_cursor_name(&app), Some("chapter.txt".into()));
+    deliver(&mut app, &answers);
+    assert!(matches!(app.preview, Preview::Info(_)), "{:?}", app.preview);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Showing the first file asks for its preview once: the request is sized for the cells the
@@ -1772,6 +1965,102 @@ mod rescans {
         assert_eq!(marked(&app), ["first", "second"]);
         app.extend_selection(-1);
         assert_eq!(marked(&app), ["first"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_an_archive_with_a_folder_drops_member_marks_and_shift_state() {
+        use libduscape::archive::Member;
+        let dir = temp_app_dir("rescan_archive_marks");
+        let archive = dir.join("books.zip");
+        write(&archive, 100);
+        let (mut app, rx) = app_with_rescans(&dir);
+        let _recorder = recording(&mut app, &dir);
+        let members = [
+            Member::for_test(&["one"], 20, false),
+            Member::for_test(&["two"], 10, false),
+        ];
+        assert!(
+            app.file_tree
+                .expand_archive(Path::new("books.zip"), &members)
+        );
+        app.render_and_update_board();
+        app.handle_enter();
+        let (x, y) = list_row_of(&app, "one");
+        app.ctrl_click(x, y);
+        app.extend_selection(1);
+        assert_eq!(marked(&app), ["one", "two"]);
+        assert!(
+            app.get_files_to_delete()
+                .iter()
+                .all(|file| file.inside_archive)
+        );
+        fs::remove_file(&archive).unwrap();
+        fs::create_dir(&archive).unwrap();
+        write(&archive.join("one"), 20);
+        write(&archive.join("two"), 10);
+        write(&archive.join("other"), 40);
+        app.rescan_all();
+        finish(&mut app, &rx);
+        assert_eq!(app.file_tree.get_current_path(), archive);
+        assert!(app.marked.is_empty());
+        assert!(app.mark_range.is_none());
+        assert!(!app.cursor_chosen);
+        assert!(app.get_files_to_delete().is_empty());
+        assert!(app.selected_entry().is_none());
+        app.move_selected_down();
+        assert_eq!(
+            app.get_files_to_delete()[0].path_to_file,
+            ["books.zip", "other"]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_same_name_directory_replacing_a_marked_file_requires_a_new_choice() {
+        let dir = temp_app_dir("rescan_marked_file_replaced");
+        write(&dir.join("only"), 30);
+        let (mut app, rx) = app_with_rescans(&dir);
+        let _recorder = recording(&mut app, &dir);
+        let (x, y) = list_row_of(&app, "only");
+        app.ctrl_click(x, y);
+        app.extend_selection(1);
+        assert_eq!(marked(&app), ["only"]);
+        fs::remove_file(dir.join("only")).unwrap();
+        fs::create_dir(dir.join("only")).unwrap();
+        write(&dir.join("only/data"), 30);
+        app.rescan_all();
+        finish(&mut app, &rx);
+        assert!(app.mark_range.is_none());
+        assert!(app.marked.is_empty());
+        assert!(app.get_files_to_delete().is_empty());
+        app.move_selected_down();
+        assert_eq!(delete_targets(&app), ["only"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_same_name_kind_change_cannot_restore_a_saved_mark() {
+        let dir = temp_app_dir("rescan_changed_kind");
+        write(&dir.join("first"), 30);
+        write(&dir.join("second"), 20);
+        write(&dir.join("changed"), 10);
+        let (mut app, rx) = app_with_rescans(&dir);
+        let _recorder = recording(&mut app, &dir);
+        for name in ["changed", "first"] {
+            let (x, y) = list_row_of(&app, name);
+            app.ctrl_click(x, y);
+        }
+        app.extend_selection(1);
+        assert_eq!(marked(&app), ["changed", "first", "second"]);
+        fs::remove_file(dir.join("changed")).unwrap();
+        fs::create_dir(dir.join("changed")).unwrap();
+        write(&dir.join("changed/data"), 10);
+        app.rescan_all();
+        finish(&mut app, &rx);
+        assert_eq!(marked(&app), ["first", "second"]);
+        app.extend_selection(-1);
+        assert_eq!(delete_targets(&app), ["first"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

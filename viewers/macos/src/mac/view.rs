@@ -788,6 +788,7 @@ impl DiskView {
         }
         let animating = viewer.animating();
         drop(slot);
+        self.arm_peek();
         if animating {
             start_frames();
         }
@@ -800,6 +801,8 @@ impl DiskView {
         let going = self.with(|viewer| viewer.animate(::std::time::Instant::now()));
         if going != Some(true) {
             FRAMES.store(false, Ordering::Release);
+            self.changed();
+            return;
         }
         self.setNeedsDisplay(true);
     }

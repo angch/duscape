@@ -2,7 +2,7 @@
 //! `libduscape::preview`; a picture's bytes are handed over whole, for the window to decode
 //! with the system's own image support.
 
-use ::std::path::{Path, PathBuf};
+use ::std::path::Path;
 use ::std::time::Duration;
 
 // With the `shuttle` feature (`make verify-threads`, docs/verification.md) the thread and the
@@ -19,7 +19,7 @@ use shuttle::{
     thread,
 };
 
-use libduscape::preview::{Contents, describe_picture, read};
+use libduscape::preview::{Contents, Target};
 
 use crate::state::Preview;
 
@@ -71,7 +71,7 @@ impl Loaded {
 
 /// The thread that reads files for the preview. A newer request supersedes any still waiting.
 pub struct Previewer {
-    requests: Sender<(u64, PathBuf)>,
+    requests: Sender<(u64, Target)>,
     /// The thread, for the Shuttle test to wait for; a window lets it end with the window.
     #[cfg(feature = "shuttle")]
     #[cfg_attr(not(test), allow(dead_code))]
@@ -81,7 +81,7 @@ pub struct Previewer {
 impl Previewer {
     /// Start the thread. `deliver` gets each request's number and what was read, on that thread.
     pub fn spawn(deliver: impl Fn(u64, Loaded) + Send + 'static) -> Self {
-        let (requests, inbox) = channel::<(u64, PathBuf)>();
+        let (requests, inbox) = channel::<(u64, Target)>();
         let thread = thread::Builder::new()
             .name("previewer".to_string())
             .spawn(move || {
@@ -103,21 +103,21 @@ impl Previewer {
         }
     }
 
-    pub fn request(&self, generation: u64, path: PathBuf) {
+    pub fn request(&self, generation: u64, path: Target) {
         let _ = self.requests.send((generation, path));
     }
 }
 
-pub fn load(path: &Path) -> Loaded {
-    match read(path) {
+pub fn load(path: &Target) -> Loaded {
+    match path.read() {
         Contents::Info(info) => Loaded::Info(info),
         Contents::Text(lines) => Loaded::Text(lines),
         // A binary file is described and dumped; one the system can decode is shown instead.
-        Contents::Binary { info, dump } => match other_picture(path) {
+        Contents::Binary { info, dump } => match other_picture(path.path()) {
             Some(format) => picture(path, format!("{format} image")),
             None => Loaded::Binary { info, dump },
         },
-        Contents::Picture { kind, .. } => picture(path, describe_picture(path, kind)),
+        Contents::Picture { kind, .. } => picture(path, path.describe_picture(kind)),
     }
 }
 
@@ -128,9 +128,9 @@ fn other_picture(path: &Path) -> Option<String> {
         .then(|| extension.to_ascii_uppercase())
 }
 
-fn picture(path: &Path, caption: String) -> Loaded {
+fn picture(path: &Target, caption: String) -> Loaded {
     // The file, or an archive's entry unpacked in memory, here on the previewer's thread.
-    match libduscape::preview::picture_bytes(path, MAX_PICTURE) {
+    match path.picture_bytes(MAX_PICTURE) {
         Ok(bytes) => Loaded::Picture { bytes, caption },
         Err(why) => Loaded::Info(format!("{caption}, {why}")),
     }
@@ -251,7 +251,7 @@ mod tests {
         ::std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("notes.txt");
         ::std::fs::write(&file, "one\ntwo\n").unwrap();
-        let loaded = load(&file);
+        let loaded = load(&file.into());
         ::std::fs::remove_dir_all(&dir).unwrap();
         match loaded {
             Loaded::Text(lines) => assert_eq!(lines[..2], ["one", "two"]),
@@ -266,7 +266,7 @@ mod tests {
         ::std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("blob.bin");
         ::std::fs::write(&file, [0u8, 1, 2, 0xff, 0, 0x41]).unwrap();
-        let loaded = load(&file);
+        let loaded = load(&file.into());
         ::std::fs::remove_dir_all(&dir).unwrap();
         match loaded {
             Loaded::Binary { info, dump } => {
@@ -308,7 +308,10 @@ mod shuttle_tests {
             Previewer::spawn(move |generation, _| delivered.lock().unwrap().push(generation))
         };
         for generation in 1..=4 {
-            previewer.request(generation, PathBuf::from("/nonexistent/for-the-previewer"));
+            previewer.request(
+                generation,
+                PathBuf::from("/nonexistent/for-the-previewer").into(),
+            );
         }
         let thread = previewer.thread.take().unwrap();
         // The thread ends when its sender is gone.

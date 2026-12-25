@@ -153,6 +153,12 @@ impl Keybinds {
         self.confirm.matches_event(evt)
     }
 
+    /// Both question handlers give cancellation priority, including the parent and quit keys.
+    pub fn effective_confirm(&self) -> Option<KeyBinding> {
+        let evt = Event::Key(KeyEvent::new(self.confirm.code, self.confirm.modifiers));
+        (!self.is_cancel(&evt) && !self.is_quit(&evt)).then_some(self.confirm)
+    }
+
     pub fn is_cancel(&self, evt: &Event) -> bool {
         self.cancel.matches_event(evt) || self.parent.matches_event(evt)
     }
@@ -196,7 +202,7 @@ impl ::std::fmt::Display for KeyBinding {
         if self.modifiers.contains(KeyModifiers::CONTROL) {
             f.write_str("ctrl+")?;
         }
-        if self.modifiers.contains(KeyModifiers::SHIFT) && !matches!(self.code, KeyCode::Char(_)) {
+        if self.modifiers.contains(KeyModifiers::SHIFT) {
             f.write_str("shift+")?;
         }
         match self.code {

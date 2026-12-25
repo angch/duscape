@@ -60,22 +60,45 @@ pub struct Question {
     pub verb: &'static str,
 }
 
+/// The scan can stop at a folder boundary. A recursive removal never does.
+pub(crate) fn estimate(files: &[FileToDelete]) -> String {
+    let folder = |file: &FileToDelete| file.file_type == FileType::Folder;
+    let summary = if files
+        .iter()
+        .any(|file| folder(file) && file.num_descendants.is_none())
+    {
+        "Total size and item count unknown.".to_string()
+    } else {
+        let size = DisplaySize(files.iter().map(|file| file.size).sum::<u128>() as f64);
+        if let [one] = files
+            && folder(one)
+            && let Some(count) = one.num_descendants
+        {
+            format!(
+                "Scan estimate: {size}, {}",
+                libduscape::format::items(count)
+            )
+        } else {
+            format!("Scan estimate: {size}")
+        }
+    };
+    if files.iter().any(folder) {
+        format!("Includes all folder contents, even unscanned items.\n{summary}")
+    } else {
+        summary
+    }
+}
+
 /// What to ask before `files` go: to the Trash, or `permanently`.
 #[must_use]
 pub fn confirmation(files: &[FileToDelete], permanently: bool) -> Question {
     const NAMED: usize = 5;
-    let size = DisplaySize(files.iter().map(|file| file.size).sum::<u128>() as f64);
+    let summary = estimate(files);
     let (what, detail) = if let [one] = files {
-        let contents = match one.num_descendants {
-            Some(count) if one.file_type == FileType::Folder => {
-                format!(", a folder of {}", libduscape::format::items(count))
-            }
-            _ => String::new(),
-        };
         let path = libduscape::format::shown_path(&one.full_path());
         (
             format!("“{}”", last_name(one)),
-            format!("{size}{contents}\n{path}"),
+            format!("{summary}\n{path}"),
         )
     } else {
         let names: Vec<String> = files.iter().take(NAMED).map(last_name).collect();
@@ -85,7 +108,7 @@ pub fn confirmation(files: &[FileToDelete], permanently: bool) -> Question {
         };
         (
             format!("{} items", DisplayCount(files.len() as u64)),
-            format!("{size} in all: {}{more}", names.join(", ")),
+            format!("{summary}\n{}{more}", names.join(", ")),
         )
     };
     if permanently {
@@ -435,6 +458,8 @@ mod tests {
 
     fn file(name: &str, descendants: Option<u64>) -> FileToDelete {
         FileToDelete {
+            scanned_inode: 0,
+            scanned_device: 0,
             inside_archive: false,
             identity: None,
             path_in_filesystem: "/data".into(),
@@ -456,7 +481,7 @@ mod tests {
         assert_eq!(one.title, "Move “cache” to the Trash?");
         assert_eq!(one.verb, "Move to Trash");
         assert!(
-            one.detail.starts_with("1.0K, a folder of 3 items\n"),
+            one.detail.contains("Scan estimate: 1.0K, 3 items\n"),
             "{}",
             one.detail
         );
@@ -468,8 +493,38 @@ mod tests {
         assert_eq!(many.verb, "Delete");
         assert_eq!(
             many.detail,
-            "7.0K in all: f0, f1, f2, f3, f4 and 2 more\n\nThis can’t be undone."
+            "Scan estimate: 7.0K\nf0, f1, f2, f3, f4 and 2 more\n\nThis can’t be undone."
         );
+    }
+
+    #[test]
+    fn every_recursive_question_warns_about_unscanned_contents() {
+        let mut folder = file("photos", Some(0));
+        for count in [Some(0), None] {
+            folder.num_descendants = count;
+            for files in [
+                vec![folder.clone()],
+                vec![file("notes", None), folder.clone()],
+            ] {
+                for question in [
+                    confirmation(&files, false).detail,
+                    confirmation(&files, true).detail,
+                    crate::state::Viewer::delete_prompt(&files),
+                ] {
+                    assert!(question.contains("even unscanned items"), "{question}");
+                    assert_eq!(question.contains("unknown"), count.is_none(), "{question}");
+                    assert_eq!(
+                        question.contains("Scan estimate"),
+                        count.is_some(),
+                        "{question}"
+                    );
+                    assert_eq!(
+                        question.contains("0 items"),
+                        count.is_some() && files.len() == 1
+                    );
+                }
+            }
+        }
     }
 
     #[test]

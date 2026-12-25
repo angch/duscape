@@ -7,10 +7,11 @@
 //! and drawn — kitty graphics, sixels or half blocks in a terminal, a bitmap in a window — is the
 //! viewer's business, which it hands the reader as a closure.
 
+use ::std::ffi::OsString;
 use ::std::fmt::Write as _;
 use ::std::fs::File;
 use ::std::io::{self, Read, Seek, SeekFrom};
-use ::std::path::Path;
+use ::std::path::{Path, PathBuf};
 use ::std::sync::mpsc::RecvTimeoutError;
 use ::std::time::Duration;
 
@@ -46,7 +47,7 @@ const TAB_WIDTH: usize = 4;
 /// macOS's flag for a file whose contents are in iCloud, not on disk (`<sys/stat.h>`'s
 /// `SF_DATALESS`). Reading one starts a download, so it is described instead.
 #[cfg(target_os = "macos")]
-const SF_DATALESS: u32 = 0x4000_0000;
+pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -102,29 +103,121 @@ pub enum Contents {
     Picture { kind: Kind, size: u64 },
 }
 
+/// Carry the tree's archive boundary through the whole request, including
+/// deferred image decoding. A directory replacing a ZIP must never turn a
+/// member into a request for an ordinary file at the same path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    path: PathBuf,
+    archive: Option<Archive>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Archive {
+    backing: PathBuf,
+    inner: Vec<OsString>,
+    stamp: Option<crate::archive::Stamp>,
+}
+
+impl Archive {
+    fn open(&self) -> Result<File, String> {
+        let file = crate::os::open_archive(&self.backing).map_err(|e| e.to_string())?;
+        if let Some(stamp) = self.stamp
+            && crate::archive::Stamp::of(&file).map_err(|e| e.to_string())? != stamp
+        {
+            return Err("Archive changed. Rescan to update it.".into());
+        }
+        Ok(file)
+    }
+}
+
+impl From<PathBuf> for Target {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            archive: None,
+        }
+    }
+}
+
+impl Target {
+    #[must_use]
+    pub fn in_tree(tree: &crate::model::FileTree, relative: &[OsString]) -> Self {
+        let names = [tree.current_folder_names.as_slice(), relative].concat();
+        let mut path = tree.path_in_filesystem.clone();
+        path.extend(&names);
+        let archive = tree.archive_depth(&names).map(|depth| {
+            let (outer, inner) = names.split_at(depth + 1);
+            let mut backing = tree.path_in_filesystem.clone();
+            backing.extend(outer);
+            Archive {
+                backing,
+                inner: inner.to_vec(),
+                stamp: tree.archive_stamp(outer),
+            }
+        });
+        Self { path, archive }
+    }
+
+    /// Only path-based callers with no tree may infer a boundary from disk.
+    fn discover(path: &Path) -> Self {
+        let archive = crate::archive::member_of(path).map(|(backing, inner)| Archive {
+            backing,
+            inner,
+            stamp: None,
+        });
+        Self {
+            path: path.to_path_buf(),
+            archive,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file an external application can act on, if still present as expected.
+    #[must_use]
+    pub fn on_disk(&self) -> Option<&Path> {
+        let Some(archive) = &self.archive else {
+            return Some(self.path());
+        };
+        archive.open().ok()?;
+        Some(&archive.backing)
+    }
+}
+
 /// Read enough of `path` to say what it is. Only regular files are read, and on macOS not one
 /// whose contents are only in iCloud.
 #[must_use]
 pub fn read(path: &Path) -> Contents {
-    match head_of(path) {
-        Err(reason) => Contents::Info(reason),
-        Ok((head, size, in_archive)) => match sniff(&head) {
-            Kind::Empty => Contents::Info("empty file".to_string()),
-            Kind::Binary => Contents::Binary {
-                // An archive's entry has no blocks of its own to say where they are: what it is
-                // in, and how, instead.
-                info: match in_archive {
-                    Some(note) => vec![
-                        format!("binary file · {}", crate::format::DisplaySize(size as f64)),
-                        note,
-                    ],
-                    None => describe_binary(path, size),
+    Target::discover(path).read()
+}
+
+impl Target {
+    #[must_use]
+    pub fn read(&self) -> Contents {
+        match head_of(self) {
+            Err(reason) => Contents::Info(reason),
+            Ok((head, size, in_archive)) => match sniff(&head) {
+                Kind::Empty => Contents::Info("empty file".to_string()),
+                Kind::Binary => Contents::Binary {
+                    // An archive's entry has no blocks of its own to say where they are: what it is
+                    // in, and how, instead.
+                    info: match in_archive {
+                        Some(note) => vec![
+                            format!("binary file · {}", crate::format::DisplaySize(size as f64)),
+                            note,
+                        ],
+                        None => describe_binary(self.path(), size),
+                    },
+                    dump: hex_dump(&head, HEX_LINES),
                 },
-                dump: hex_dump(&head, HEX_LINES),
+                Kind::Text => Contents::Text(text_lines(&head, MAX_LINES)),
+                kind @ Kind::Picture(_) => Contents::Picture { kind, size },
             },
-            Kind::Text => Contents::Text(text_lines(&head, MAX_LINES)),
-            kind @ Kind::Picture(_) => Contents::Picture { kind, size },
-        },
+        }
     }
 }
 
@@ -290,31 +383,31 @@ pub fn text_lines(head: &[u8], max_lines: usize) -> Vec<String> {
 /// Read the start of `path`, if it is a file whose contents can be read without side effects,
 /// and its length.
 pub fn read_head(path: &Path) -> Result<(Vec<u8>, u64), String> {
-    head_of(path).map(|(head, size, _)| (head, size))
+    head_of(&Target::discover(path)).map(|(head, size, _)| (head, size))
 }
 
 /// [`read_head`], and for an entry of an archive (a path inside one, [`crate::archive`]) its
 /// start unpacked in memory, its unpacked length, and a line saying what it is in and how.
-fn head_of(path: &Path) -> Result<(Vec<u8>, u64, Option<String>), String> {
-    let metadata = match ::std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            let Some((archive, inner)) = crate::archive::member_of(path) else {
-                return Err(error.to_string());
-            };
-            let (head, member) = crate::archive::read_member(&archive, &inner, HEAD_BYTES)
+fn head_of(target: &Target) -> Result<(Vec<u8>, u64, Option<String>), String> {
+    if let Some(archive) = &target.archive {
+        let (head, member) =
+            crate::archive::read_member_capped(archive.open()?, &archive.inner, HEAD_BYTES, None)
                 .map_err(|error| {
-                    format!("in {}: {error}", crate::archive::display_name(&archive))
-                })?;
-            let note = format!(
-                "in {}, {} to {}",
-                crate::archive::display_name(&archive),
-                member.how(),
-                crate::format::DisplaySize(member.compressed as f64)
-            );
-            return Ok((head, member.uncompressed, Some(note)));
-        }
-    };
+                format!(
+                    "in {}: {error}",
+                    crate::archive::display_name(&archive.backing)
+                )
+            })?;
+        let note = format!(
+            "in {}, {} to {}",
+            crate::archive::display_name(&archive.backing),
+            member.how(),
+            crate::format::DisplaySize(member.compressed as f64)
+        );
+        return Ok((head, member.uncompressed, Some(note)));
+    }
+    let path = target.path();
+    let metadata = ::std::fs::metadata(path).map_err(|error| error.to_string())?;
     // A FIFO or a device would block, or never end; only regular files are read.
     if !metadata.is_file() {
         return Err("not a regular file".to_string());
@@ -376,13 +469,13 @@ impl Seek for PictureFile {
 /// The file, or an archive entry unpacked in memory. A header-only read can inspect the
 /// beginning of a large file. Full decoding requires the file to fit the input limit.
 fn picture_reader(
-    path: &Path,
+    target: &Target,
     header_only: bool,
 ) -> Result<image::ImageReader<Box<dyn Source>>, String> {
-    let source: Box<dyn Source> = match picture_member(path, MAX_MEMBER_PICTURE) {
+    let source: Box<dyn Source> = match picture_member(target, MAX_MEMBER_PICTURE) {
         Some(bytes) => Box::new(::std::io::Cursor::new(bytes?)),
         None => {
-            let file = crate::os::open_regular(path).map_err(|error| error.to_string())?;
+            let file = crate::os::open_regular(target.path()).map_err(|error| error.to_string())?;
             let size = file.metadata().map_err(|error| error.to_string())?.len();
             if !header_only && size > MAX_IMAGE_BYTES {
                 return Err("too large to preview".to_string());
@@ -401,23 +494,34 @@ fn picture_reader(
 
 /// For a path inside an archive, the entry unpacked whole, up to [`MAX_MEMBER_PICTURE`];
 /// `None` for a path on disk.
-fn picture_member(path: &Path, limit: u64) -> Option<Result<Vec<u8>, String>> {
-    let (archive, inner) = crate::archive::member_of(path)?;
-    Some(
-        crate::archive::read_member_whole(&archive, &inner, limit)
-            .map(|(bytes, _)| bytes)
-            .map_err(|error| error.to_string()),
-    )
+fn picture_member(target: &Target, limit: u64) -> Option<Result<Vec<u8>, String>> {
+    let archive = target.archive.as_ref()?;
+    Some(archive.open().and_then(|file| {
+        crate::archive::read_member_capped(
+            file,
+            &archive.inner,
+            limit.saturating_add(1),
+            Some(limit),
+        )
+        .map(|(bytes, _)| bytes)
+        .map_err(|error| error.to_string())
+    }))
 }
 
 /// The bytes of the picture at `path`, at most `limit` of them: the file, or an archive's entry
 /// unpacked. For a viewer that decodes the picture itself (macOS, Linux). The error says why.
 pub fn picture_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = picture_member(path, limit.min(MAX_MEMBER_PICTURE)) {
-        return bytes;
+    Target::discover(path).picture_bytes(limit)
+}
+
+impl Target {
+    pub fn picture_bytes(&self, limit: u64) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = picture_member(self, limit.min(MAX_MEMBER_PICTURE)) {
+            return bytes;
+        }
+        let file = crate::os::open_regular(self.path()).map_err(|error| error.to_string())?;
+        read_picture_bytes(file, limit)
     }
-    let file = crate::os::open_regular(path).map_err(|error| error.to_string())?;
-    read_picture_bytes(file, limit)
 }
 
 fn read_picture_bytes(file: File, limit: u64) -> Result<Vec<u8>, String> {
@@ -437,11 +541,18 @@ fn read_picture_bytes(file: File, limit: u64) -> Result<Vec<u8>, String> {
 /// Describe a picture without decoding it, from its header: `PNG image · 1920×1080`.
 #[must_use]
 pub fn describe_picture(path: &Path, kind: Kind) -> String {
-    match picture_reader(path, true)
-        .and_then(|reader| reader.into_dimensions().map_err(|error| error.to_string()))
-    {
-        Ok((width, height)) => format!("{} image · {width}×{height}", kind.format_name()),
-        Err(error) => format!("{} image, unreadable: {error}", kind.format_name()),
+    Target::discover(path).describe_picture(kind)
+}
+
+impl Target {
+    #[must_use]
+    pub fn describe_picture(&self, kind: Kind) -> String {
+        match picture_reader(self, true)
+            .and_then(|reader| reader.into_dimensions().map_err(|error| error.to_string()))
+        {
+            Ok((width, height)) => format!("{} image · {width}×{height}", kind.format_name()),
+            Err(error) => format!("{} image, unreadable: {error}", kind.format_name()),
+        }
     }
 }
 
@@ -454,23 +565,29 @@ pub struct Picture {
 /// Decode the picture at `path`, within limits that keep a hostile or enormous file from taking
 /// the machine's memory: 40,000 pixels a side, 1 GiB decoded. The error says why, ready to show.
 pub fn decode_picture(path: &Path, kind: Kind) -> Result<Picture, String> {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(40_000);
-    limits.max_image_height = Some(40_000);
-    limits.max_alloc = Some(1024 * 1024 * 1024);
-    let image = picture_reader(path, false)
-        .and_then(|mut reader| {
-            reader.limits(limits);
-            reader.decode().map_err(|error| error.to_string())
-        })
-        .map_err(|error| format!("{} image, unreadable: {error}", kind.format_name()))?;
-    let description = format!(
-        "{} {}×{}",
-        kind.format_name(),
-        image.width(),
-        image.height()
-    );
-    Ok(Picture { image, description })
+    Target::discover(path).decode_picture(kind)
+}
+
+impl Target {
+    pub fn decode_picture(&self, kind: Kind) -> Result<Picture, String> {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(40_000);
+        limits.max_image_height = Some(40_000);
+        limits.max_alloc = Some(1024 * 1024 * 1024);
+        let image = picture_reader(self, false)
+            .and_then(|mut reader| {
+                reader.limits(limits);
+                reader.decode().map_err(|error| error.to_string())
+            })
+            .map_err(|error| format!("{} image, unreadable: {error}", kind.format_name()))?;
+        let description = format!(
+            "{} {}×{}",
+            kind.format_name(),
+            image.width(),
+            image.height()
+        );
+        Ok(Picture { image, description })
+    }
 }
 
 /// `image` scaled down, keeping its shape, to fit within `width` by `height` pixels — or as it
@@ -490,7 +607,7 @@ pub fn fit(image: image::DynamicImage, width: u32, height: u32) -> image::Dynami
 /// for, and whatever else the viewer needs to prepare a picture of it (the area it goes in, say).
 pub trait Wanted: Send + 'static {
     fn generation(&self) -> u64;
-    fn path(&self) -> &Path;
+    fn target(&self) -> &Target;
 }
 
 /// What the reader answers: a line saying what the file is, its first lines, a binary file's
@@ -571,7 +688,7 @@ fn run<R: Wanted, P>(
         while let Ok(newer) = incoming.try_recv() {
             request = newer;
         }
-        let ready = match read(request.path()) {
+        let ready = match request.target().read() {
             Contents::Info(info) => Ready::Info(info),
             Contents::Text(lines) => Ready::Text(lines),
             Contents::Binary { info, dump } => Ready::Binary { info, dump },
@@ -886,13 +1003,13 @@ mod shuttle_tests {
 
     use super::{Ready, Wanted, run};
 
-    struct Asked(u64, PathBuf);
+    struct Asked(u64, super::Target);
 
     impl Wanted for Asked {
         fn generation(&self) -> u64 {
             self.0
         }
-        fn path(&self) -> &Path {
+        fn target(&self) -> &super::Target {
             &self.1
         }
     }
@@ -922,7 +1039,7 @@ mod shuttle_tests {
             } else {
                 PathBuf::from("/nonexistent/for-the-reader")
             };
-            requests.send(Asked(generation, path)).unwrap();
+            requests.send(Asked(generation, path.into())).unwrap();
         }
         let mut before = 0;
         while before != LAST {

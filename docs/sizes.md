@@ -25,6 +25,20 @@ Two things follow that are worth knowing:
 
 `scan-performance.md` covers the details and the reasoning.
 
+## Shared extents and apparent length
+
+Hard links use the filesystem identifier and inode together. In particular, two btrfs
+subvolumes can reuse an inode number even when they share a physical address space.
+On XFS and btrfs the walker probes small, multiply linked candidates before charging
+their inode. It can then recognize a reflink of a hard-linked original in the second
+pass. The serial scan and `--issues` also finish this pass before reporting totals.
+
+For identical shared extents, each folder counts the allocation once and each distinct
+logical length once. For example, an 8 KiB file and a copy extended to 128 MiB with a
+trailing hole occupy 8 KiB together. Their apparent total is 128 MiB plus 8 KiB.
+A third copy of either length changes neither total. These rules apply when the
+filesystem reports the shared extents.
+
 ## Clones on macOS
 
 An APFS clone — what `cp -c`, the Finder's Duplicate, pnpm's store and uv's cache make — is a

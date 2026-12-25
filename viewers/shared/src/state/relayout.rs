@@ -202,6 +202,7 @@ impl Viewer {
         self.rebuild_nested(started);
         self.sync_board();
         self.scroll_to_selected();
+        self.refresh_hover();
         self.want_visible_archives();
     }
 
@@ -330,6 +331,7 @@ impl Viewer {
         self.clamp_list_top();
         self.following = false;
         self.tween_to(from);
+        self.refresh_hover();
         self.want_visible_archives();
     }
 
@@ -408,7 +410,7 @@ impl Viewer {
             self.lay_nesting(pixels, None, started);
             self.second_pass_owed = false;
         }
-        // The tiles moved: what was under the pointer is not known until it moves again.
+        // Indices are stale until refresh_hover repeats hit testing.
         self.hover_nested = None;
     }
 
@@ -434,11 +436,9 @@ impl Viewer {
     pub fn finish_second_pass(&mut self) {
         if std::mem::take(&mut self.second_pass_owed) {
             self.end_tween();
-            // The tile under the pointer is kept by its index, and the deeper tiles take places
-            // among the ones there were: it is found again by its path.
-            let hovered = self.hover_nested.map(|index| self.nested_path(index));
             self.lay_nesting(true, None, Instant::now());
-            self.hover_nested = hovered.and_then(|path| self.nested_index(&path));
+            self.hover_nested = None;
+            self.refresh_hover();
             // Deeper tiles, maybe archives big enough to show what is in them.
             self.want_visible_archives();
         }

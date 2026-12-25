@@ -8,6 +8,7 @@ use libduscape::format::{DisplayCount, DisplaySize, printable, shown_path, trunc
 use libduscape::tiles::FileType;
 
 use super::{ModalBox, first_that_fits};
+use crate::config::Keybinds;
 
 fn file_name(file_to_delete: &FileToDelete) -> String {
     printable(
@@ -71,10 +72,13 @@ fn question_line(files: &[FileToDelete], max_len: u16) -> String {
                 first_that_fits(&["Delete this file?", "Delete?"], max_len).to_string()
             }
             FileType::Folder => {
-                let children = DisplayCount(file.num_descendants.unwrap_or_default());
+                let count = match file.num_descendants {
+                    Some(n) => format!("{} scanned", DisplayCount(n)),
+                    None => "item count unknown".to_string(),
+                };
                 first_that_fits(
                     &[
-                        format!("Delete folder with {children} children?"),
+                        format!("Delete folder ({count})?"),
                         "Delete folder?".to_string(),
                         "Delete?".to_string(),
                     ],
@@ -86,7 +90,15 @@ fn question_line(files: &[FileToDelete], max_len: u16) -> String {
         files => {
             let count = DisplayCount(files.len() as u64);
             // Sizes are not additive where hard links are involved; this is what each held.
-            let size = DisplaySize(files.iter().map(|file| file.size).sum::<u128>() as f64);
+            let size = if files
+                .iter()
+                .any(|file| file.file_type == FileType::Folder && file.num_descendants.is_none())
+            {
+                "size unknown".to_string()
+            } else {
+                let total = files.iter().map(|file| file.size).sum::<u128>();
+                format!("{} scanned", DisplaySize(total as f64))
+            };
             first_that_fits(
                 &[
                     format!("Delete these {count} items ({size})?"),
@@ -100,26 +112,28 @@ fn question_line(files: &[FileToDelete], max_len: u16) -> String {
     }
 }
 
-pub struct PreparingBox;
+pub struct PreparingBox<'a>(pub &'a Keybinds);
 
-impl Widget for PreparingBox {
+impl Widget for PreparingBox<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let modal = ModalBox::draw(area, buf, Color::Yellow);
         modal.line(buf, -1, "Checking selection…");
-        modal.line(buf, 1, "(Esc to cancel)");
+        modal.line(buf, 1, &format!("[{}] Cancel", self.0.cancel));
     }
 }
 
 pub struct MessageBox<'a> {
     files: &'a [FileToDelete],
     deletion_in_progress: bool,
+    keys: &'a Keybinds,
 }
 
 impl<'a> MessageBox<'a> {
-    pub fn new(files: &'a [FileToDelete], deletion_in_progress: bool) -> Self {
+    pub fn new(files: &'a [FileToDelete], deletion_in_progress: bool, keys: &'a Keybinds) -> Self {
         Self {
             files,
             deletion_in_progress,
+            keys,
         }
     }
 }
@@ -133,8 +147,17 @@ impl Widget for MessageBox<'_> {
             modal.line(buf, 1, &names);
         } else {
             modal.line(buf, -3, &question_line(self.files, modal.room()));
-            modal.line(buf, 0, &names);
-            modal.line(buf, 3, "(y/n)");
+            if self
+                .files
+                .iter()
+                .any(|file| file.file_type == FileType::Folder)
+            {
+                modal.line(buf, -1, &names);
+                modal.line(buf, 1, "Deletes all contents, even unscanned items");
+            } else {
+                modal.line(buf, 0, &names);
+            }
+            modal.answers(buf, self.keys, "Delete");
         }
     }
 }
@@ -149,10 +172,14 @@ mod tests {
     use libduscape::FileToDelete;
     use libduscape::tiles::FileType;
 
-    use super::{MessageBox, names_line, question_line};
+    use super::{MessageBox, PreparingBox, names_line, question_line};
+    use crate::config::{KeybindConfig, Keybinds};
+    use crate::ui::modals::ConfirmBox;
 
     fn file(name: &str, size: u128) -> FileToDelete {
         FileToDelete {
+            scanned_inode: 0,
+            scanned_device: 0,
             inside_archive: false,
             identity: None,
             path_in_filesystem: PathBuf::from("/data"),
@@ -180,7 +207,10 @@ mod tests {
     #[test]
     fn several_entries_are_counted_and_named_as_far_as_they_fit() {
         let files = [file("alpha", 1024), file("beta", 1024), file("gamma", 2048)];
-        assert_eq!(question_line(&files, 60), "Delete these 3 items (4.0K)?");
+        assert_eq!(
+            question_line(&files, 60),
+            "Delete these 3 items (4.0K scanned)?"
+        );
         assert_eq!(question_line(&files, 16), "Delete 3 items?");
         assert_eq!(names_line(&files, 60), "alpha, beta, gamma");
         assert_eq!(names_line(&files, 18), "alpha, beta, gamma", "exactly fits");
@@ -193,18 +223,104 @@ mod tests {
         assert_eq!(names_line(&files, 20), "x, x and 39,998 more");
     }
 
+    fn screen(widget: impl Widget) -> String {
+        // The smallest screen on which the app offers to delete.
+        let area = Rect::new(0, 0, 50, 15);
+        let mut buf = Buffer::empty(area);
+        widget.render(area, &mut buf);
+        (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect()
+    }
+
     #[test]
     fn the_prompt_renders_for_several_entries() {
         let files = [file("alpha", 1024), file("beta", 1024)];
-        let area = Rect::new(0, 0, 100, 24);
-        let mut buf = Buffer::empty(area);
-        MessageBox::new(&files, false).render(area, &mut buf);
-        let text: String = (0..area.height)
-            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
-            .map(|(x, y)| buf[(x, y)].symbol().to_string())
-            .collect();
-        assert!(text.contains("Delete these 2 items (2.0K)?"), "{text}");
+        let text = screen(MessageBox::new(&files, false, &Keybinds::default()));
+        assert!(
+            text.contains("Delete these 2 items (2.0K scanned)?"),
+            "{text}"
+        );
         assert!(text.contains("alpha, beta"), "{text}");
-        assert!(text.contains("(y/n)"), "{text}");
+        assert!(text.contains("[y] Delete   [n] Cancel"), "{text}");
+    }
+
+    #[test]
+    fn recursive_deletion_warns_about_unscanned_contents_even_in_batches() {
+        let mut folder = file("folder", 0);
+        folder.file_type = FileType::Folder;
+        let keys = Keybinds::default();
+        for (descendants, expected) in [
+            (None, "item count unknown"),
+            (Some(0), "0 scanned"),
+            (Some(3), "3 scanned"),
+        ] {
+            folder.num_descendants = descendants;
+            let files = [folder.clone(), file("beta", 1024)];
+            let text = screen(MessageBox::new(&files[..1], false, &keys));
+            assert!(
+                text.contains(&format!("Delete folder ({expected})?")),
+                "{text}"
+            );
+            let batch = screen(MessageBox::new(&files, false, &keys));
+            if descendants.is_none() {
+                assert!(batch.contains("size unknown"), "{batch}");
+            }
+            for rendered in [text, batch] {
+                assert!(
+                    rendered.contains("Deletes all contents, even unscanned items"),
+                    "{rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prompts_label_the_configured_actions_and_respect_cancel_precedence() {
+        let files = [file("alpha", 1)];
+        for (confirm, cancel, yes, no) in [
+            ("n", "y", "n", "y"),
+            ("enter", "backspace", "ENTER", "BACKSPACE"),
+            ("shift+x", "ctrl+b", "shift+x", "ctrl+b"),
+        ] {
+            let keys = KeybindConfig {
+                confirm: Some(confirm.into()),
+                cancel: Some(cancel.into()),
+                parent: Some("backspace".into()),
+                ..Default::default()
+            }
+            .resolve()
+            .unwrap();
+            let preparation = screen(PreparingBox(&keys));
+            assert!(preparation.contains(&format!("[{no}] Cancel")));
+            assert!(!preparation.contains("Esc"));
+            for (rendered, action) in [
+                (screen(MessageBox::new(&files, false, &keys)), "Delete"),
+                (screen(ConfirmBox(&keys)), "Quit"),
+            ] {
+                assert!(
+                    rendered.contains(&format!("[{yes}] {action}   [{no}] Cancel")),
+                    "{rendered}"
+                );
+            }
+        }
+        for conflict in ["n", "esc", "q", "ctrl+c"] {
+            let keys = KeybindConfig {
+                confirm: Some(conflict.into()),
+                ..Default::default()
+            }
+            .resolve()
+            .unwrap();
+            for rendered in [
+                screen(MessageBox::new(&files, false, &keys)),
+                screen(ConfirmBox(&keys)),
+            ] {
+                assert!(
+                    rendered.contains("Confirm key conflicts   [n] Cancel"),
+                    "{rendered}"
+                );
+            }
+        }
     }
 }

@@ -66,7 +66,7 @@ impl Rescanner {
         done: impl Fn(u64, Outcome) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            options,
+            options: options.at_root(),
             running,
             done: Arc::new(done),
         }
@@ -91,6 +91,27 @@ impl Rescanner {
         cancel: Arc<AtomicBool>,
         job: Job,
     ) {
+        if path
+            .strip_prefix(&root)
+            .map(|relative| relative.components().count())
+            != Ok(depth)
+        {
+            (self.done)(id, Outcome::Recount);
+            return;
+        }
+        self.spawn_checked(id, root, path, vec![0; depth], cancel, job);
+    }
+
+    fn spawn_checked(
+        &self,
+        id: u64,
+        root: PathBuf,
+        path: PathBuf,
+        expected: Vec<u64>,
+        cancel: Arc<AtomicBool>,
+        job: Job,
+    ) {
+        let depth = expected.len();
         let refine_here = job == Job::Folder;
         let catch_up = job == Job::CatchUp;
         let mut options = self.options;
@@ -105,10 +126,6 @@ impl Rescanner {
         let _ = thread::Builder::new()
             .name(format!("rescan_{id}"))
             .spawn(move || {
-                if let Some(result) = unavailable(&path, depth) {
-                    done(id, result);
-                    return;
-                }
                 // Depth counts from the scan root: a folder the scan reads to depth `max` below
                 // there is read to `max - depth` below itself, and one at `max` not at all.
                 if let Some(max) = options.max_depth {
@@ -118,8 +135,8 @@ impl Rescanner {
                     }
                     options.max_depth = Some(max - depth);
                 }
-                if depth > 0 && !crate::walk_would_enter(&root, &path, options) {
-                    done(id, Outcome::NotWalked);
+                if let Some(result) = check_path(&root, &path, &expected, options) {
+                    done(id, result);
                     return;
                 }
                 let start = Instant::now();
@@ -151,10 +168,68 @@ impl Rescanner {
                             return;
                         }
                     }
+                    // A rename while the worker walked can also invalidate the graft.
+                    if depth > 0 && check_path(&root, &path, &expected, options).is_some() {
+                        done(id, Outcome::Recount);
+                        return;
+                    }
                     done(id, Outcome::Scanned(Box::new(tree), start.elapsed(), small));
                 }
             });
     }
+}
+
+/// Treat the path as a chain of entries in the original walk. Canonicalizing a
+/// nested path on its own could follow a replacement link through an ancestor.
+fn check_path(root: &Path, path: &Path, expected: &[u64], options: ScanOptions) -> Option<Outcome> {
+    if expected.is_empty() {
+        return unavailable(root, 0);
+    }
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Some(Outcome::Recount);
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Some(Outcome::Recount);
+    };
+    #[cfg(target_os = "macos")]
+    if crate::macos::needs_mount_recount(root, path) {
+        return Some(Outcome::Recount);
+    }
+    let mut current = root.to_path_buf();
+    for (part, &inode) in relative.components().zip(expected) {
+        let std::path::Component::Normal(name) = part else {
+            return Some(Outcome::Recount);
+        };
+        current.push(name);
+        let Ok(meta) = current.symlink_metadata() else {
+            return if current == path {
+                unavailable(path, expected.len())
+            } else {
+                Some(Outcome::Recount)
+            };
+        };
+        if !meta.is_dir() || !same_directory(&meta, inode) {
+            return Some(Outcome::Recount);
+        }
+        if !crate::walk_would_enter(root, &current, options) {
+            return Some(Outcome::NotWalked);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn same_directory(meta: &std::fs::Metadata, inode: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    inode == 0 || meta.ino() == inode
+}
+
+#[cfg(windows)]
+fn same_directory(meta: &std::fs::Metadata, _: u64) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // A junction can look like a directory even to symlink_metadata.
+    const REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & REPARSE_POINT == 0
 }
 
 /// A local graft cannot turn a directory into a file or attribute an inaccessible
@@ -416,11 +491,14 @@ impl Rescans {
             .fold(tree.path_in_filesystem.clone(), |path, name| {
                 path.join(name)
             });
-        rescanner.spawn(
+        let expected = (1..=relative.len())
+            .map(|end| tree.scanned_inode(&relative[..end]).unwrap_or_default())
+            .collect();
+        rescanner.spawn_checked(
             id,
             tree.path_in_filesystem.clone(),
             path,
-            relative.len(),
+            expected,
             cancel,
             if relative.is_empty() {
                 Job::Whole
@@ -1155,6 +1233,10 @@ mod landing_tests {
     }
 
     fn fixture(name: &str) -> Fixture {
+        fixture_with_options(name, ScanOptions::default())
+    }
+
+    fn fixture_with_options(name: &str, options: ScanOptions) -> Fixture {
         let root = ::std::env::temp_dir().join(format!("duscape-{name}-{}", ::std::process::id()));
         let _ = ::std::fs::remove_dir_all(&root);
         ::std::fs::create_dir_all(root.join("folder")).expect("a fixture");
@@ -1165,7 +1247,7 @@ mod landing_tests {
         let (sender, landed) = channel();
         let sender = ::std::sync::Mutex::new(sender);
         let rescanner = Rescanner::new(
-            ScanOptions::default(),
+            options,
             Arc::new(AtomicBool::new(true)),
             move |id, outcome| {
                 let _ = sender.lock().expect("the sender").send((id, outcome));
@@ -1260,6 +1342,108 @@ mod landing_tests {
             assert_eq!(tree.issues.total(), fresh.issues.total());
             passes
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_small_clone_and_hard_links_survive_folder_and_whole_rescans() {
+        use std::fs;
+        use std::os::fd::AsRawFd;
+        let Some(base) = std::env::var_os("DUSCAPE_TEST_REFLINK_DIR") else {
+            return;
+        };
+        let root = PathBuf::from(base).join(format!("duscape-mixed-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for dir in ["a", "b"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let original = root.join("a/source");
+        fs::write(&original, [23u8; 8192]).unwrap();
+        let source = fs::File::open(&original).unwrap();
+        source.sync_all().unwrap();
+        let copy = fs::File::create(root.join("b/copy")).unwrap();
+        // SAFETY: FICLONE receives two live descriptors.
+        assert_eq!(
+            unsafe {
+                libc::ioctl(
+                    copy.as_raw_fd(),
+                    0x4004_9409 as libc::Ioctl,
+                    source.as_raw_fd(),
+                )
+            },
+            0
+        );
+        let options = ScanOptions::default();
+        let (mut tree, _) = crate::scan_into_tree(&root, options);
+        let expected = tree.total_sizes();
+        assert_eq!(expected.apparent, 8192);
+        fs::hard_link(&original, root.join("a/local")).unwrap();
+        fs::hard_link(&original, root.join("b/remote")).unwrap();
+        assert_eq!(
+            crate::scan_into_tree(&root, options).0.total_sizes(),
+            expected
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Rescanner::new(
+            options,
+            Arc::new(AtomicBool::new(true)),
+            move |id, result| {
+                tx.send((id, result)).unwrap();
+            },
+        );
+        for path in [vec![OsString::from("a")], vec![]] {
+            let mut scans = Rescans::default();
+            assert!(scans.start(&worker, &tree, path));
+            let (id, result) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let finished = scans.finish(id, result, &mut tree).unwrap();
+            let (_, small) = finished.whole.expect("sharing requires a whole recount");
+            crate::refine::finish(&mut tree, small, options);
+            assert_eq!(tree.total_sizes(), expected);
+            assert_eq!(tree.get_total_descendants(), 6);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_ancestor_triggers_a_recount_before_grafting() {
+        use std::fs;
+        let fixture = fixture("rescan-moved-parent");
+        let current = fixture.root.join("current");
+        fs::create_dir_all(current.join("data")).unwrap();
+        fs::write(current.join("data/old"), [1; 4096]).unwrap();
+        fs::create_dir_all(fixture.root.join("v2/data")).unwrap();
+        fs::write(fixture.root.join("v2/data/new"), [2; 32768]).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&fixture.root, ScanOptions::default());
+        fs::remove_dir_all(&current).unwrap();
+        std::os::unix::fs::symlink("v2", &current).unwrap();
+        assert_eq!(fixture.rescan(&mut tree, &["current", "data"]), 2);
+        assert!(matches!(
+            tree.item_in_current_folder("current".as_ref()),
+            Some(libduscape::model::FileOrFolder::File(_))
+        ));
+        assert!(tree.scanned_inode(&["v2".into(), "data".into()]).is_some());
+    }
+
+    #[test]
+    fn depth_zero_lists_the_root_on_initial_and_whole_rescan() {
+        let options = ScanOptions {
+            max_depth: Some(0),
+            ..Default::default()
+        };
+        let fixture = fixture_with_options("rescan-depth-zero", options);
+        let file = fixture.root.join("top");
+        std::fs::write(&file, [1; 4096]).unwrap();
+        let (mut tree, _) = crate::scan_into_tree(&fixture.root, options);
+        assert_eq!(tree.get_total_descendants(), 2);
+        std::fs::write(&file, [2; 16384]).unwrap();
+        let mut scans = Rescans::default();
+        assert!(scans.start(&fixture.rescanner, &tree, vec![]));
+        let (id, outcome) = fixture.next();
+        assert!(scans.finish(id, outcome, &mut tree).unwrap().changed);
+        assert_eq!(tree.total_sizes().apparent, 16384);
+        assert_eq!(tree.get_total_descendants(), 2);
     }
 
     #[test]
@@ -1463,6 +1647,37 @@ mod landing_tests {
         rescans.finish(id, whole(read_before), &mut tree);
         assert!(has(&tree, "folder/kept") && !has(&tree, "folder/gone"));
         assert!(rescans.deleted.is_empty(), "nothing left to forget");
+    }
+
+    #[test]
+    fn a_failed_final_fill_batch_reports_the_error_and_can_be_retried() {
+        let fixture = fixture("fill-failed-last");
+        let mut tree = FileTree::new(Folder::new(&fixture.root), &fixture.root);
+        let path = fixture.root.join("folder");
+        let mut saved = DirEntries::new(Arc::from(path.as_path()));
+        saved.unlisted.add(&EntryMeta {
+            size: 8192,
+            ..Default::default()
+        });
+        tree.add_dir_entries(saved);
+        let mut rescans = Rescans::default();
+        let (id, _) = rescans.begin(Kind::Fill, vec![]);
+        let mut failed = DirEntries::new(Arc::from(path.as_path()));
+        failed.fail("list", None, "no access");
+        let finished = rescans
+            .finish(
+                id,
+                Outcome::Filled(vec![(path.clone(), failed)], None),
+                &mut tree,
+            )
+            .unwrap();
+        assert!(finished.changed && rescans.is_empty());
+        assert_eq!(tree.failed_to_read, 1);
+        assert_eq!(tree.issues.total(), 1);
+        assert_eq!(tree.get_total_size(), 8192);
+        assert_eq!(tree.unfilled_folders(), std::slice::from_ref(&path));
+        assert!(tree.fill(&path, &DirEntries::new(Arc::from(path.as_path()))));
+        assert_eq!(tree.get_total_size(), 0);
     }
 
     /// A fill can have listed a folder before a delete and held it in a batch until after.

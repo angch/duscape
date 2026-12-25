@@ -424,6 +424,8 @@ fn deleting_every_link_in_a_folder_does_not_underflow() {
     for name in ["one", "two"] {
         tree.delete_file(&libduscape::FileToDelete {
             inside_archive: false,
+            scanned_inode: 0,
+            scanned_device: 0,
             identity: None,
             path_in_filesystem: dir.clone(),
             path_to_file: vec![std::ffi::OsString::from(name)],
@@ -1620,6 +1622,8 @@ fn outside_scan_is_recorded_for_volume_roots_and_holds_across_deletes() {
     assert_eq!(tree.outside_scan(), Some(500));
     tree.delete_file(&libduscape::FileToDelete {
         inside_archive: false,
+        scanned_inode: 0,
+        scanned_device: 0,
         identity: None,
         path_in_filesystem: dir.clone(),
         path_to_file: vec![std::ffi::OsString::from("file")],
@@ -2273,4 +2277,54 @@ fn rescans_unread(rescans: &crate::rescan::Rescans, _dir: &std::path::Path) -> u
         .iter()
         .filter(|path| rescans.is_unread_archive(&PathBuf::from(path)))
         .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn deletion_distinguishes_empty_incomplete_and_replaced_folders() {
+    use libduscape::{FileToDelete, delete};
+    use std::fs;
+    let root = temp_scan_dir("delete_scan_scope");
+    for name in ["empty", "parent/child", "#snapshot"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    for name in ["parent/child", "#snapshot"] {
+        fs::write(root.join(name).join("item"), b"data").unwrap();
+    }
+    let target = |tree: &libduscape::FileTree, name: &str| {
+        FileToDelete::unconfirmed(tree, &[name.into()]).unwrap()
+    };
+    for depth in [1, 2] {
+        let (tree, _) = scan_into_tree(
+            &root,
+            ScanOptions {
+                max_depth: Some(depth),
+                ..Default::default()
+            },
+        );
+        assert_eq!(target(&tree, "parent").num_descendants, None);
+    }
+    let (tree, _, _, _) = super::parallel::build_tree(
+        &root,
+        ScanOptions::default(),
+        4,
+        1,
+        &Focus::default(),
+        |_| true,
+    )
+    .unwrap();
+    assert_eq!(target(&tree, "#snapshot").num_descendants, None);
+    assert_eq!(target(&tree, "parent").num_descendants, Some(2));
+    let mut empty = [target(&tree, "empty")];
+    assert_eq!(empty[0].num_descendants, Some(0));
+    assert_eq!(delete::prepare(&mut empty, || false), Ok(true));
+    let mut different_device = empty.clone();
+    different_device[0].scanned_device = different_device[0].scanned_device.wrapping_add(1);
+    assert!(delete::prepare(&mut different_device, || false).is_err());
+    fs::write(root.join("empty/new"), b"new").unwrap();
+    assert!(delete::prepare(&mut [target(&tree, "empty")], || false).is_err());
+    fs::rename(root.join("parent"), root.join("original")).unwrap();
+    fs::create_dir(root.join("parent")).unwrap();
+    assert!(delete::prepare(&mut [target(&tree, "parent")], || false).is_err());
+    fs::remove_dir_all(root).unwrap();
 }

@@ -231,6 +231,8 @@ pub struct Viewer {
     layout_generation: u64,
     /// The nested tile under the pointer.
     pub hover_nested: Option<usize>,
+    /// Last pointer position while a hover preview is active or pending.
+    pointer: Option<(f64, f64)>,
     /// The treemap entry under the pointer, as its path from the listed folder, and since when:
     /// after [`PEEK`] the details panel shows it.
     hover_target: Option<(Vec<OsString>, Instant)>,
@@ -268,7 +270,7 @@ pub struct Viewer {
     /// The file the preview was last asked for (and the pixels it may take, when the viewer says
     /// — see [`Viewer::wanted_preview_sized`]), and the request's number: an answer to an older
     /// one is dropped.
-    preview_for: Option<(PathBuf, Option<(u32, u32)>)>,
+    preview_for: Option<(libduscape::preview::Target, Option<(u32, u32)>)>,
     pub preview_generation: u64,
     pub preview: Preview,
 }
@@ -329,6 +331,7 @@ impl Viewer {
             dust_cost: None,
             layout_generation: 0,
             hover_nested: None,
+            pointer: None,
             hover_target: None,
             peek: None,
             peek_left: None,

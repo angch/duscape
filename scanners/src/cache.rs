@@ -55,8 +55,10 @@ const MAGIC: &[u8; 12] = b"DUSCAPE-SCAN";
 /// overcounts until each folder did; 4 when the key took in who scanned; 5 when the stamp
 /// started recording nested mount identities; 6 because an earlier replay could have saved
 /// inconsistent sizes for hard links or entered an excluded snapshot folder; 7 because
-/// version 6 could record stale totals after losing an alias or gaining a new clone.
-const VERSION: u32 = 7;
+/// version 6 could record stale totals after losing an alias or gaining a new clone;
+/// 8 adds the directory's inode space and mount exclusions, and discards scans that
+/// could have missed a child-only change or counted an excluded volume.
+const VERSION: u32 = 8;
 const MAX_HEADER: usize = 64 * 1024;
 /// A record's first byte: a directory, or the footer that ends the stream.
 const DIRECTORY: u8 = 0;
@@ -160,6 +162,22 @@ impl Stamp {
     }
 }
 
+/// A mount reached below the scan root, including through a macOS firmlink.
+/// The root itself is always entered, even when it is a mount point.
+pub(crate) fn nested_mount<'a>(
+    root: &Path,
+    real_root: Option<&Path>,
+    mount: &'a Path,
+) -> Option<&'a Path> {
+    if mount == root || real_root == Some(mount) {
+        return None;
+    }
+    mount
+        .strip_prefix(root)
+        .ok()
+        .or_else(|| mount.strip_prefix(real_root?).ok())
+}
+
 /// A saved scan's footer: what it was, and how much of it there is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -255,6 +273,12 @@ const APPARENT_DIFFERS: u8 = 2;
 const LINKED: u8 = 4;
 const SHARED: u8 = 8;
 
+// Flags for the directory itself, separate from the flags of each entry above.
+const HAS_DEVICE: u64 = 1;
+const OMITTED_IMAGE: u64 = 2;
+const OMITTED_SNAPSHOT: u64 = 4;
+const OMITTED_MOUNT: u64 = OMITTED_IMAGE | OMITTED_SNAPSHOT;
+
 /// Files smaller than this, with one name and no shared blocks, are not saved one by one: a
 /// folder's are summed as its [`Unlisted`] and put back by a fill pass. Folders, hard-linked
 /// files and shared-extent files are always kept, since the tree cannot be right without
@@ -267,12 +291,36 @@ fn kept(meta: &EntryMeta) -> bool {
 }
 
 /// Encode one directory: its parent's record index (plus one; zero for the root, whose name
-/// is then its whole path from the root, normally empty), its name, its failure count, the
-/// sum of what is not kept, and the entries kept.
+/// is then its whole path from the root, normally empty), its name, flags, any mount
+/// exclusion, failure count, sums, optional device and the entries kept.
 fn encode_directory(out: &mut Vec<u8>, parent: Option<u64>, name: &[u8], directory: &DirEntries) {
     let mut record = Vec::with_capacity(32 + directory.len() * 24);
     put_varint(&mut record, parent.map_or(0, |index| index + 1));
     put_bytes(&mut record, name);
+    // An empty mount with an exclusion note must stay empty through subsequent
+    // recordings. A NAS exclusion names a child instead of this directory.
+    let omitted = directory.issues.examples.iter().find(|issue| {
+        issue.path == *directory.path && matches!(issue.action, "image" | "left out")
+    });
+    let mut flags = if directory.inode_space.is_some() {
+        HAS_DEVICE
+    } else {
+        0
+    };
+    if let Some(issue) = omitted {
+        flags |= if issue.action == "image" {
+            OMITTED_IMAGE
+        } else {
+            OMITTED_SNAPSHOT
+        };
+    }
+    put_varint(&mut record, flags);
+    if let Some(issue) = omitted {
+        // Only the rare exclusion carries its full path. This lets Saved::parse
+        // filter the log before any relisting without building all the paths.
+        put_bytes(&mut record, issue.path.as_os_str().as_encoded_bytes());
+        put_bytes(&mut record, issue.error.as_bytes());
+    }
     put_varint(&mut record, directory.failed);
     let mut unlisted = directory.unlisted;
     let kept_count = directory
@@ -289,6 +337,9 @@ fn encode_directory(out: &mut Vec<u8>, parent: Option<u64>, name: &[u8], directo
     put_varint(&mut record, unlisted.apparent);
     put_varint(&mut record, unlisted.count);
     put_varint(&mut record, kept_count as u64);
+    if let Some(device) = directory.inode_space {
+        put_varint(&mut record, device);
+    }
     for (name, meta) in directory.iter().filter(|(_, meta)| kept(meta)) {
         put_bytes(&mut record, name.as_encoded_bytes());
         let mut flags = 0u8;
@@ -366,8 +417,28 @@ fn listing_counts(cursor: &mut Cursor<'_>) -> Option<(u64, Unlisted, usize)> {
 }
 
 fn decode_listing(path: Arc<Path>, mut cursor: Cursor<'_>) -> Option<DirEntries> {
+    let flags = cursor.varint()?;
+    let omitted = if flags & OMITTED_MOUNT != 0 {
+        if Path::new(os_str(cursor.bytes()?)) != &*path {
+            return None;
+        }
+        let action = if flags & OMITTED_IMAGE != 0 {
+            "image"
+        } else {
+            "left out"
+        };
+        Some((action, cursor.string()?))
+    } else {
+        None
+    };
     let (failed, unlisted, count) = listing_counts(&mut cursor)?;
     let mut directory = DirEntries::with_capacity(path, count.min(1 << 20), 0);
+    if flags & HAS_DEVICE != 0 {
+        directory.inode_space = Some(cursor.varint()?);
+    }
+    if let Some((action, why)) = omitted {
+        directory.note(action, None, why);
+    }
     directory.failed = failed;
     directory.unlisted = unlisted;
     for _ in 0..count {
@@ -915,6 +986,8 @@ pub struct Saved {
     /// End offsets of previously unreadable directories. Even with an empty log a
     /// newly readable folder can report a hard link in an earlier record.
     unread: VecDeque<usize>,
+    /// Mounts left empty by the original walk, relative to the scan root.
+    omitted: Vec<PathBuf>,
     pub header: Header,
 }
 
@@ -928,6 +1001,19 @@ pub enum Unusable {
 }
 
 impl Saved {
+    /// The change log can name descendants that a walk from this root never
+    /// reads. Filter them before deciding how much work a replay would take.
+    pub(crate) fn includes(&self, path: &Path) -> bool {
+        let key = &self.header.key;
+        key.max_depth
+            .is_none_or(|max| path.components().count() < max)
+            && (key.snapshots
+                || path
+                    .iter()
+                    .all(|name| libduscape::nas::left_out(name, false).is_none()))
+            && !self.omitted.iter().any(|mount| path.starts_with(mount))
+    }
+
     /// Read `dir/<key's file>`, checking it is a whole saved scan for `key`.
     pub fn open(dir: &Path, key: &Key) -> Result<Self, Unusable> {
         let path = dir.join(key.file_name());
@@ -953,6 +1039,7 @@ impl Saved {
         let mut hash = Fnv::new();
         let mut counted = 0u64;
         let mut unread = VecDeque::new();
+        let mut omitted = Vec::new();
         let footer = loop {
             let tag = *bytes.get(pos)?;
             let mut cursor = Cursor {
@@ -965,13 +1052,15 @@ impl Saved {
             match tag {
                 DIRECTORY => {
                     hash.update(&bytes[start..pos]);
-                    // The failure count follows the parent and name. A zero takes one byte.
                     let mut fields = Cursor {
                         bytes: record,
                         pos: 0,
                     };
                     fields.directory_name()?;
-                    if *record.get(fields.pos)? != 0 {
+                    if fields.varint()? & OMITTED_MOUNT != 0 {
+                        let mount = Path::new(os_str(fields.bytes()?));
+                        omitted.push(mount.strip_prefix(&saved_key.root).ok()?.to_path_buf());
+                    } else if *record.get(fields.pos)? != 0 {
                         let (_, unlisted, count) = listing_counts(&mut fields)?;
                         if count == 0 && unlisted.is_zero() {
                             unread.push_back(pos);
@@ -991,6 +1080,7 @@ impl Saved {
         Some(Self {
             bytes,
             unread,
+            omitted,
             header: Header {
                 key: saved_key,
                 stamp,
@@ -1158,7 +1248,7 @@ const WALK_ROOM: usize = 64 << 20;
 /// hides the new size, and a new link or clone can have a trimmed source for
 /// which the saved listing has no inode. In either case start over from disk.
 #[derive(Default, PartialEq)]
-struct Sharing(Vec<(u64, u64, u64)>);
+struct Sharing(Vec<(u64, u64, u64)>, Option<u64>);
 
 impl Sharing {
     fn of(listing: &DirEntries) -> Self {
@@ -1168,7 +1258,12 @@ impl Sharing {
             .map(|(_, meta)| (meta.inode, meta.links, meta.shared_extent))
             .collect();
         shared.sort_unstable();
-        Self(shared)
+        let device = if shared.is_empty() {
+            None
+        } else {
+            listing.inode_space
+        };
+        Self(shared, device)
     }
 }
 
@@ -1182,6 +1277,9 @@ pub struct CachedScan<'a> {
     /// a hash lookup per ancestor cost more than the catch-up's reads on a whole disk.
     skip: Vec<bool>,
     root: PathBuf,
+    /// Mounts relative to the original scan root. A new subtree walk can
+    /// change which volumes are counted, so walk from the root in that case.
+    mounts: Vec<PathBuf>,
     /// Fresh listings of the directories the log named, by relative path; taken as the saved
     /// stream reaches each.
     fresh: HashMap<PathBuf, DirEntries>,
@@ -1218,57 +1316,57 @@ impl<'a> CachedScan<'a> {
         note: String,
     ) -> Self {
         let mut fresh = HashMap::new();
-        let mut dropped = HashSet::new();
         let mut relisted = 0;
-        // The log can report changes inside a snapshot folder. Apply the same
-        // exclusion as the walk, starting below the scan root.
-        let snapshots = saved.header.key.snapshots;
-        let included = |path: &Path| {
-            snapshots
-                || path
-                    .iter()
-                    .all(|name| libduscape::nas::left_out(name, snapshots).is_none())
-        };
+        #[cfg(target_os = "macos")]
+        let real_root = crate::disk_image::real_path(root);
+        #[cfg(not(target_os = "macos"))]
+        let real_root: Option<PathBuf> = None;
+        let mounts: Vec<_> = saved
+            .header
+            .stamp
+            .mounts
+            .iter()
+            .filter_map(|mount| nested_mount(root, real_root.as_deref(), &mount.path))
+            .map(Path::to_path_buf)
+            .collect();
         let listed: Vec<_> = changes
             .listed
             .iter()
             .map(PathBuf::as_path)
-            .filter(|path| included(path))
+            .filter(|path| saved.includes(path))
             .collect();
         let walk_whole = changes
             .walked
             .iter()
-            .filter(|path| included(path))
+            .filter(|path| saved.includes(path))
             .cloned()
             .collect();
-        for (relative, listed) in relist_all(root, &listed, list, threads) {
-            match listed {
-                Ok(listing) => {
-                    relisted += 1;
-                    fresh.insert(relative, listing);
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    dropped.insert(relative);
-                }
-                Err(_) => {
-                    // Unreadable now: the walker would count that and go on; so does this,
-                    // through the fresh listing the saved one is replaced by.
-                    let mut failed =
-                        DirEntries::new(Arc::from(join_relative(root, &relative).as_path()));
-                    failed.fail("open", None, "could not be listed again");
-                    fresh.insert(relative, failed);
-                }
+        // A direct listing bypasses the mount checks of the original walk.
+        let mut restart = listed
+            .iter()
+            .any(|path| mounts.iter().any(|mount| path.starts_with(mount)));
+        if !restart {
+            for (relative, listed) in relist_all(root, &listed, list, threads) {
+                let Ok(listing) = listed else {
+                    // A child alone cannot establish whether its parent should
+                    // now show a file, a folder or no row at all.
+                    restart = true;
+                    break;
+                };
+                relisted += 1;
+                fresh.insert(relative, listing);
             }
         }
-        Self {
+        let mut scan = Self {
             saved,
             pos: 0,
             paths: Vec::new(),
             skip: Vec::new(),
             root: root.to_path_buf(),
+            mounts,
             fresh,
             walk_whole,
-            dropped,
+            dropped: HashSet::new(),
             linked: Linked::default(),
             walked_sharing: HashMap::new(),
             walker: walk,
@@ -1277,7 +1375,11 @@ impl<'a> CachedScan<'a> {
             room: WALK_ROOM,
             note: Some(note),
             relisted,
+        };
+        if restart {
+            scan.start_over();
         }
+        scan
     }
 
     /// How many directories were listed again rather than read from the file.
@@ -1361,7 +1463,24 @@ impl<'a> CachedScan<'a> {
 
     /// Read each changed subtree once, keeping its place after its parent.
     fn queue_walk(&mut self, path: &Path, depth: usize) -> Option<()> {
-        for listing in (self.walker)(path, depth) {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        if !self.saved.includes(relative) {
+            return Some(());
+        }
+        if self
+            .mounts
+            .iter()
+            .any(|mount| relative.starts_with(mount) || mount.starts_with(relative))
+        {
+            return None;
+        }
+        let mut walk = (self.walker)(path, depth);
+        // A missing or unreadable subtree root needs a fresh parent listing too.
+        let first = walk.next()?;
+        if &*first.path != path || first.failed != 0 && first.is_empty() {
+            return None;
+        }
+        for listing in std::iter::once(first).chain(walk) {
             let cost = size_of::<DirEntries>()
                 + listing.path.as_os_str().len()
                 + size_of_val(listing.entries())
@@ -1467,7 +1586,7 @@ impl Linked {
     /// Remember every hard-linked file of `listing`. The device is asked for only when there
     /// is one, which few directories have.
     fn note(&mut self, listing: &DirEntries) {
-        let mut device = None;
+        let mut device = listing.inode_space;
         for (_, meta) in listing.iter() {
             if meta.links > 1 && !meta.is_dir {
                 let device = *device.get_or_insert_with(|| device_of(&listing.path));
@@ -1489,8 +1608,9 @@ impl Linked {
         if self.0.is_empty() || !saved.iter().any(|(_, meta)| named(meta).is_some()) {
             return saved;
         }
-        let device = device_of(&saved.path);
+        let device = saved.inode_space.unwrap_or_else(|| device_of(&saved.path));
         let mut patched = DirEntries::with_capacity(Arc::clone(&saved.path), saved.len(), 0);
+        patched.inode_space = saved.inode_space;
         patched.failed = saved.failed;
         patched.unlisted = saved.unlisted;
         for (name, meta) in saved.iter() {
@@ -1502,6 +1622,7 @@ impl Linked {
             }
             patched.push(name, meta);
         }
+        patched.issues = saved.issues;
         patched
     }
 }
@@ -1531,10 +1652,16 @@ impl Iterator for CachedScan<'_> {
                 return self.restart();
             }
         }
-        // The log may name only a newly created folder, with no event for the
-        // parent to trigger a walk. Its fresh listing then has no saved match.
+        // An unmatched event may be a newly created directory or a file turned
+        // into one. Its parent would still show the old kind or no row at all.
+        // A fresh ancestor walk or removal already resolves all its descendants.
         if !self.walked_sharing.is_empty()
-            || (self.note.is_some() && self.fresh.values().any(|d| !Sharing::of(d).0.is_empty()))
+            || (self.note.is_some()
+                && self
+                    .fresh
+                    .keys()
+                    .chain(&self.walk_whole)
+                    .any(|path| !path.ancestors().any(|p| self.dropped.contains(p))))
         {
             return self.restart();
         }
@@ -1559,17 +1686,22 @@ impl CachedScan<'_> {
     /// No directory has gone out while the walks were outstanding. Start a
     /// streaming scan when ownership is uncertain or a subtree outgrew the buffer.
     fn restart(&mut self) -> Option<DirEntries> {
-        self.note.take()?;
+        self.note.as_ref()?;
+        self.start_over();
+        self.walking.as_mut()?.next()
+    }
+
+    fn start_over(&mut self) {
+        self.note = None;
         self.pending = VecDeque::new();
         self.saved.bytes = Vec::new();
         self.paths = Vec::new();
         self.fresh = HashMap::new();
+        self.walk_whole = HashSet::new();
+        self.dropped = HashSet::new();
         self.linked = Linked::default();
         self.walked_sharing = HashMap::new();
-        let mut walk = (self.walker)(&self.root, 0);
-        let first = walk.next();
-        self.walking = Some(walk);
-        first
+        self.walking = Some((self.walker)(&self.root, 0));
     }
 }
 

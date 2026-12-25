@@ -24,7 +24,7 @@ pub fn run(path: &Path, mut options: ScanOptions) {
         println!("  {what}: {}", printable(&words));
     }
     let start = Instant::now();
-    let Some((tree, failed, _, _)) = parallel::build_tree(
+    let Some((mut tree, failed, _, small)) = parallel::build_tree(
         path,
         options,
         parallel::SHARDS,
@@ -34,6 +34,7 @@ pub fn run(path: &Path, mut options: ScanOptions) {
     ) else {
         return;
     };
+    duscape_scan::refine::finish(&mut tree, small, options);
     println!(
         "\nScanned {} entries, {}, in {:.1}s; {} failed to read.\n",
         DisplayCount(tree.get_total_descendants()),

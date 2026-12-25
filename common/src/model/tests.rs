@@ -57,6 +57,8 @@ fn file_tree_delete_path() {
 
     let to_delete = crate::FileToDelete {
         inside_archive: false,
+        scanned_inode: 0,
+        scanned_device: 0,
         identity: None,
         path_in_filesystem: dir.clone(),
         path_to_file: vec!["gone.txt".into()],
@@ -1144,6 +1146,8 @@ fn a_whole_rescan_does_not_count_earlier_frees_against_the_volume_again() {
     tree.volume_used = Some(1010);
     tree.delete_file(&crate::FileToDelete {
         inside_archive: false,
+        scanned_inode: 0,
+        scanned_device: 0,
         identity: None,
         path_in_filesystem: tree.path_in_filesystem.clone(),
         path_to_file: vec![OsString::from("big")],
@@ -1532,5 +1536,157 @@ mod properties {
                 prop_assert_eq!(size, Some(expected), "{}", folder.display());
             }
         }
+    }
+}
+
+#[test]
+fn hard_links_are_scoped_to_their_device_including_merge_and_fill() {
+    use crate::scan::{DirEntries, EntryMeta, Unlisted};
+    use std::sync::Arc;
+    for second in [8192, 12288] {
+        for reverse in [false, true] {
+            for mode in ["inline", "deferred", "fill"] {
+                let mut tree = tree_of(&[]);
+                let mut volumes = [("a", 11, 8192), ("b", 22, second)];
+                if reverse {
+                    volumes.reverse();
+                }
+                for (name, device, size) in volumes {
+                    let root = tree.path_in_filesystem.clone();
+                    let path = root.join(name);
+                    let mut listing = DirEntries::new(Arc::from(path.as_path()));
+                    listing.inode_space = Some(device);
+                    listing.extent_space = 7; // As on two subvolumes of one filesystem.
+                    for alias in ["one", "two"] {
+                        listing.push(
+                            alias.as_ref(),
+                            EntryMeta {
+                                inode: 377,
+                                links: 2,
+                                size,
+                                apparent: size,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    match mode {
+                        "deferred" => {
+                            let mut shard =
+                                FileTree::deferring_shared_blocks(Folder::default(), root);
+                            shard.add_dir_entries(listing);
+                            tree.merge_from(shard);
+                        }
+                        "fill" => {
+                            let mut saved = DirEntries::new(Arc::from(path.as_path()));
+                            saved.unlisted = Unlisted {
+                                size,
+                                apparent: size,
+                                count: 2,
+                            };
+                            tree.add_dir_entries(saved);
+                            assert!(tree.fill(&path, &listing));
+                        }
+                        _ => tree.add_dir_entries(listing),
+                    }
+                }
+                tree.replay_deferred();
+                assert_eq!(tree.get_total_size(), 8192 + u128::from(second), "{mode}");
+                assert_eq!(folder_at(&tree, &["b"]).sizes.disk, u128::from(second));
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_runs_count_each_logical_length_once_in_every_order() {
+    use crate::model::Sizes;
+    use crate::scan::{DirEntries, EntryMeta, Found, FoundFile};
+    use std::sync::Arc;
+    let long = 128 << 20;
+    for mode in ["inline", "deferred", "refined"] {
+        for reverse in [false, true] {
+            let mut tree = tree_of(&[]);
+            let mut files = [("a", 8192), ("b", long), ("c", long)];
+            if reverse {
+                files.reverse();
+            }
+            let mut findings = Vec::new();
+            for (dir, apparent) in files {
+                let root = tree.path_in_filesystem.clone();
+                let path: Arc<Path> = Arc::from(root.join(dir));
+                let mut listing = DirEntries::new(path.clone());
+                listing.push(
+                    "copy".as_ref(),
+                    EntryMeta {
+                        size: 8192,
+                        apparent,
+                        shared_extent: if mode == "refined" { 0 } else { 123 },
+                        ..Default::default()
+                    },
+                );
+                if mode == "deferred" {
+                    let mut shard = FileTree::deferring_shared_blocks(Folder::default(), root);
+                    shard.add_dir_entries(listing);
+                    tree.merge_from(shard);
+                } else {
+                    tree.add_dir_entries(listing);
+                }
+                findings.push(Found {
+                    dir: path,
+                    files: vec![FoundFile {
+                        name: "copy".into(),
+                        sizes: Sizes::of(8192, apparent),
+                        identity: 123,
+                    }],
+                });
+            }
+            tree.replay_deferred();
+            if mode == "refined" {
+                assert_eq!(tree.apply_found(&findings), 2);
+            }
+            assert_eq!(tree.total_sizes(), Sizes::of(8192, 8192 + long), "{mode}");
+            assert_eq!(folder_at(&tree, &["b"]).sizes, Sizes::of(8192, long));
+        }
+    }
+}
+
+#[test]
+fn failed_fill_preserves_estimate_and_reports_issues_until_a_complete_retry() {
+    use crate::scan::{DirEntries, EntryMeta, Unlisted};
+    use std::sync::Arc;
+    for partial in [true, false] {
+        let mut tree = tree_of(&[]);
+        let path = tree.path_in_filesystem.join("trimmed");
+        let mut saved = DirEntries::new(Arc::from(path.as_path()));
+        saved.unlisted = Unlisted {
+            size: 393_216,
+            apparent: 393_216,
+            count: 2,
+        };
+        tree.add_dir_entries(saved);
+        let mut listing = DirEntries::new(Arc::from(path.as_path()));
+        let item = EntryMeta {
+            size: 131_072,
+            apparent: 131_072,
+            ..Default::default()
+        };
+        if partial {
+            listing.push("one".as_ref(), item);
+        }
+        listing.fail("stat", None, "listing failed");
+        assert!(tree.fill(&path, &listing));
+        assert_eq!(tree.get_total_size(), 393_216);
+        assert_eq!(tree.failed_to_read, 1);
+        assert_eq!(tree.issues.total(), 1);
+        assert_eq!(tree.unfilled_folders(), std::slice::from_ref(&path));
+        assert!(!folder_at(&tree, &["trimmed"]).fully_listed());
+        let mut complete = DirEntries::new(Arc::from(path.as_path()));
+        complete.push("one".as_ref(), item);
+        complete.push("two".as_ref(), item);
+        assert!(tree.fill(&path, &complete));
+        assert_eq!(tree.get_total_size(), 262_144);
+        assert!(tree.unfilled_folders().is_empty());
+        assert!(folder_at(&tree, &["trimmed"]).fully_listed());
+        assert!(!tree.fill(&path, &complete));
     }
 }

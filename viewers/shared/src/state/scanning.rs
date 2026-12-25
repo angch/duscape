@@ -3,13 +3,72 @@
 
 use ::std::ffi::OsString;
 use ::std::mem::ManuallyDrop;
-use ::std::path::PathBuf;
 use duscape_scan::refine::{Found, SmallFiles};
 use duscape_scan::rescan::Outcome;
+use libduscape::preview::Target;
 use libduscape::tiles::FileType;
 use libduscape::{DirSummary, FileTree};
 
 use super::*;
+
+/// Compare the same row names on either side of a graft. A virtual member
+/// and an ordinary file can have the very same components and file type.
+type Origin = (FileType, Option<usize>);
+
+fn origin(tree: &FileTree, path: &[OsString]) -> Option<Origin> {
+    let kind = match tree.get_current_folder().path(path)? {
+        libduscape::model::FileOrFolder::Folder(_) => FileType::Folder,
+        libduscape::model::FileOrFolder::File(_) => FileType::File,
+    };
+    let archive = if tree.current_folder_names.is_empty() {
+        tree.archive_depth(path)
+    } else {
+        tree.archive_depth(&[tree.current_folder_names.as_slice(), path].concat())
+    };
+    Some((kind, archive))
+}
+
+struct Selection {
+    marks: Vec<Option<Origin>>,
+    anchor: Option<Origin>,
+    cursor: Option<Origin>,
+}
+
+impl Selection {
+    fn capture(viewer: &Viewer) -> Self {
+        let source = |path: &Vec<OsString>| origin(&viewer.tree, path);
+        Self {
+            marks: viewer.marked.iter().map(source).collect(),
+            anchor: viewer.anchor.as_ref().and_then(source),
+            cursor: viewer.cursor.as_ref().and_then(source),
+        }
+    }
+
+    /// Whether the cursor's path survived but now denotes a different kind of
+    /// entry. In this case wait for a fresh selection, even if it is row zero.
+    fn reconcile(self, viewer: &mut Viewer) -> bool {
+        let tree = &viewer.tree;
+        let mut marks = self.marks.into_iter();
+        viewer.marked.retain(|path| {
+            let before = marks.next().flatten();
+            before.is_some() && before == origin(tree, path)
+        });
+        let now = |path: &Vec<OsString>| origin(tree, path);
+        let cursor = viewer.cursor.as_ref().and_then(now);
+        let replaced = cursor.is_some() && cursor != self.cursor;
+        if replaced {
+            viewer.chosen = false;
+            viewer.selected = None;
+            viewer.cursor = None;
+        }
+        if replaced || self.anchor != viewer.anchor.as_ref().and_then(now) {
+            viewer.anchor = None;
+            viewer.mark_run = None;
+        }
+        // sync_board filters any remaining Shift base against these marks.
+        replaced
+    }
+}
 
 impl Viewer {
     /// Folder outlines from the running scan: the live view.
@@ -151,6 +210,8 @@ impl Viewer {
     pub fn rescan_done(&mut self, id: u64, outcome: Outcome) {
         let not_walked = matches!(outcome, Outcome::NotWalked);
         let navigated_to = self.tree.current_folder_names.clone();
+        let selection = matches!(outcome, Outcome::Scanned(..) | Outcome::Snapshots(_))
+            .then(|| Selection::capture(self));
         let Some(finished) = self.rescans.finish(id, outcome, &mut self.tree) else {
             return;
         };
@@ -191,9 +252,10 @@ impl Viewer {
             }
             self.follow_tree(&navigated_to);
             self.leave_vanished_folders();
+            let replaced = selection.is_some_and(|before| before.reconcile(self));
             self.invalidate_preview();
             self.refresh_steady();
-            if self.selected.is_none() {
+            if self.selected.is_none() && !replaced {
                 self.select_first();
             }
         }
@@ -214,17 +276,17 @@ impl Viewer {
 
     /// A new preview request, when the file in hand is not the one last asked about. A folder, or
     /// nothing, clears the preview.
-    pub fn wanted_preview(&mut self) -> Option<(u64, PathBuf)> {
+    pub fn wanted_preview(&mut self) -> Option<(u64, Target)> {
         self.wanted_preview_sized(None)
     }
 
     /// [`Viewer::wanted_preview`] for a viewer that prepares the picture at the size it will be
     /// drawn: `pixels` is part of what was asked, so a resize asks again for the same file.
-    pub fn wanted_preview_sized(&mut self, pixels: Option<(u32, u32)>) -> Option<(u64, PathBuf)> {
+    pub fn wanted_preview_sized(&mut self, pixels: Option<(u32, u32)>) -> Option<(u64, Target)> {
         let target = self
             .shown()
             .filter(|(_, entry)| entry.file_type == FileType::File)
-            .map(|(path, _)| (self.row_path(path), pixels));
+            .map(|(path, _)| (Target::in_tree(&self.tree, path), pixels));
         if target == self.preview_for {
             return None;
         }

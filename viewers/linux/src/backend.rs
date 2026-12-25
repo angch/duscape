@@ -80,6 +80,7 @@ pub enum Input {
     Key {
         keysym: u32,
         mods: Mods,
+        repeat: bool,
     },
     Button {
         button: Button,

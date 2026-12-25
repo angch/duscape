@@ -324,18 +324,19 @@ fn inspect(
     // magic number rather than by device, which also lets btrfs subvolumes and a second XFS
     // volume be probed, and they are exactly where the sharing lives.
     let may_share = job.on.reflinks && device == job.on.device && kind == FileType::RegularFile;
-    let shared_extent = if may_share && allocated >= reflink::PROBE_ABOVE_BYTES {
+    // An inode charge cannot later be reconciled with an extent charge for its
+    // clone. Probe multiply linked candidates before choosing the ledger key.
+    let small = may_share
+        && (super::refine::REFINE_ABOVE_BYTES..reflink::PROBE_ABOVE_BYTES).contains(&allocated)
+        && stat.stx_size > 2048;
+    let shared_extent = if (may_share && allocated >= reflink::PROBE_ABOVE_BYTES)
+        || (small && stat.stx_nlink > 1)
+    {
         reflink::shared_identity(dir, name, job.on.extent_space).unwrap_or(0)
     } else {
         0
     };
-    // Too small to probe now, but not too small to matter across a snapshot: left for the
-    // second pass (`refine`). A hard-linked one is already held once by its inode, and one of
-    // 2 KiB or less is likely inline on btrfs, where there is no extent to share.
-    let later = may_share
-        && (super::refine::REFINE_ABOVE_BYTES..reflink::PROBE_ABOVE_BYTES).contains(&allocated)
-        && stat.stx_size > 2048
-        && stat.stx_nlink == 1;
+    let later = small && stat.stx_nlink == 1;
 
     let descent = if is_dir && descend {
         descend_into(dir, name, job, options, scan_device, shared, &stat)
@@ -400,6 +401,7 @@ fn read_directory(
 ) -> (DirEntries, Vec<Job>) {
     let mut directory = DirEntries::new(Arc::clone(&job.path));
     directory.extent_space = job.on.extent_space;
+    directory.inode_space = Some(job.on.device);
     let mut children = Vec::new();
 
     let dir = match openat(

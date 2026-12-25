@@ -4,16 +4,11 @@ use ::ratatui::style::Color;
 use ::ratatui::widgets::Widget;
 
 use super::{ModalBox, first_that_fits};
+use crate::config::Keybinds;
 
-pub struct ConfirmBox {}
+pub struct ConfirmBox<'a>(pub &'a Keybinds);
 
-impl ConfirmBox {
-    pub fn new() -> Self {
-        Self {}
-    }
-}
-
-impl Widget for ConfirmBox {
+impl Widget for ConfirmBox<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let modal = ModalBox::draw(area, buf, Color::White);
         let questions = [
@@ -25,6 +20,6 @@ impl Widget for ConfirmBox {
         // Ten columns less than the box, so the question always has some room around it.
         let question = first_that_fits(&questions, modal.rect.width.saturating_sub(10));
         modal.line(buf, -2, question);
-        modal.line(buf, 3, "(y/n)");
+        modal.answers(buf, self.0, "Quit");
     }
 }

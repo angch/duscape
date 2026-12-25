@@ -179,6 +179,14 @@ pub struct Folder {
     pub contents: ContentsMap,
     pub sizes: Sizes,
     pub num_descendants: u64,
+    /// Directory file number in the parent listing.
+    pub(crate) scanned_inode: u64,
+    /// Inode namespace of the listing, zero where the walker has no device.
+    pub(crate) scanned_device: u64,
+    /// Complete listings minus directory entries in this subtree. Each directory
+    /// below this one needs a listing of its own, so a complete subtree scores one.
+    /// Additive even when a child and its parent arrive on separate builders.
+    pub(super) listing_balance: i64,
     /// Files of this folder counted in `sizes` and `num_descendants` but not in `contents`:
     /// what a saved scan trimmed away (`crate::scan::Unlisted`), until the folder is listed
     /// again and they are put in one by one (`FileTree::fill`).
@@ -193,6 +201,7 @@ pub struct Folder {
     /// Only the root of an expanded archive represents a file on disk. Its sizes stay
     /// those of that file, including the headers, rather than the sum of its members.
     pub(super) archive: bool,
+    pub(super) archive_stamp: Option<Box<crate::archive::Stamp>>,
 }
 impl Default for Folder {
     fn default() -> Self {
@@ -200,14 +209,30 @@ impl Default for Folder {
             contents: ContentsMap::default(),
             sizes: Sizes::ZERO,
             num_descendants: 0,
+            scanned_inode: 0,
+            scanned_device: 0,
+            listing_balance: 0,
             unlisted: crate::scan::Unlisted::ZERO,
             dir: DirRef::NONE,
             needs_recount: false,
             archive: false,
+            archive_stamp: None,
         }
     }
 }
 impl Folder {
+    /// The directory's scan-time file number, zero if unavailable.
+    #[must_use]
+    pub fn scanned_inode(&self) -> u64 {
+        self.scanned_inode
+    }
+
+    /// Whether the walk listed this directory and every directory below it.
+    #[must_use]
+    pub fn fully_listed(&self) -> bool {
+        self.listing_balance == 1
+    }
+
     /// Whether this folder represents an expanded archive file.
     #[must_use]
     pub fn is_archive(&self) -> bool {
@@ -343,7 +368,7 @@ impl Folder {
         size_at_depth: &[Sizes],
         contained_count: u64,
     ) -> &mut Self {
-        self.descend_listing(positions, size_at_depth, contained_count, false)
+        self.descend_listing(positions, size_at_depth, contained_count, false, 0)
     }
 
     /// Mark ancestors in the same pass as charging a listing with shared blocks or errors.
@@ -353,17 +378,20 @@ impl Folder {
         size_at_depth: &[Sizes],
         contained_count: u64,
         needs_recount: bool,
+        listing_balance: i64,
     ) -> &mut Self {
         let size_at = |depth: usize| size_at_depth.get(depth).copied().unwrap_or(Sizes::ZERO);
         let mut folder = self;
         folder.sizes += size_at(0);
         folder.num_descendants += contained_count;
         folder.needs_recount |= needs_recount;
+        folder.listing_balance += listing_balance;
         for (depth, &position) in positions.iter().enumerate() {
             folder = folder.contents.folder_at_mut(position);
             folder.sizes += size_at(depth + 1);
             folder.num_descendants += contained_count;
             folder.needs_recount |= needs_recount;
+            folder.listing_balance += listing_balance;
         }
         folder
     }
@@ -420,9 +448,15 @@ impl Folder {
             if entry.meta.is_dir {
                 // The directory may already be here if its own contents were read first, which is
                 // the only case that has to look before it writes.
-                folder
-                    .contents
-                    .place(offset, len, FileOrFolder::Folder(Box::default()), true);
+                folder.contents.place(
+                    offset,
+                    len,
+                    FileOrFolder::Folder(Box::new(Self {
+                        scanned_inode: entry.meta.inode,
+                        ..Self::default()
+                    })),
+                    true,
+                );
             } else {
                 folder.contents.place(
                     offset,
@@ -458,6 +492,13 @@ impl Folder {
     ) {
         self.sizes += other.sizes;
         self.needs_recount |= other.needs_recount;
+        self.listing_balance += other.listing_balance;
+        if other.scanned_device != 0 {
+            self.scanned_device = other.scanned_device;
+        }
+        if other.scanned_inode != 0 {
+            self.scanned_inode = other.scanned_inode;
+        }
         self.num_descendants += other.num_descendants;
         self.unlisted.size += other.unlisted.size;
         self.unlisted.apparent += other.unlisted.apparent;
@@ -556,6 +597,11 @@ impl Folder {
             // however many links it has there, so removing each link would otherwise underflow.
             folder.sizes = folder.sizes.saturating_sub(sizes);
             folder.num_descendants = folder.num_descendants.saturating_sub(count);
+            if let FileOrFolder::Folder(child) = &removed
+                && !child.archive
+            {
+                folder.listing_balance += 1 - child.listing_balance;
+            }
         });
         Some(sizes)
     }

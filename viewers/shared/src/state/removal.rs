@@ -58,21 +58,18 @@ impl Viewer {
     /// The question to ask before deleting `files` for good.
     #[must_use]
     pub fn delete_prompt(files: &[FileToDelete]) -> String {
-        let size: u128 = files.iter().map(|file| file.size).sum();
+        let summary = crate::deleting::estimate(files);
         match files {
             [one] => format!(
-                "Delete {}?\n\n{} will be permanently removed from disk.",
+                "Permanently delete {}?\n\n{summary}",
                 libduscape::format::shown_path(&one.full_path()),
-                DisplaySize(size as f64)
             ),
             many => {
                 const SHOWN: usize = 10;
                 let mut names: Vec<String> = many
                     .iter()
                     .take(SHOWN)
-                    .map(|file| {
-                        format!("  {}  ({})", last_name(file), DisplaySize(file.size as f64))
-                    })
+                    .map(|file| format!("  {}", last_name(file)))
                     .collect();
                 if many.len() > SHOWN {
                     names.push(format!(
@@ -81,10 +78,9 @@ impl Viewer {
                     ));
                 }
                 format!(
-                    "Delete these {} entries?\n\n{}\n\n{} will be permanently removed from disk.",
+                    "Delete these {} entries?\n\n{summary}\nThis is permanent.\n\n{}",
                     DisplayCount(many.len() as u64),
                     names.join("\n"),
-                    DisplaySize(size as f64)
                 )
             }
         }

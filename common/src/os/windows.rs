@@ -143,6 +143,20 @@ unsafe extern "system" {
 /// read it — closed when dropped.
 struct InfoHandle(*mut core::ffi::c_void);
 
+/// The volume and file number of an already open file.
+pub(crate) fn open_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file stays open through the call, and info is a valid output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
 impl InfoHandle {
     fn open(path: &::std::path::Path) -> Option<Self> {
         const FILE_SHARE_READ: u32 = 1;

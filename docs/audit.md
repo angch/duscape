@@ -304,6 +304,137 @@ tests use controlled change records on Linux. A native macOS run still needs
 to verify FSEvents coverage, APFS clone reporting and the first cache rebuild
 after upgrading. The earlier open items below remain outstanding.
 
+## Follow-up after `992795c`
+
+### High severity
+
+1. **Queued terminal answers.** The input thread timestamps each event. An affirmative
+   press must arrive after the first completed draw of that specific question.
+   Repainting keeps the original deadline. Tests cover both queue orders, a key
+   arriving during drawing, explicit repeats, Escape during preparation, a second
+   question and a fresh answer.
+2. **Held keys in Linux dialogs.** X11 tracks key presses, releases and matching
+   release/press timestamps. Wayland tags repeats from its timer. The controller
+   ignores affirmative repeats for both Trash and permanent removal. With a
+   250 ms preparation delay under Xvfb, holding Return, keypad Enter or Y for
+   35 ms or 1.08 s made zero mock Trash calls. A new press made one.
+3. **Recursive deletion estimates.** Each subtree tracks completed listings against
+   the directories that needed listing, including across builders, grafts and fill.
+   An incomplete scan yields an unknown count. The dialogs warn that removal
+   includes unscanned contents, also for batches. Preparation checks the scanned
+   directory number and device where available and checks a claimed empty folder
+   on disk. The original depth-limited and excluded-folder probes now warn about
+   unscanned contents. Replacements fail preparation. Tests also cover a genuinely
+   empty folder, a new child, and a changed device.
+
+### Selection and preview
+
+4. **Terminal prompts.** Delete, quit and preparation hints use the active bindings.
+   Tests cover swapped keys, non-letter keys and a conflict where cancellation wins.
+5. **Terminal navigation.** Switching focus keeps the same entry by name. Real
+   horizontal moves follow the same marking rules as vertical moves. A blocked
+   move leaves an automatically placed cursor unchosen. Tests check the action
+   targets after moving, switching panels and Ctrl-clicking.
+6. **Linux context menus.** The menu records both marked targets and the cursor.
+   Dispatch compares them with the current selection, including entry kinds and
+   archive boundaries. A vanished row can no longer redirect an action to the
+   fallback selection.
+7. **Selection after replacement.** The desktop and terminal viewers check entry
+   kind and archive origin across a rescan. Marks, the range anchor, saved Shift
+   selections and the cursor cannot silently transfer from a virtual member to
+   a regular file at the same path.
+8. **Archive targets.** Preview, Open and Reveal keep the model's archive boundary.
+   The reader records the backing file's device or volume, file number, length
+   and modification time. Preview checks the opened handle before reading the
+   member. Tests cover text and image previews, missing archives, a rewrite,
+   another ZIP and a real directory at the old name. Archive opens also check
+   `SF_DATALESS` on macOS before reading an evicted file.
+9. **Stationary pointer.** The desktop viewer repeats hit testing after layout
+   changes and the second pass. A changed hit updates the details and preview
+   delay even without another motion event.
+
+### Scanning, saved scans and archives
+
+10. **Moved ancestors.** A partial rescan checks the chain from the original root
+    and the walk's entry rules before scanning and again before handing back a
+    graft. A changed ancestor triggers a recount. When a parent became a link
+    to a sibling, the result matched the fresh walk at 36,864 bytes and the
+    obsolete descendant vanished.
+11. **Hard links across filesystems.** Inode numbers are scoped to the filesystem
+    through immediate accounting, builder replay, saved scans and fill. In both
+    orders two independent inode 377 groups now total 16,384 bytes for equal
+    allocations and 20,480 for different allocations.
+12. **Small clones with hard links.** The Linux walker probes multiply linked
+    candidates before charging them by inode. The XFS case with a small original,
+    aliases and a clone now settles at 8,192 bytes, including after a folder
+    rescan and a whole recount.
+13. **Sparse clones.** The [size rules](sizes.md) count each physical allocation
+    once and each distinct logical length once within a folder. Both XFS delivery
+    orders gave 8,192 disk bytes and 134,225,920 apparent bytes. Tests cover the
+    immediate, sharded and second-pass paths.
+14. **Child-only events.** If the change log cannot establish membership or kind
+    from a parent listing, catch-up restarts from the original root before
+    publishing results. Controlled additions, disappearances and changes of
+    kind match a fresh walk in replay and the next recording.
+15. **Mounted images.** Version 8 of the saved scan records mount exclusions
+    and device scope. The first scan after upgrading rebuilds earlier versions.
+    A mount-sensitive subtree walk or rescan uses the original root. The two
+    controlled image cases each stayed at 8 MiB through the next saved scan.
+16. **Failed fill.** Partial and outright failures retain the estimate, record
+    the issue and keep the folder eligible for retry. A complete retry replaces
+    the estimate. Tests include the final batch. The original partial fill
+    retained 393,216 bytes and recorded one failure.
+17. **Final totals.** The serial helper and `--issues` now finish small-file
+    refinement. The headless XFS regression reports 8 KiB for two 8 KiB clones.
+18. **Depth zero.** `--max-depth 0` and `1` both list only the root. Initial
+    scans, whole rescans and the headless report agree, including when a root
+    file grows between scans.
+19. **Depth-limited replay.** Both listing and subtree requests are filtered
+    before I/O. The controlled depth-two case made 70 reads and none at or
+    below the boundary.
+20. **Prefixed streaming ZIP64.** The bounded end-record search accepts an
+    absolute locator or a payload-relative locator when the record end and
+    offset shift agree. Tests include a maximum-length comment and an extensible
+    record. The index and member read succeeded on all four original archives.
+
+### Measurements and verification gaps
+
+Workspace formatting, build, tests and Clippy with warnings denied passed.
+On Linux, 714 tests passed and five were ignored on each of GNU and musl.
+The passing tests include the headless checks with an XFS fixture. Rustdoc
+with warnings denied and all-target Clippy passed on Linux and for the
+Windows GNU and Apple Silicon cross-targets. All 20 Kani
+harnesses and 11 Shuttle checks passed. Spelling and dependency checks passed
+with the existing duplicate-dependency and unused advisory exceptions reported
+by `cargo deny`. The Linux filesystem suite passed 79 checks. Unprivileged
+btrfs still reports uncompressed sizes for compressed extents.
+
+The [before](benchmarks/angch-noble-20261225-audit5-before.md) and
+[after](benchmarks/angch-noble-20261225-audit5-after.md) warm runs measured
+`/usr` with release builds. The pipeline, sharded and refined scans agreed on
+306,290 entries and 14,293,610,496 bytes in both builds. The diskus control
+varied substantially, so we also alternated the two binaries over 12 pairs.
+Median sharded time went from 175 to 169.5 ms and median refined time from
+175.5 to 179 ms. The spread precludes a clear speed claim. Cold and elevated
+benchmarks were omitted.
+
+At 1.5×, release layouts of `/usr/bin` took 0.30 ms at 1600 × 1000 and
+0.33 ms at 2560 × 1400 in the best of five runs. Five release X11 paints
+under Xvfb took 2.02–3.58 ms.
+
+The terminal tests use a test backend. A terminal that reports repeats as
+ordinary presses cannot identify them as repeats, and receipt time cannot
+date input still buffered upstream. The X11 dialog probe used mock Trash.
+Live terminal, Wayland, macOS and Windows confirmation and hover timing,
+actual Trash delivery and native NTFS file identity still need testing.
+
+The saved-scan probes used controlled change records on Linux. Native macOS
+checks remain for FSEvents, APFS clones, firmlinks, image and snapshot mounts,
+`-x`, the first version 8 rebuild, fallback directory listing and evicted iCloud
+ZIPs. Archive stamps cannot detect a rewrite preserving all checked metadata.
+Open and Reveal hand a path to the OS, so changes after handoff remain possible.
+The cross-architecture QEMU suites were not rerun in this round.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

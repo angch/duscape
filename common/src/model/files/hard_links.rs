@@ -2,6 +2,7 @@ use ::std::collections::hash_map::Entry;
 use ::std::ffi::OsStr;
 use ::std::path::{Path, PathBuf};
 
+use super::Sizes;
 use super::hash::{FastMap, FastSet};
 use crate::scan::SharedBlocks;
 
@@ -117,11 +118,14 @@ impl Dirs {
 /// With `a/a`, `a/b` and `b/a` all links to the same 1 KiB file: `a` is 1 KiB, `b` is 1 KiB, and
 /// the root containing both is 1 KiB.
 pub struct HardLinks {
-    files: FastMap<u64, LinkedFile>,
+    files: FastMap<(u64, u64), LinkedFile>,
     /// The same ledger keyed on physical extent, for copy-on-write reflinks. Kept apart from
     /// `files` because an inode number and a block offset are unrelated numbers that would
     /// otherwise collide.
     reflinks: FastMap<u64, LinkedFile>,
+    /// Equal physical runs can have different logical lengths (a trailing hole).
+    /// Each distinct length contributes once per folder in apparent mode.
+    lengths: FastMap<(u64, u128), LinkedFile>,
     /// Interned directories; index 0 is the scan root (the empty relative path).
     dirs: Vec<Dir>,
     /// Every interned directory's ancestors, end to end; see `Dir::chain`.
@@ -141,6 +145,7 @@ impl Default for HardLinks {
         Self {
             files: FastMap::default(),
             reflinks: FastMap::default(),
+            lengths: FastMap::default(),
             dirs: vec![Dir {
                 parent: ROOT,
                 depth: 0,
@@ -287,23 +292,93 @@ impl HardLinks {
         size: u64,
         directory: DirRef,
     ) -> Option<usize> {
-        let Self {
-            files,
-            reflinks,
-            dirs,
-            chains,
-            ..
-        } = self;
-        let (seen_before, key) = match shared {
-            SharedBlocks::Inode(inode) => (files, inode),
-            SharedBlocks::Extent(physical) => (reflinks, physical),
-        };
-        match seen_before.entry(key) {
+        self.charge_disk(shared, 0, size, directory)
+    }
+
+    fn charge_disk(
+        &mut self,
+        shared: SharedBlocks,
+        space: u64,
+        size: u64,
+        directory: DirRef,
+    ) -> Option<usize> {
+        match shared {
+            SharedBlocks::Inode(inode) => Self::record(
+                self.files.entry((space, inode)),
+                &self.dirs,
+                &self.chains,
+                size,
+                directory,
+            ),
+            SharedBlocks::Extent(physical) => Self::record(
+                self.reflinks.entry(physical),
+                &self.dirs,
+                &self.chains,
+                size,
+                directory,
+            ),
+        }
+    }
+
+    /// Immediate accounting charges only the previously uncharged path suffix.
+    pub(super) fn add_sizes(
+        &mut self,
+        shared: SharedBlocks,
+        space: u64,
+        size: Sizes,
+        dir: DirRef,
+        totals: &mut [Sizes],
+    ) {
+        for (charged, portion) in self.charge_sizes(shared, space, size, dir) {
+            if !portion.is_zero() {
+                for total in totals.iter_mut().skip(charged.map_or(0, |depth| depth + 1)) {
+                    *total += portion;
+                }
+            }
+        }
+    }
+
+    /// Give each size the depth through which that size was already counted.
+    /// Most entries agree on a single depth and need only one walk of the path.
+    pub(super) fn charge_sizes(
+        &mut self,
+        shared: SharedBlocks,
+        space: u64,
+        sizes: Sizes,
+        directory: DirRef,
+    ) -> [(Option<usize>, Sizes); 2] {
+        let allocation = u64::try_from(sizes.disk).unwrap_or(u64::MAX);
+        let disk = self.charge_disk(shared, space, allocation, directory);
+        if let SharedBlocks::Extent(physical) = shared {
+            let apparent = Self::record(
+                self.lengths.entry((physical, sizes.apparent)),
+                &self.dirs,
+                &self.chains,
+                allocation,
+                directory,
+            );
+            if apparent != disk {
+                return [
+                    (disk, Sizes::new(sizes.disk, 0)),
+                    (apparent, Sizes::new(0, sizes.apparent)),
+                ];
+            }
+        }
+        [(disk, sizes), (None, Sizes::ZERO)]
+    }
+
+    fn record<K>(
+        entry: Entry<'_, K, LinkedFile>,
+        dirs: &[Dir],
+        chains: &[DirRef],
+        size: u64,
+        directory: DirRef,
+    ) -> Option<usize> {
+        match entry {
             Entry::Occupied(mut seen) => {
                 let seen = seen.get_mut();
                 if seen.size != size {
-                    // Inode numbers are unique only within a filesystem, and a scan of `/` on
-                    // macOS covers a volume group whose volumes number their inodes separately.
+                    // Even within one filesystem a file may change during a scan.
                     // Two different sizes cannot be the same file, so charge this one in full.
                     //
                     // For a reflink the same guard means something slightly different: two files

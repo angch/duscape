@@ -70,6 +70,8 @@ fn delete_mode_n_returns_to_normal() {
     let mut app = test_app(80, 24);
     app.loaded = true; // Nothing is offered for deletion before the scan is done.
     let file = libduscape::FileToDelete {
+        scanned_inode: 0,
+        scanned_device: 0,
         inside_archive: false,
         identity: None,
         path_in_filesystem: PathBuf::from("/tmp"),
@@ -79,8 +81,11 @@ fn delete_mode_n_returns_to_normal() {
         size: 1,
         sizes: libduscape::model::Sizes::new(1, 1),
     };
-    app.ui_mode = UiMode::DeleteFiles([file].into());
-    handle_keypress_delete_file_mode(&key_char('n'), &mut app);
+    app.ui_mode = UiMode::DeleteFiles {
+        files: [file].into(),
+        presented_at: None,
+    };
+    handle_keypress_delete_file_mode(&key_char('n'), std::time::Instant::now(), &mut app);
     assert!(matches!(app.ui_mode, UiMode::Normal));
 }
 

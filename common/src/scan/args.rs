@@ -29,7 +29,7 @@ pub struct ScanArgs {
     /// run as administrator, every file is
     #[arg(long, value_name = "BYTES")]
     pub hard_link_threshold: Option<u64>,
-    /// Stop descending below this depth (partial scans; the root is depth 0)
+    /// Stop descending at this depth (0 and 1 both list only the root)
     #[arg(long, value_name = "N")]
     pub max_depth: Option<usize>,
     /// Scan with a single thread
@@ -69,6 +69,7 @@ impl ScanArgs {
                 Cache::Saved
             },
         }
+        .at_root()
     }
 }
 
@@ -132,6 +133,12 @@ mod tests {
     fn parse(args: impl IntoIterator<Item = ::std::ffi::OsString>) -> ScanArgs {
         let line = ::std::iter::once("duscape".into()).chain(args);
         Line::try_parse_from(line).expect("parses").scan
+    }
+
+    #[test]
+    fn zero_depth_requests_a_root_listing() {
+        let args = parse(["--max-depth".into(), "0".into()]);
+        assert_eq!(args.options().max_depth, Some(1));
     }
 
     #[test]

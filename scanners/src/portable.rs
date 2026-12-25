@@ -138,6 +138,9 @@ fn list(job: &Job, rules: &Rules) -> (DirEntries, Vec<Job>) {
         let path = entry.path();
         let is_dir = metadata.is_dir();
         let (inode, links, size) = identity(&path, is_dir, &metadata);
+        if links > 1 && !is_dir && entries.inode_space.is_none() {
+            entries.inode_space = Some(device(&path, &metadata));
+        }
         entries.push(
             &name,
             EntryMeta {

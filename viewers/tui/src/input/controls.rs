@@ -1,4 +1,5 @@
 use ::ratatui::backend::Backend;
+use ::std::time::Instant;
 use ratatui::crossterm::event::Event;
 use ratatui::crossterm::event::read;
 use ratatui::crossterm::event::{
@@ -168,14 +169,28 @@ pub fn handle_keypress_board<B: Backend>(evt: &Event, app: &mut App<B>) {
     }
 }
 
-pub fn handle_keypress_delete_file_mode<B: Backend>(evt: &Event, app: &mut App<B>) {
+pub fn handle_keypress_delete_file_mode<B: Backend>(
+    evt: &Event,
+    received: Instant,
+    app: &mut App<B>,
+) {
     let kb = &app.keybinds;
     if kb.is_quit(evt) || kb.is_cancel(evt) {
         app.close_modal();
     } else if kb.is_confirm(evt)
-        && let UiMode::DeleteFiles(files) = &app.ui_mode
+        && matches!(
+            evt,
+            Event::Key(KeyEvent {
+                kind: KeyEventKind::Press,
+                ..
+            })
+        )
+        && let UiMode::DeleteFiles {
+            files,
+            presented_at: Some(drawn),
+        } = &app.ui_mode
+        && received > *drawn
     {
-        // A key pressed while the selection is still being checked cannot confirm it.
         let files = files.clone();
         app.delete_files(&files);
     }

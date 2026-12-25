@@ -138,6 +138,15 @@ pub struct Identity {
 }
 
 impl Identity {
+    #[allow(clippy::unnecessary_cast)] // Unix dev_t has different widths.
+    pub(super) fn device(&self) -> u64 {
+        self.entry.location.device as u64
+    }
+
+    pub(super) fn inode(&self) -> u64 {
+        self.entry.location.inode
+    }
+
     pub(super) fn is_folder(&self) -> bool {
         self.entry.kind == fs::FileType::Directory
     }
@@ -275,6 +284,8 @@ fn remove_tree(root: &Path, tally: &Tally) -> io::Result<()> {
         path_in_filesystem: above.to_path_buf(),
         path_to_file: vec![root.file_name().unwrap_or_default().to_os_string()],
         inside_archive: false,
+        scanned_inode: 0,
+        scanned_device: 0,
         identity: None,
         file_type: crate::tiles::FileType::Folder,
         num_descendants: None,

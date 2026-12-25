@@ -49,7 +49,7 @@ pub struct ScanOptions {
     /// Show logical file length rather than blocks allocated on disk, to begin with. The tree
     /// holds both either way.
     pub show_apparent_size: bool,
-    /// Stop descending below this depth (the root is depth 0). `None` means no limit.
+    /// Stop descending at this depth (0 and 1 both list only the root). `None` means no limit.
     pub max_depth: Option<usize>,
     /// Do not cross filesystem boundaries (like `du -x`). On btrfs the boundary is the
     /// filesystem, not the subvolume: every subvolume has a device of its own, and `du -x` stops
@@ -114,6 +114,14 @@ pub enum Cache {
 }
 
 impl ScanOptions {
+    /// A requested scan always lists the root. Zero is an alias for depth one.
+    /// Apply only at the original root, before computing subtree budgets.
+    #[must_use]
+    pub fn at_root(mut self) -> Self {
+        self.max_depth = self.max_depth.map(|depth| depth.max(1));
+        self
+    }
+
     /// Which size a tree built with these options shows first.
     #[must_use]
     pub fn shown(&self) -> crate::model::SizeKind {
@@ -261,6 +269,9 @@ pub struct DirEntries {
     pub later: Vec<u32>,
     /// What those entries' extent offsets index; see `linux::Job::extent_space`.
     pub extent_space: u64,
+    /// Device whose inode numbers name hard links. On btrfs several such devices
+    /// can share one extent space. Absent for walkers using the same namespace.
+    pub inode_space: Option<u64>,
     /// Why what [`Self::failed`] counts failed, for `--issues`; see [`Self::fail`].
     pub issues: Issues,
     /// Files of this directory not in `entries`, as one sum: what a saved scan trimmed away
@@ -555,6 +566,7 @@ impl DirEntries {
             failed: 0,
             later: Vec::new(),
             extent_space: 0,
+            inode_space: None,
             issues: Issues::default(),
             unlisted: Unlisted::ZERO,
             audience: Audience::default(),
@@ -571,6 +583,7 @@ impl DirEntries {
             failed: 0,
             later: Vec::new(),
             extent_space: 0,
+            inode_space: None,
             issues: Issues::default(),
             unlisted: Unlisted::ZERO,
             audience: Audience::default(),

@@ -189,6 +189,7 @@ impl Window {
     /// After anything that may have changed what is shown: ask for the preview of the entry in
     /// hand, retitle, and redraw.
     fn changed(&mut self, hwnd: HWND) {
+        self.arm_peek(hwnd);
         // What the relayout left for later: once input has stopped, each change putting it
         // off again.
         if self.viewer.second_pass_owed() {
@@ -1056,7 +1057,7 @@ fn dispatch(window: &mut Window, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             // SAFETY: our own timer.
             unsafe { KillTimer(hwnd, SECOND_PASS_TIMER) };
             window.paints.second_pass(&mut window.viewer);
-            invalidate(hwnd);
+            window.changed(hwnd);
         }
         WM_TIMER if wparam == PEEK_TIMER => {
             // SAFETY: our own timer.

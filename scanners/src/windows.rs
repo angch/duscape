@@ -709,7 +709,16 @@ fn decode_entry(
         // meaningful on ReFS. Fold both, with the volume, into one 64-bit identity.
         let low = read_u64(entry, layout::EXTD_FILE_ID);
         let high = read_u64(entry, layout::EXTD_FILE_ID + 8);
-        crate::ntfs::fold_file_id(low, high, shared.volume)
+        if is_dir {
+            // Compare directly with the 64-bit index of an open directory at confirmation.
+            if shared.stable_ids && high == 0 {
+                low
+            } else {
+                0
+            }
+        } else {
+            crate::ntfs::fold_file_id(low, high, shared.volume)
+        }
     } else {
         0
     };

@@ -9,7 +9,6 @@
 //! an arrow key down through a folder of photos decodes none of them.
 
 use ::std::io::{self, Write};
-use ::std::path::{Path, PathBuf};
 use ::std::sync::{Arc, OnceLock};
 #[cfg(unix)]
 use ::std::time::Duration;
@@ -17,9 +16,7 @@ use ::std::time::Duration;
 use ::ratatui::layout::Rect;
 use ::ratatui::style::Color;
 
-use libduscape::preview::{
-    Kind, MAX_IMAGE_BYTES, Reader, Ready, Wanted, decode_picture, describe_picture,
-};
+use libduscape::preview::{Kind, MAX_IMAGE_BYTES, Reader, Ready, Target, Wanted};
 
 use crate::clipboard::base64;
 
@@ -101,7 +98,7 @@ impl Preview {
 #[derive(Debug, Clone)]
 pub struct Request {
     pub generation: u64,
-    pub path: PathBuf,
+    pub target: Target,
     pub cells: (u16, u16),
     pub cell_pixels: (u16, u16),
     /// How pictures are shown; `Described` means they are not decoded at all.
@@ -111,9 +108,9 @@ pub struct Request {
 /// Decode a picture, scale it to the preview area and encode it for the terminal.
 fn prepare_image(request: &Request, kind: Kind, size: u64) -> Preview {
     if request.pictures == Pictures::Described || size > MAX_IMAGE_BYTES {
-        return Preview::Info(describe_picture(&request.path, kind));
+        return Preview::Info(request.target.describe_picture(kind));
     }
-    let (picture, description) = match decode_picture(&request.path, kind) {
+    let (picture, description) = match request.target.decode_picture(kind) {
         Ok(decoded) => (decoded.image, decoded.description),
         Err(error) => return Preview::Info(error),
     };
@@ -374,8 +371,8 @@ impl Wanted for Request {
     fn generation(&self) -> u64 {
         self.generation
     }
-    fn path(&self) -> &Path {
-        &self.path
+    fn target(&self) -> &Target {
+        &self.target
     }
 }
 
@@ -1051,7 +1048,7 @@ mod tests {
     fn request(generation: u64, path: PathBuf, pictures: Pictures) -> Request {
         Request {
             generation,
-            path,
+            target: path.into(),
             cells: (39, 11),
             cell_pixels: (8, 16),
             pictures,

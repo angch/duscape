@@ -1,6 +1,7 @@
 //! Initial scan, rescans and background refinement for the terminal viewer.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::mem::{self, ManuallyDrop};
 use std::path::PathBuf;
@@ -11,11 +12,26 @@ use duscape_scan::refine::{Found, SmallFiles};
 use duscape_scan::rescan::{Outcome, Refiner, Rescanner};
 use libduscape::model::drop_later;
 use libduscape::tiles::FileType;
-use libduscape::{DirSummary, FileToDelete, FileTree};
+use libduscape::{DirSummary, FileOrFolder, FileToDelete, FileTree, Folder};
 use ratatui::backend::Backend;
 
-use super::{App, Preview, UiMode};
+use super::{App, ListCursor, Preview, UiMode};
 use crate::ui::side_panel;
+
+/// Terminal marks, the cursor and both ends of a Shift range are all in one folder.
+/// Remember which side of an archive boundary it was on, and the kinds on disk.
+struct Selection {
+    folder: Vec<OsString>,
+    archive_depth: Option<usize>,
+    kinds: HashMap<OsString, FileType>,
+}
+
+fn kind(folder: &Folder, name: &OsStr) -> Option<FileType> {
+    Some(match folder.contents.get(name)? {
+        FileOrFolder::Folder(folder) if !folder.is_archive() => FileType::Folder,
+        _ => FileType::File,
+    })
+}
 
 impl<B: Backend> App<B> {
     /// Allow rescans, which `rescanner` runs.
@@ -114,7 +130,9 @@ impl<B: Backend> App<B> {
     /// A rescan has finished: put what it found in the tree. One stopped in the meantime is
     /// dropped.
     pub fn rescan_done(&mut self, id: u64, outcome: Outcome) {
-        let navigated_to = self.file_tree.current_folder_names.clone();
+        // Batches only fill missing entries or expand an existing archive in place.
+        let selection = (!matches!(outcome, Outcome::Filled(..) | Outcome::Archives(_)))
+            .then(|| self.selection_before_scan());
         let Some(finished) = self.rescans.finish(id, outcome, &mut self.file_tree) else {
             return;
         };
@@ -145,46 +163,101 @@ impl<B: Backend> App<B> {
         }
         // The tree is current now: what the saved scan trimmed is put back behind it, or the
         // volume's snapshots read, if nothing else is under way.
-        if self.start_idle() || finished.changed {
-            self.follow_tree(&navigated_to);
+        if (self.start_idle() || finished.changed)
+            && let Some(selection) = selection
+        {
             // Out of a folder that is no longer there, to the nearest one that is.
             while !self.file_tree.current_folder_exists() && self.file_tree.leave_folder() {
                 self.board.pop_previous_zoom_level();
                 self.forget_view();
             }
-            self.reconcile_selection();
+            self.reconcile_selection(&selection);
             self.update_board();
         }
         self.render();
     }
 
-    /// Another tree is in the place of the one shown at the folder `was`. One that does not hold
-    /// it puts the user back at the root; what was chosen there, and the way back up from it,
-    /// belong to the old place.
-    fn follow_tree(&mut self, was: &[OsString]) {
-        if self.file_tree.current_folder_names != was {
-            self.board.previous_zoom_levels.clear();
-            self.forget_view();
+    fn selection_before_scan(&self) -> Selection {
+        let folder = self.file_tree.get_current_folder();
+        let mut kinds = HashMap::new();
+        let mut remember = |name: &OsString| {
+            if let Some(before) = kind(folder, name) {
+                kinds.insert(name.clone(), before);
+            }
+        };
+        if let ListCursor::Named(name) = &self.list_cursor {
+            remember(name);
+        }
+        if let Some(tile) = self.board.currently_selected() {
+            remember(&tile.name);
+        }
+        for path in self.marked.iter() {
+            remember(&path[0]);
+        }
+        if let Some((anchor, base)) = &self.mark_range {
+            remember(anchor);
+            for path in base {
+                remember(&path[0]);
+            }
+        }
+        Selection {
+            folder: self.file_tree.current_folder_names.clone(),
+            archive_depth: self
+                .file_tree
+                .archive_depth(&self.file_tree.current_folder_names),
+            kinds,
         }
     }
 
     /// Keep the rows that survived the scan, including any marks a reversing Shift
     /// range can restore. The folder already indexes its entries by name.
-    fn reconcile_selection(&mut self) {
+    fn reconcile_selection(&mut self, before: &Selection) {
         if matches!(self.ui_mode, UiMode::PreparingDelete(_)) {
             self.reset_ui_mode();
         }
+        self.last_click = None;
+        let different_folder = self.file_tree.current_folder_names != before.folder;
+        let replaced_archive = !different_folder
+            && self.file_tree.archive_depth(&before.folder) != before.archive_depth;
+        if different_folder || replaced_archive {
+            self.board.previous_zoom_levels.clear();
+            self.forget_view();
+            if replaced_archive {
+                self.list_cursor = ListCursor::Cleared;
+            }
+        }
         let folder = self.file_tree.get_current_folder();
-        let present = |name: &OsString| folder.contents.contains_key(name.as_os_str());
-        if self.list_cursor.as_ref().is_some_and(|name| !present(name)) {
-            self.list_cursor = None;
+        let present = |name: &OsString| {
+            before
+                .kinds
+                .get(name)
+                .is_some_and(|old| kind(folder, name) == Some(*old))
+        };
+        if let Some(tile) = self.board.currently_selected()
+            && !present(&tile.name)
+        {
+            if kind(folder, &tile.name).is_some() {
+                self.list_cursor = ListCursor::Cleared;
+                self.mark_range = None;
+            }
+            self.board.reset_selected_index();
+            self.cursor_chosen = false;
+        }
+        if let ListCursor::Named(name) = &self.list_cursor
+            && !present(name)
+        {
+            self.list_cursor = if kind(folder, name).is_some() {
+                ListCursor::Cleared
+            } else {
+                ListCursor::Top
+            };
             self.cursor_chosen = false;
             self.mark_range = None;
         }
-        self.marked.retain(|path| folder.path(path).is_some());
+        self.marked.retain(|path| present(&path[0]));
         if let Some((anchor, base)) = &mut self.mark_range {
             if present(anchor) {
-                base.retain(|path| folder.path(path).is_some());
+                base.retain(|path| present(&path[0]));
             } else {
                 self.mark_range = None;
             }
@@ -202,7 +275,7 @@ impl<B: Backend> App<B> {
     fn forget_view(&mut self) {
         self.board.reset_zoom_index();
         self.board.reset_selected_index();
-        self.list_cursor = None;
+        self.list_cursor = ListCursor::Top;
         self.cursor_chosen = false;
         self.clear_marks();
     }
@@ -317,11 +390,10 @@ impl<B: Backend> App<B> {
     /// Replace the live view's outline with the finished tree, keeping the user where they are.
     pub fn finish_scan(&mut self, mut tree: FileTree) {
         tree.adopt_navigation_from(&self.file_tree);
-        let was = self.file_tree.current_folder_names.clone();
+        let selection = self.selection_before_scan();
         let outline = mem::replace(&mut self.file_tree, ManuallyDrop::new(tree));
         drop_later(ManuallyDrop::into_inner(outline));
-        self.follow_tree(&was);
-        self.reconcile_selection();
+        self.reconcile_selection(&selection);
         self.scan_duration = Some(self.scan_start.elapsed());
     }
 }

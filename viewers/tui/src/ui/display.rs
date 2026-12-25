@@ -54,6 +54,20 @@ pub struct ViewStatus<'a> {
     pub panel: PanelState<'a>,
 }
 
+fn draw_modal(frame: &mut Frame, mode: &UiMode, keys: &Keybinds, deleting: bool) {
+    let area = frame.area();
+    match mode {
+        UiMode::PreparingDelete(_) => frame.render_widget(PreparingBox(keys), area),
+        UiMode::DeleteFiles { files, .. } => {
+            frame.render_widget(MessageBox::new(files, deleting, keys), area);
+        }
+        UiMode::ErrorMessage(message) => frame.render_widget(ErrorBox::new(message), area),
+        UiMode::Exiting { .. } => frame.render_widget(ConfirmBox(keys), area),
+        UiMode::WarningMessage => frame.render_widget(WarningBox::new(), area),
+        UiMode::Loading | UiMode::Normal | UiMode::ScreenTooSmall => {}
+    }
+}
+
 /// What a mode shows of the chrome every mode has — the title, the treemap and the bottom
 /// line — beyond what the tree says: which of the title's and the bottom line's extras are on.
 struct Chrome {
@@ -325,20 +339,7 @@ where
                         .scanning();
                 }
                 f.render_widget(bottom, areas.bottom);
-                // The modal over it all, where the mode has one.
-                match ui_mode {
-                    UiMode::PreparingDelete(_) => f.render_widget(PreparingBox, full_screen),
-                    UiMode::DeleteFiles(files) => f.render_widget(
-                        MessageBox::new(files, ui_effects.deletion_in_progress),
-                        full_screen,
-                    ),
-                    UiMode::ErrorMessage(message) => {
-                        f.render_widget(ErrorBox::new(message), full_screen);
-                    }
-                    UiMode::Exiting { .. } => f.render_widget(ConfirmBox::new(), full_screen),
-                    UiMode::WarningMessage => f.render_widget(WarningBox::new(), full_screen),
-                    UiMode::Loading | UiMode::Normal | UiMode::ScreenTooSmall => {}
-                }
+                draw_modal(f, ui_mode, keybinds, ui_effects.deletion_in_progress);
             })
             .expect("failed to draw");
     }

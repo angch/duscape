@@ -3,9 +3,7 @@
 //! so it is tested on every platform. Reading the file, and only ever the latest request, is
 //! `libduscape::preview::Reader`'s.
 
-use ::std::path::{Path, PathBuf};
-
-use libduscape::preview::{Kind, MAX_IMAGE_BYTES, Ready, Wanted};
+use libduscape::preview::{Kind, MAX_IMAGE_BYTES, Ready, Target, Wanted};
 
 /// The panel background, which a picture's transparent pixels are blended over.
 pub const PREVIEW_BACKGROUND: [u8; 3] = [32, 32, 32];
@@ -25,7 +23,7 @@ pub struct Picture {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewRequest {
     pub generation: u64,
-    pub path: PathBuf,
+    pub path: Target,
     pub max_pixels: (u32, u32),
 }
 
@@ -33,7 +31,7 @@ impl Wanted for PreviewRequest {
     fn generation(&self) -> u64 {
         self.generation
     }
-    fn path(&self) -> &Path {
+    fn target(&self) -> &Target {
         &self.path
     }
 }
@@ -41,9 +39,9 @@ impl Wanted for PreviewRequest {
 /// Decode a picture and scale it to fit `request` — never up — for the preview thread.
 pub fn prepare_picture(request: &PreviewRequest, kind: Kind, size: u64) -> Ready<Picture> {
     if size > MAX_IMAGE_BYTES {
-        return Ready::Info(libduscape::preview::describe_picture(&request.path, kind));
+        return Ready::Info(request.path.describe_picture(kind));
     }
-    let decoded = match libduscape::preview::decode_picture(&request.path, kind) {
+    let decoded = match request.path.decode_picture(kind) {
         Ok(decoded) => decoded,
         Err(error) => return Ready::Info(error),
     };
@@ -88,10 +86,10 @@ mod tests {
         picture.save(&path).expect("write picture");
         let request = PreviewRequest {
             generation: 1,
-            path,
+            path: path.into(),
             max_pixels: (200, 200),
         };
-        let size = fs::metadata(&request.path).expect("metadata").len();
+        let size = fs::metadata(request.path.path()).expect("metadata").len();
         let Ready::Picture(scaled) =
             prepare_picture(&request, Kind::Picture(image::ImageFormat::Png), size)
         else {

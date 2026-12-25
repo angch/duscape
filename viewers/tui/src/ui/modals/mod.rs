@@ -13,10 +13,11 @@ use ::ratatui::layout::Rect;
 use ::ratatui::style::{Color, Modifier, Style};
 use ::unicode_width::UnicodeWidthStr;
 
+use crate::config::Keybinds;
 use crate::ui::grid::draw_filled_rect;
 
 /// A modal's box, drawn empty in the middle of `area` and ready for its lines: ten rows, half
-/// the screen wide, 150 columns at most.
+/// the screen wide with room for the full recursive deletion warning on a 50-column screen.
 struct ModalBox {
     rect: Rect,
     style: Style,
@@ -27,7 +28,7 @@ impl ModalBox {
         let width = if area.width > 150 {
             150
         } else {
-            area.width / 2
+            (area.width / 2).max(46).min(area.width)
         };
         let height = 10;
         let rect = Rect {
@@ -55,6 +56,14 @@ impl ModalBox {
         let x = self.rect.x + self.rect.width.saturating_sub(width).div_ceil(2);
         let y = (self.rect.y + self.rect.height / 2).saturating_add_signed(from_middle);
         buf.set_string(x, y, text, self.style);
+    }
+
+    fn answers(&self, buf: &mut Buffer, keys: &Keybinds, action: &str) {
+        let yes = match keys.effective_confirm() {
+            Some(key) => format!("[{key}] {action}"),
+            None => "Confirm key conflicts".into(),
+        };
+        self.line(buf, 3, &format!("{yes}   [{}] Cancel", keys.cancel));
     }
 }
 

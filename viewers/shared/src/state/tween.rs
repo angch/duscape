@@ -72,6 +72,7 @@ impl Viewer {
         let t = now.saturating_duration_since(tween.start).as_secs_f64() / TWEEN.as_secs_f64();
         if t >= 1.0 {
             self.end_tween();
+            self.refresh_hover();
             return false;
         }
         // Ease out: quick away, settling at the end.

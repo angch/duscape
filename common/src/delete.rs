@@ -184,6 +184,9 @@ mod platform {
     pub struct Identity;
 
     impl Identity {
+        pub(super) fn inode(&self) -> u64 {
+            0
+        }
         pub(super) fn is_folder(&self) -> bool {
             false
         }
@@ -206,9 +209,18 @@ pub fn identity(file: &FileToDelete) -> io::Result<Identity> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
     let current = platform::identity(file)?;
+    #[cfg(unix)]
+    if file.scanned_device != 0 && current.device() != file.scanned_device {
+        return Err(changed());
+    }
     // The scan may already be stale when the worker first reaches disk. A prompt
     // for a file can never authorize a recursive operation on its replacement.
-    if current.is_folder() != (file.file_type == crate::tiles::FileType::Folder) {
+    if current.is_folder() != (file.file_type == crate::tiles::FileType::Folder)
+        || (file.scanned_inode != 0 && current.inode() != file.scanned_inode)
+        // Even the same directory can gain contents after an empty scan.
+        || (current.is_folder() && file.num_descendants == Some(0)
+            && std::fs::read_dir(file.full_path())?.next().is_some())
+    {
         return Err(changed());
     }
     Ok(current)
@@ -252,6 +264,8 @@ mod tests {
     fn to_delete(root: PathBuf, path: &[&str], file_type: FileType) -> FileToDelete {
         FileToDelete {
             inside_archive: false,
+            scanned_inode: 0,
+            scanned_device: 0,
             identity: None,
             path_in_filesystem: root,
             path_to_file: path.iter().map(OsString::from).collect(),

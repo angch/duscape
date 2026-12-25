@@ -107,7 +107,13 @@ impl Contents {
             let name = unsafe {
                 OsStr::from_encoded_bytes_unchecked(&self.names[start..start + len as usize])
             };
-            if self.position(name).is_some() {
+            if let Some(position) = self.position(name) {
+                if let (FileOrFolder::Folder(existing), FileOrFolder::Folder(incoming)) =
+                    (&mut self.entries[position].node, &node)
+                    && incoming.scanned_inode != 0
+                {
+                    existing.scanned_inode = incoming.scanned_inode;
+                }
                 return;
             }
         }

@@ -43,9 +43,15 @@ pub struct MacosEntry {
 type Failure = (Option<OsString>, &'static str, String);
 
 /// Collect owned entries into the packed form the rest of the scan expects.
-fn packed(path: &Path, entries: Vec<MacosEntry>, failures: Vec<Failure>) -> DirEntries {
+fn packed(
+    path: &Path,
+    device: u64,
+    entries: Vec<MacosEntry>,
+    failures: Vec<Failure>,
+) -> DirEntries {
     let name_bytes = entries.iter().map(|entry| entry.name.len()).sum();
     let mut directory = DirEntries::with_capacity(Arc::from(path), entries.len(), name_bytes);
+    directory.inode_space = Some(device);
     for entry in entries {
         directory.push(&entry.name, entry.meta);
     }
@@ -411,7 +417,7 @@ fn read_dir_bulk(
     }
 
     Ok(DirRead {
-        entries: packed(path, entries, failures),
+        entries: packed(path, device, entries, failures),
         inode,
         device,
         listed,
@@ -465,7 +471,7 @@ fn read_dir_stat(path: &Path, inode: u64, device: u64) -> io::Result<DirRead> {
     }
 
     Ok(DirRead {
-        entries: packed(path, entries, failures),
+        entries: packed(path, device, entries, failures),
         inode,
         device,
         listed,
@@ -557,6 +563,9 @@ pub fn list_one(
     max_depth: Option<usize>,
     snapshots: bool,
 ) -> io::Result<DirEntries> {
+    if max_depth.is_some_and(|max| depth >= max) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut buffer = Box::new(AlignedBuffer([0; BUFFER_BYTES]));
     let mut size = SizeAttribute::new();
     let mut read = read_dir_bulk(path, &mut size, &mut buffer)?;
@@ -617,6 +626,25 @@ fn children(read: &DirRead, depth: usize, left_out: &[OsString]) -> Vec<Job> {
 /// A mount the walk leaves empty and notes: a disk image's counted as a file, or a snapshot.
 fn mount_left_out(path: &Path, real_root: &Path, snapshots: bool) -> Option<DirEntries> {
     image_left_out(path, real_root).or_else(|| snapshot_left_out(path, snapshots))
+}
+
+/// A new walk always enters its own root. If it could enter or approach a
+/// nested mount, rescan from the original root so that device, image and
+/// snapshot decisions are made with the same scope as the first scan.
+pub(crate) fn needs_mount_recount(root: &Path, folder: &Path) -> bool {
+    if root == folder {
+        return false;
+    }
+    let Ok(relative) = folder.strip_prefix(root) else {
+        return true;
+    };
+    let mounts = libduscape::os::mounts::mac_mounts();
+    let real_root = crate::disk_image::real_path(root);
+    mounts.is_empty()
+        || mounts.iter().any(|mount| {
+            crate::cache::nested_mount(root, real_root.as_deref(), &mount.on)
+                .is_some_and(|path| relative.starts_with(path) || path.starts_with(relative))
+        })
 }
 
 /// Walk `root` in parallel, yielding one message per directory read.
@@ -939,6 +967,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listings_keep_the_directory_device_and_raw_child_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("duscape-inodes-{}", std::process::id()));
+        let child = dir.join("inside");
+        std::fs::create_dir_all(&child).unwrap();
+        let parent = std::fs::metadata(&dir).unwrap();
+        let inode = std::fs::metadata(&child).unwrap().ino();
+        let bulk = super::list_one(&dir, 0, Some(1), false).unwrap();
+        let fallback = super::read_dir_stat(&dir, parent.ino(), parent.dev()).unwrap();
+        std::fs::remove_dir(&child).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        for listing in [bulk, fallback.entries] {
+            assert_eq!(listing.inode_space, Some(parent.dev()));
+            assert_eq!(listing.iter().next().unwrap().1.inode, inode);
+        }
+        // The directory no longer exists. The cap must be checked before open.
+        assert_eq!(
+            super::list_one(&dir, 1, Some(1), false).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
     /// A folder removed and made again between its listing and its reading has another inode,
     /// as a mount point does: it is walked, where the data volume met again is not.
     #[test]
@@ -1094,6 +1145,10 @@ mod tests {
             image: image.clone(),
         };
         ::std::fs::write(dir.join("mounted/inside.bin"), vec![1u8; 1 << 20]).expect("write");
+
+        let root = dir.canonicalize().expect("canonical scan root");
+        assert!(super::needs_mount_recount(&root, &root.join("mounted")));
+        assert!(super::needs_mount_recount(&root, &root.join("mounted/sub")));
 
         let mut noted = Vec::new();
         let mut inside = 0;

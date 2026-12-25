@@ -197,8 +197,7 @@ pub fn run(
                     let Some(relative) = wanted.next(Duration::from_secs(1)) else {
                         continue;
                     };
-                    let read = libduscape::archive::read_index(&root.join(&relative))
-                        .map(|index| (ArchiveContents::new(&index.members), index.truncated))
+                    let read = ArchiveContents::read(&root.join(&relative))
                         .map_err(|error| error.to_string());
                     if sender.send((relative, read)).is_err() {
                         return;

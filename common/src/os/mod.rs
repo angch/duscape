@@ -14,7 +14,7 @@ pub use self::windows::{
     set_sparse, size_on_disk_fast, volume_free, volume_id, volume_used,
 };
 #[cfg(windows)]
-pub(crate) use self::windows::{free_and_total, until_nul, volume_root, wide};
+pub(crate) use self::windows::{free_and_total, open_file_id, until_nul, volume_root, wide};
 
 #[cfg(target_os = "macos")]
 mod purgeable;
@@ -82,6 +82,13 @@ fn open_checked(path: &Path, follow_links: bool) -> ::std::io::Result<::std::fs:
     // Reject known special files before opening them, then check the opened object in case
     // the path changed. On Unix a FIFO substituted in between cannot block the open.
     let check = |metadata: &::std::fs::Metadata| {
+        #[cfg(target_os = "macos")]
+        {
+            use ::std::os::macos::fs::MetadataExt;
+            if metadata.st_flags() & crate::preview::SF_DATALESS != 0 {
+                return Err(::std::io::Error::other("in iCloud, not downloaded"));
+            }
+        }
         if metadata.is_file() {
             Ok(())
         } else {

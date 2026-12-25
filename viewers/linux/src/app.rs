@@ -82,8 +82,8 @@ impl Dialog {
     /// Only an affirmative answer received after this question's first frame counts.
     fn response(&self, input: Input, received: Instant, buttons: &[(Rect, bool)]) -> Option<bool> {
         let yes = match input {
-            Input::Key { keysym, .. } => match (keysym, char::from_u32(keysym)) {
-                (keys::RETURN | keys::KP_ENTER, _) | (_, Some('y' | 'Y')) => true,
+            Input::Key { keysym, repeat, .. } => match (keysym, char::from_u32(keysym)) {
+                (keys::RETURN | keys::KP_ENTER, _) | (_, Some('y' | 'Y')) if !repeat => true,
                 (keys::ESCAPE, _) | (_, Some('n' | 'N' | 'q')) => false,
                 _ => return None,
             },
@@ -111,6 +111,35 @@ struct Popup {
     at: (f64, f64),
     entries: Vec<Entry>,
     hover: Option<usize>,
+    targets: Vec<(libduscape::preview::Target, bool)>,
+}
+
+impl Popup {
+    // Include the cursor too: Open acts on it while Copy and Delete use
+    // the marks. A rescan can replace either without any more user input.
+    fn targets(viewer: &Viewer) -> Vec<(libduscape::preview::Target, bool)> {
+        let mut rows = viewer.target_rows();
+        if let Some(cursor) = viewer.cursor_entry() {
+            rows.push(cursor.path.clone());
+        }
+        rows.iter()
+            .map(|row| {
+                let folder = matches!(
+                    viewer.tree.get_current_folder().path(row),
+                    Some(libduscape::model::FileOrFolder::Folder(_))
+                );
+                (
+                    libduscape::preview::Target::in_tree(&viewer.tree, row),
+                    folder,
+                )
+            })
+            .collect()
+    }
+
+    fn chosen(&self, viewer: &Viewer, index: usize) -> Option<Action> {
+        let action = self.entries.get(index)?.chosen()?;
+        (self.targets == Self::targets(viewer)).then_some(action)
+    }
 }
 
 /// What the context menu offers here beyond every viewer's items.
@@ -283,7 +312,7 @@ impl App {
                             && self.paints.owed(&self.viewer)
                         {
                             self.paints.second_pass(&mut self.viewer);
-                            self.dirty = true;
+                            self.changed();
                         }
                         if self.viewer.peek_tick() {
                             self.changed();
@@ -607,7 +636,7 @@ impl App {
                 self.viewer.resize(bounds.w, bounds.h);
                 self.dirty = true;
             }
-            Input::Key { keysym, mods } => self.key(keysym, mods),
+            Input::Key { keysym, mods, .. } => self.key(keysym, mods),
             Input::Button { button, x, y, mods } => self.button(button, x, y, mods),
             Input::Motion { x, y } if self.popup.is_some() => self.popup_hover(x, y),
             Input::Motion { x, y } if self.chooser.is_some() => {
@@ -938,6 +967,7 @@ impl App {
                 at: (x, y),
                 entries,
                 hover: None,
+                targets: Popup::targets(&self.viewer),
             });
         }
         self.changed();
@@ -1018,7 +1048,7 @@ impl App {
             return;
         };
         self.dirty = true;
-        let Some(action) = popup.entries.get(index).and_then(Entry::chosen) else {
+        let Some(action) = popup.chosen(&self.viewer, index) else {
             return;
         };
         let failed = match action {
@@ -1141,10 +1171,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_popup_cannot_act_on_a_fallback_selection() {
+        let dir = std::env::temp_dir().join(format!("duscape-popup-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("remain")).unwrap();
+        std::fs::write(dir.join("item.txt"), b"selected").unwrap();
+        let options = ScanOptions {
+            show_apparent_size: true,
+            parallel: false,
+            ..ScanOptions::default()
+        };
+        let mut viewer = Viewer::new(&dir, SizeKind::Apparent, 1);
+        viewer.resize(1200., 800.);
+        viewer.finish_scan(duscape_scan::scan_into_tree(&dir, options).0);
+        let rect = viewer.layout.list.unwrap();
+        assert!(viewer.context_click(rect.x + 42., rect.y + 0.5 * duscape_viewer::state::ROW));
+        let popup = Popup {
+            at: (rect.x, rect.y),
+            entries: viewer.context_menu(&PLATFORM),
+            hover: None,
+            targets: Popup::targets(&viewer),
+        };
+        let copy = popup
+            .entries
+            .iter()
+            .position(|item| item.chosen() == Some(Action::CopyFullPath))
+            .unwrap();
+        assert_eq!(popup.chosen(&viewer, copy), Some(Action::CopyFullPath));
+        let (tx, rx) = channel();
+        viewer.enable_rescans(duscape_scan::rescan::Rescanner::new(
+            options,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            move |id, result| {
+                let _ = tx.send((id, result));
+            },
+        ));
+        std::fs::remove_file(dir.join("item.txt")).unwrap();
+        viewer.rescan_all();
+        let (id, result) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        viewer.rescan_done(id, result);
+        assert_eq!(viewer.cursor_entry().unwrap().entry.name, "remain");
+        for index in 0..popup.entries.len() {
+            assert_eq!(popup.chosen(&viewer, index), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_delete_requires_input_received_after_its_first_frame() {
         let key = |keysym| Input::Key {
             keysym,
             mods: Mods::default(),
+            repeat: false,
         };
         let buttons = [(Rect::new(0., 0., 10., 10.), true)];
         let queued = Instant::now();
@@ -1155,6 +1232,7 @@ mod tests {
                 key(keys::RETURN),
                 key(keys::KP_ENTER),
                 key(u32::from('y')),
+                key(u32::from('Y')),
                 Input::Button {
                     button: Button::Left,
                     x: 5.,
@@ -1175,6 +1253,16 @@ mod tests {
                 assert_eq!(question.response(input, queued, &buttons), None);
                 assert_eq!(question.response(input, shown, &buttons), None);
                 question.presented(fresh);
+                if let Input::Key { keysym, mods, .. } = input {
+                    // Holding a key through preparation can produce fresh timestamps
+                    // for both X11's server repeats and Wayland's client repeats.
+                    let held = Input::Key {
+                        keysym,
+                        mods,
+                        repeat: true,
+                    };
+                    assert_eq!(question.response(held, fresh, &buttons), None);
+                }
                 assert_eq!(question.response(input, fresh, &buttons), Some(true));
             }
         }

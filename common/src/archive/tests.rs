@@ -244,7 +244,22 @@ fn zip64_is_found_with_classic_counts_or_a_full_length_comment() {
     let end = streamed.len() - 22;
     streamed[end..].copy_from_slice(&classic[classic.len() - 22..]);
     let commented = zip(b"", &entries, &vec![b'x'; usize::from(u16::MAX)], true);
-    for bytes in [streamed, commented] {
+    let prefix = b"launcher bytes";
+    let absolute = zip(prefix, &entries, b"", true);
+    let relative = [prefix.as_slice(), &streamed].concat();
+    let long_relative = [prefix.as_slice(), &commented].concat();
+    let mut extended = relative.clone();
+    let locator = extended.len() - 22 - 20;
+    extended[locator - 52..locator - 44].copy_from_slice(&48u64.to_le_bytes());
+    extended.splice(locator..locator, [0; 4]);
+    for bytes in [
+        streamed,
+        commented,
+        absolute,
+        relative,
+        long_relative,
+        extended,
+    ] {
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(paths(&read_index(&path).unwrap().members), ["note"]);
         let (data, _) = read_member(&path, &["note".into()], 100).unwrap();

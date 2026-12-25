@@ -73,14 +73,6 @@ impl Viewer {
         } else if let Some(base) = &mut self.mark_run {
             base.retain(|path| self.marked.contains(path));
         }
-        // A stationary pointer gets no new peek tick. Resolve its details again even
-        // when the name survives: the file can have changed size or become a folder.
-        if let Some((path, _)) = self.peek.take() {
-            match self.entry_at(&path) {
-                Some(entry) => self.peek = Some((path, entry)),
-                None => self.drop_peek(),
-            }
-        }
         if self.hover_row.is_some_and(|row| row >= self.rows.len()) {
             self.hover_row = None;
         }

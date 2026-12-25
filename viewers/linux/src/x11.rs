@@ -447,6 +447,7 @@ impl X11 {
                     EventMask::EXPOSURE
                         | EventMask::STRUCTURE_NOTIFY
                         | EventMask::KEY_PRESS
+                        | EventMask::KEY_RELEASE
                         | EventMask::BUTTON_PRESS
                         | EventMask::BUTTON_RELEASE
                         | EventMask::POINTER_MOTION
@@ -526,6 +527,7 @@ impl X11 {
             .name("x11_events".to_string())
             .spawn(move || {
                 let conn = &shared.conn;
+                let mut keys = Presses::new();
                 while let Ok(event) = conn.wait_for_event() {
                     match event {
                         Event::Expose(expose) if expose.count == 0 => deliver(Input::Redraw),
@@ -545,12 +547,15 @@ impl X11 {
                                 });
                             }
                         }
+                        Event::KeyRelease(key) => keys.release(key.detail, key.time),
                         Event::KeyPress(key) => {
+                            let repeat = keys.press(key.detail, key.time);
                             let state = u16::from(key.state);
                             if let Some(keysym) = keymap.keysym(key.detail, state) {
                                 deliver(Input::Key {
                                     keysym,
                                     mods: mods(state),
+                                    repeat,
                                 });
                             }
                         }
@@ -586,7 +591,10 @@ impl X11 {
                         }
                         Event::LeaveNotify(_) => deliver(Input::Leave),
                         Event::FocusIn(_) => deliver(Input::Focus(true)),
-                        Event::FocusOut(_) => deliver(Input::Focus(false)),
+                        Event::FocusOut(_) => {
+                            keys = Presses::new();
+                            deliver(Input::Focus(false));
+                        }
                         Event::ClientMessage(message) => {
                             if is_close(&shared, &message) {
                                 deliver(Input::Close);
@@ -788,10 +796,50 @@ fn to_quarter(scale: f64) -> f64 {
     ((scale * 4.0).round() / 4.0).clamp(1.0, 4.0)
 }
 
+/// Core X11 repeats a key by sending a release and press with the same
+/// timestamp. With detectable repeat, the server omits that release.
+struct Presses {
+    down: [bool; 256],
+    released: Option<(u8, u32)>,
+}
+
+impl Presses {
+    fn new() -> Self {
+        Self {
+            down: [false; 256],
+            released: None,
+        }
+    }
+
+    fn release(&mut self, code: u8, time: u32) {
+        self.down[usize::from(code)] = false;
+        self.released = Some((code, time));
+    }
+
+    fn press(&mut self, code: u8, time: u32) -> bool {
+        let held = std::mem::replace(&mut self.down[usize::from(code)], true);
+        self.released.take() == Some((code, time)) || held
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::keys;
+
+    #[test]
+    fn repeated_keys_need_a_real_release_and_press() {
+        let mut keys = Presses::new();
+        for code in [36, 104, 29] {
+            // Return, keypad Enter and Y
+            assert!(!keys.press(code, 100));
+            keys.release(code, 350);
+            assert!(keys.press(code, 350));
+            assert!(keys.press(code, 375));
+            keys.release(code, 400);
+            assert!(!keys.press(code, 401));
+        }
+    }
 
     #[test]
     fn a_scale_is_a_quarter_between_one_and_four() {

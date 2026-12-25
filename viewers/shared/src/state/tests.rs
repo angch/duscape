@@ -955,7 +955,7 @@ fn previews_are_asked_for_files_once_and_answers_to_old_requests_dropped() {
     assert_eq!(viewer.wanted_preview(), None);
     viewer.arrow(Direction::Down, false);
     let (first, path) = viewer.wanted_preview().expect("a request");
-    assert_eq!(path, Path::new(ROOT).join("medium.txt"));
+    assert_eq!(path.path(), Path::new(ROOT).join("medium.txt"));
     assert_eq!(viewer.preview, Preview::Loading);
     assert_eq!(viewer.wanted_preview(), None, "asked once");
     viewer.arrow(Direction::Down, false);
@@ -1195,7 +1195,7 @@ fn a_nested_row_is_what_is_acted_on() {
     viewer.arrow(Direction::Right, false);
     assert_eq!(cursor_of(&viewer).as_deref(), Some("a"));
     let (_, path) = viewer.wanted_preview().expect("a file is in hand");
-    assert_eq!(path, Path::new(ROOT).join("big").join("a"));
+    assert_eq!(path.path(), Path::new(ROOT).join("big").join("a"));
     assert_eq!(
         viewer.target_paths(),
         [Path::new(ROOT).join("big").join("a")]
@@ -1873,7 +1873,7 @@ fn the_details_follow_a_tile_the_pointer_rests_on_and_come_back_after_it_leaves(
         "nothing pending while it rests there"
     );
     let (generation, path) = viewer.wanted_preview().expect("the file's preview");
-    assert!(path.ends_with("medium.txt") && generation > 0);
+    assert!(path.path().ends_with("medium.txt") && generation > 0);
     // Off the tile: the entry in hand comes back after PEEK, not at once.
     viewer.hover_at(-1.0, -1.0);
     assert!(viewer.peek_due().is_some());
@@ -2388,6 +2388,82 @@ mod carried_over {
     }
 
     #[test]
+    fn a_replacement_directory_cannot_supply_a_virtual_members_preview_or_inherit_its_mark() {
+        use libduscape::preview::{Contents, sniff};
+        let fixture = on_disk("archive-replaced");
+        let root = fixture.join("sub");
+        fs::create_dir(&root).unwrap();
+        let archive = root.join("books.zip");
+        let picture = b"P3\n2 1\n255\n0 0 0 255 255 255\n";
+        let zip =
+            libduscape::archive::stored_zip(&[("member.txt", b"inside"), ("test.ppm", picture)]);
+        fs::write(&archive, &zip).unwrap();
+        let (mut viewer, rescans) = with_rescans(&root);
+        viewer.start_idle();
+        let (id, result) = rescans.recv_timeout(Duration::from_secs(10)).unwrap();
+        viewer.rescan_done(id, result);
+        viewer.reveal(vec!["books.zip".into(), "test.ppm".into()], true);
+        let (_, image) = viewer.wanted_preview().unwrap();
+        let kind = sniff(picture);
+        assert_eq!(image.picture_bytes(1024).unwrap(), picture);
+        assert!(image.decode_picture(kind).is_ok());
+        let member = vec![OsString::from("books.zip"), OsString::from("member.txt")];
+        viewer.reveal(member.clone(), true);
+        viewer.marked.replace([member.clone()]);
+        viewer.mark_run = Some(vec![member]);
+        let (_, text) = viewer.wanted_preview().unwrap();
+        assert!(matches!(text.read(), Contents::Text(lines) if lines == ["inside"]));
+        assert_eq!(viewer.open_in_hand().as_ref(), Some(&archive));
+        assert_eq!(viewer.reveal_paths(), std::slice::from_ref(&archive));
+        assert!(viewer.targets()[0].inside_archive);
+        let assert_stale = |viewer: &mut Viewer| {
+            assert!(viewer.open_in_hand().is_none());
+            assert!(viewer.reveal_paths().is_empty());
+            assert!(matches!(text.read(), Contents::Info(_)));
+            assert!(image.picture_bytes(1024).is_err());
+            assert!(image.decode_picture(kind).is_err());
+            assert!(image.describe_picture(kind).contains("unreadable"));
+        };
+        fs::write(&archive, b"rewritten in place").unwrap();
+        assert_stale(&mut viewer);
+        fs::rename(&archive, fixture.join("moved.zip")).unwrap();
+        assert_stale(&mut viewer);
+        // A new file with the same bytes still has a different file number.
+        fs::write(&archive, &zip).unwrap();
+        assert_stale(&mut viewer);
+        fs::remove_file(&archive).unwrap();
+        fs::create_dir(&archive).unwrap();
+        fs::write(archive.join("member.txt"), b"replacement").unwrap();
+        fs::write(archive.join("test.ppm"), picture).unwrap();
+        assert_stale(&mut viewer);
+        rescan_all(&mut viewer, &rescans);
+        assert_eq!(viewer.marked_count(), 0);
+        assert!(viewer.anchor.is_none() && viewer.mark_run.is_none());
+        assert!(!viewer.chosen && viewer.targets().is_empty());
+        viewer.reveal(vec!["books.zip".into(), "member.txt".into()], true);
+        let (_, real) = viewer.wanted_preview().unwrap();
+        assert!(matches!(real.read(), Contents::Text(lines) if lines == ["replacement"]));
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn a_folder_replaced_by_a_file_loses_its_mark_during_a_shift_run() {
+        let dir = on_disk("folder-replaced-directly");
+        let (mut viewer, rescans) = with_rescans(&dir);
+        viewer.reveal(vec!["big".into()], true);
+        ctrl_click(&mut viewer, "medium.txt");
+        viewer.arrow(Direction::Down, true);
+        assert!(viewer.is_marked(OsStr::new("big")));
+        fs::remove_dir_all(dir.join("big")).unwrap();
+        fs::write(dir.join("big"), vec![b'x'; 4000]).unwrap();
+        rescan_all(&mut viewer, &rescans);
+        assert!(!viewer.is_marked(OsStr::new("big")));
+        viewer.arrow(Direction::Down, true);
+        assert_eq!(marks(&viewer), ["medium.txt", "small", "tiny.txt"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_shift_run_cannot_restore_a_replaced_mark_or_anchor_after_a_rescan() {
         for lost_anchor in [false, true] {
             let dir = on_disk("shift_replaced");
@@ -2517,6 +2593,40 @@ mod carried_over {
     }
 
     #[test]
+    fn a_stationary_pointer_follows_the_new_tile_after_a_rescan() {
+        let fixture = on_disk("moved-tiles");
+        let dir = fixture.join("sub");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("first.txt"), vec![b'x'; 6000]).unwrap();
+        fs::write(dir.join("second.txt"), vec![b'y'; 2000]).unwrap();
+        let (mut viewer, rescans) = with_rescans(&dir);
+        viewer.set_pixel_scale(1.0);
+        viewer.defer_to_second_pass(true);
+        viewer.resize(1200., 800.);
+        viewer.jump(Jump::End, false);
+        let (x, y) = center_of(&viewer, "first.txt");
+        peek_at(&mut viewer, "first.txt");
+        fs::write(dir.join("second.txt"), vec![b'y'; 800_000]).unwrap();
+        rescan_all(&mut viewer, &rescans);
+        viewer.finish_second_pass();
+        assert!(matches!(viewer.hit(x, y), Hit::Tile(name) if name == "second.txt"));
+        assert!(viewer.peek_due().is_some());
+        assert!(viewer.peek.is_none());
+        viewer.hover_target.as_mut().unwrap().1 -= PEEK;
+        assert!(viewer.peek_tick());
+        assert_eq!(viewer.shown_entry().unwrap().name, "second.txt");
+        assert!(
+            viewer
+                .wanted_preview()
+                .unwrap()
+                .1
+                .path()
+                .ends_with("second.txt")
+        );
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
     fn a_rescan_updates_the_peek_without_pointer_motion() {
         let dir = on_disk("peek_changed");
         let path = dir.join("medium.txt");
@@ -2527,15 +2637,27 @@ mod carried_over {
         rescan_all(&mut viewer, &rescans);
         assert_eq!(viewer.shown_entry().unwrap().size, 1600);
         let (generation, requested) = viewer.wanted_preview().unwrap();
-        assert_eq!(requested, path);
+        assert_eq!(requested.path(), path);
+        // Keep the same footprint and rest on its label. Its centre will
+        // become a different tile once the folder's child can be drawn.
+        let tile = viewer
+            .board
+            .tiles
+            .iter()
+            .find(|tile| tile.name == "medium.txt")
+            .unwrap();
+        let rect = viewer
+            .layout
+            .cells_to_rect(tile.x, tile.y, tile.width, tile.height);
+        viewer.hover_at(rect.x + 1., rect.y + 1.);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        fs::write(path.join("inside"), vec![b'x'; 512]).unwrap();
+        fs::write(path.join("inside"), vec![b'x'; 1600]).unwrap();
         rescan_all(&mut viewer, &rescans);
         let shown = viewer.shown_entry().unwrap();
         assert_eq!(shown.name, "medium.txt");
         assert_eq!(shown.file_type, FileType::Folder);
-        assert_eq!(shown.size, 512);
+        assert_eq!(shown.size, 1600);
         assert_eq!(viewer.peek_due(), None);
         assert_eq!(viewer.wanted_preview(), None);
         assert!(!viewer.preview_ready(generation, Preview::Info("late".into())));
@@ -2633,7 +2755,12 @@ mod carried_over {
         let last = viewer.nested.len() - 1;
         let pointed_at = viewer.nested_path(last);
         assert_eq!(pointed_at[0], "few");
-        viewer.hover_nested = Some(last);
+        let tile = &viewer.nested[last].tile;
+        let rect = viewer
+            .layout
+            .cells_to_rect(tile.x, tile.y, tile.width, tile.height);
+        viewer.hover_at(rect.x + rect.w / 2., rect.y + rect.h / 2.);
+        assert_eq!(viewer.hover_nested, Some(last));
         viewer.finish_second_pass();
         let hovered = viewer.hover_nested.expect("still pointed at");
         assert_ne!(hovered, last, "the tiles before it are more");

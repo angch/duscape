@@ -111,6 +111,32 @@ impl Member {
     }
 }
 
+/// Compare the backing file at use with the handle that supplied the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    id: (u64, u64),
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let id = crate::os::open_file_id(file)?;
+        Ok(Self {
+            id,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 /// An archive's entries, as its index lists them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
@@ -179,12 +205,42 @@ fn directory(file: &mut File, len: u64) -> io::Result<(u64, u64, u64, u64)> {
         && let Some(span) = (tail_start + locator as u64).checked_sub(record_offset)
         && span >= 56
     {
+        let locator_offset = tail_start + locator as u64;
+        let valid = |record: &[u8], at: u64| {
+            u32_at(record, 0) == Some(ZIP64_END)
+                && u64_at(record, 4) == Some(locator_offset - at - 12)
+        };
         let record = read_at(file, record_offset, 56)?;
-        if u32_at(&record, 0) == Some(ZIP64_END) && u64_at(&record, 4) == Some(span - 12) {
+        let found = if valid(&record, record_offset) {
+            Some((record_offset, record))
+        } else {
+            // A launcher prepended after writing the ZIP shifts even the locator's
+            // pointer. Try the fixed record immediately before it, plus extensible
+            // records already in the bounded tail. Require the directory and the
+            // locator to imply exactly the same shift.
+            let matches = |record: &[u8], at: u64| {
+                at >= record_offset
+                    && valid(record, at)
+                    && u64_at(record, 40).and_then(|len| len.checked_add(u64_at(record, 48)?))
+                        == Some(record_offset)
+            };
+            if locator < 56 {
+                let at = locator_offset - 56;
+                let candidate = read_at(file, at, 56)?;
+                matches(&candidate, at).then_some((at, candidate))
+            } else {
+                (0..=locator - 56).rev().find_map(|start| {
+                    let at = tail_start + start as u64;
+                    let candidate = &tail[start..start + 56];
+                    matches(candidate, at).then(|| (at, candidate.to_vec()))
+                })
+            }
+        };
+        if let Some((physical, record)) = found {
             entries = u64_at(&record, 32).unwrap_or(entries);
             size = u64_at(&record, 40).unwrap_or(size);
             offset = u64_at(&record, 48).unwrap_or(offset);
-            directory_end = record_offset;
+            directory_end = physical;
         }
     }
     // The directory ends where the end records begin; where it says it starts plus its size
@@ -204,7 +260,7 @@ pub fn read_index(path: &Path) -> io::Result<Index> {
     index_from(&mut crate::os::open_archive(path)?)
 }
 
-fn index_from(file: &mut File) -> io::Result<Index> {
+pub(crate) fn index_from(file: &mut File) -> io::Result<Index> {
     let len = file.metadata()?.len();
     let (offset, size, entries, shift) = directory(file, len)?;
     file.seek(SeekFrom::Start(offset))?;
@@ -460,7 +516,7 @@ pub fn read_member(
     inner: &[OsString],
     limit: u64,
 ) -> io::Result<(Vec<u8>, Member)> {
-    read_member_capped(archive, inner, limit, None)
+    read_member_capped(crate::os::open_archive(archive)?, inner, limit, None)
 }
 
 /// An entry unpacked whole, up to `max_uncompressed` bytes: for an archive's picture, on the
@@ -472,20 +528,19 @@ pub fn read_member_whole(
     max_uncompressed: u64,
 ) -> io::Result<(Vec<u8>, Member)> {
     read_member_capped(
-        archive,
+        crate::os::open_archive(archive)?,
         inner,
         max_uncompressed.saturating_add(1),
         Some(max_uncompressed),
     )
 }
 
-fn read_member_capped(
-    archive: &Path,
+pub(crate) fn read_member_capped(
+    mut file: File,
     inner: &[OsString],
     limit: u64,
     max_uncompressed: Option<u64>,
 ) -> io::Result<(Vec<u8>, Member)> {
-    let mut file = crate::os::open_archive(archive)?;
     let index = index_from(&mut file)?;
     let wanted: Vec<String> = inner
         .iter()

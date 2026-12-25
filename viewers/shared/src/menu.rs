@@ -93,8 +93,8 @@ impl Viewer {
             return None;
         }
         // An entry of an archive is no file to open: the archive is.
-        self.cursor_entry()
-            .map(|row| libduscape::archive::on_disk(&self.row_path(&row.path)))
+        let target = libduscape::preview::Target::in_tree(&self.tree, &self.cursor_entry()?.path);
+        target.on_disk().map(PathBuf::from)
     }
 
     /// What Show in the file manager (and Quick Look) acts on: [`Viewer::target_paths`], an
@@ -105,10 +105,12 @@ impl Viewer {
         // the list was billions of comparisons, on the window's thread.
         let mut seen: ::std::collections::HashSet<PathBuf> = ::std::collections::HashSet::new();
         let mut paths: Vec<PathBuf> = Vec::new();
-        for path in self.target_paths() {
-            let path = libduscape::archive::on_disk(&path);
-            if seen.insert(path.clone()) {
-                paths.push(path);
+        for row in self.target_rows() {
+            let target = libduscape::preview::Target::in_tree(&self.tree, &row);
+            if let Some(path) = target.on_disk()
+                && seen.insert(path.to_path_buf())
+            {
+                paths.push(path.to_path_buf());
             }
         }
         paths

@@ -80,9 +80,12 @@ pub fn fill(
                     let depth = folder
                         .strip_prefix(root)
                         .map_or(0, |relative| relative.components().count());
-                    if let Ok(listing) = list(&folder, depth, options)
-                        && sender.send((folder, listing)).is_err()
-                    {
+                    let listing = list(&folder, depth, options).unwrap_or_else(|error| {
+                        let mut failed = DirEntries::new(std::sync::Arc::from(folder.as_path()));
+                        failed.fail("open", None, error);
+                        failed
+                    });
+                    if sender.send((folder, listing)).is_err() {
                         break;
                     }
                 }
@@ -139,6 +142,7 @@ pub fn list_for_tests(folder: &Path) -> std::io::Result<DirEntries> {
 fn list_std(folder: &Path) -> std::io::Result<DirEntries> {
     {
         let mut directory = DirEntries::new(std::sync::Arc::from(folder));
+        directory.inode_space = libduscape::os::volume_id(folder);
         for entry in std::fs::read_dir(folder)? {
             let entry = entry?;
             let meta = entry.metadata()?;
@@ -173,4 +177,32 @@ fn identity(meta: &std::fs::Metadata, _path: &Path) -> (u64, u64) {
 #[cfg(not(unix))]
 fn identity(_meta: &std::fs::Metadata, path: &Path) -> (u64, u64) {
     (0, libduscape::os::link_count(path))
+}
+
+#[test]
+fn a_failed_listing_reaches_the_fill_consumer() {
+    let root = std::env::temp_dir();
+    let missing = root.join(format!("duscape-missing-fill-{}", std::process::id()));
+    let mut results = Vec::new();
+    let mut finished = false;
+    fill(
+        &root,
+        vec![missing.clone()],
+        ScanOptions::default(),
+        1,
+        &Focus::new(),
+        &|| true,
+        |batch, left| {
+            results.extend(batch);
+            finished = left.is_none();
+            true
+        },
+    );
+    assert!(finished);
+    assert_eq!(results.len(), 1);
+    let (path, listing) = results.pop().unwrap();
+    assert_eq!(path, missing);
+    assert_eq!(listing.failed, 1);
+    assert_eq!(listing.issues.examples[0].path, missing);
+    assert_eq!(listing.issues.examples[0].action, "open");
 }

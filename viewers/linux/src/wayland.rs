@@ -475,7 +475,11 @@ impl Dispatch<WlKeyboard, ()> for State {
                     return;
                 };
                 let mods = state.mods();
-                (state.deliver)(Input::Key { keysym, mods });
+                (state.deliver)(Input::Key {
+                    keysym,
+                    mods,
+                    repeat: false,
+                });
                 // Repeat while held: the compositor leaves that to the client.
                 let (rate, delay) = state.repeat;
                 if rate <= 0 {
@@ -488,14 +492,29 @@ impl Dispatch<WlKeyboard, ()> for State {
                     .spawn(move || {
                         ::std::thread::sleep(Duration::from_millis(delay.max(0) as u64));
                         let interval = Duration::from_millis((1000 / rate.max(1)).max(10) as u64);
-                        while held.load(Ordering::Acquire) == generation {
-                            deliver(Input::Key { keysym, mods });
-                            ::std::thread::sleep(interval);
-                        }
+                        repeat_while_held(&held, generation, interval, keysym, mods, &*deliver);
                     });
             }
             _ => {}
         }
+    }
+}
+
+fn repeat_while_held(
+    held: &AtomicU64,
+    generation: u64,
+    interval: Duration,
+    keysym: u32,
+    mods: Mods,
+    deliver: &dyn Fn(Input),
+) {
+    while held.load(Ordering::Acquire) == generation {
+        deliver(Input::Key {
+            keysym,
+            mods,
+            repeat: true,
+        });
+        ::std::thread::sleep(interval);
     }
 }
 
@@ -1102,7 +1121,23 @@ impl Backend for Wayland {
 
 #[cfg(test)]
 mod tests {
-    use super::default_socket;
+    use super::*;
+    use crate::backend::keys;
+
+    #[test]
+    fn client_repeats_are_tagged_and_stop_on_release() {
+        for symbol in [keys::RETURN, keys::KP_ENTER, u32::from('y'), u32::from('Y')] {
+            let held = AtomicU64::new(1);
+            let release = |input| {
+                assert!(
+                    matches!(input, Input::Key { keysym, repeat: true, .. } if keysym == symbol)
+                );
+                assert_eq!(held.fetch_add(1, Ordering::AcqRel), 1);
+            };
+            repeat_while_held(&held, 1, Duration::ZERO, symbol, Mods::default(), &release);
+            assert_eq!(held.load(Ordering::Acquire), 2);
+        }
+    }
 
     #[test]
     fn default_socket_is_wayland_0_under_the_runtime_dir() {

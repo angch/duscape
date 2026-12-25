@@ -497,6 +497,7 @@ fn read_tree(
         .map(|m| m.point)
         .filter(|point| point.starts_with(&**root) && point.as_path() != &**root)
         .collect();
+    let inode_space = root.metadata().ok().map(|meta| meta.dev());
     let threads = super::thread_count(*options).clamp(1, 16);
     // Printed under `--benchmark --bench-profile`, with the build profile.
     let trace = libduscape::model::files::profile::enabled();
@@ -556,7 +557,8 @@ fn read_tree(
         let mut next = Vec::new();
         let mut handed_over = read.handed_over;
         for (directories, more, mounted) in built {
-            for directory in directories {
+            for mut directory in directories {
+                directory.inode_space = inode_space;
                 outbox.push(directory);
                 outbox.flush_if_full()?;
             }

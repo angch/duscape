@@ -415,10 +415,209 @@ fn a_changed_directory_that_is_gone_drops_what_was_under_it() {
             .iter()
             .all(|d| !d.path.starts_with(root.join("gone")))
     );
-    // The root's saved listing still names `gone` — the log did not name the root — which is
-    // what a walker whose directory vanished under it would send too.
-    assert_eq!(replayed.len(), 5);
+    assert_eq!(listing_map(&replayed), listing_map(&walk_std(&root)));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_child_only_event_repairs_its_parent_before_re_recording() {
+    let dir = temp_dir("child-only");
+    for change in ["new", "gone", "to-file", "to-folder"] {
+        let root = dir.join(change);
+        let child = root.join("parent/child");
+        fs::create_dir_all(root.join("parent")).unwrap();
+        match change {
+            "new" => {}
+            "to-folder" => write(&child, 2048),
+            _ => {
+                fs::create_dir(&child).unwrap();
+                write(&child.join("old"), 2048);
+            }
+        }
+        let cache = dir.join("cache");
+        save(&root, &cache);
+        match change {
+            "gone" => fs::remove_dir_all(&child).unwrap(),
+            "to-file" => {
+                fs::remove_dir_all(&child).unwrap();
+                write(&child, 4096);
+            }
+            _ => {
+                if change == "to-folder" {
+                    fs::remove_file(&child).unwrap();
+                }
+                fs::create_dir(&child).unwrap();
+                write(&child.join("new"), 4096);
+            }
+        }
+        let expected = listing_map(&walk_std(&root));
+        for whole in [false, true] {
+            let mut changes = Changes::default();
+            if whole {
+                changes.walked.push("parent/child".into());
+            } else {
+                changes.listed.push("parent/child".into());
+            }
+            let saved = Saved::open(&cache, &key(&root)).unwrap();
+            let scan = CachedScan::new(saved, &root, &changes, &lister, 2, walker(), "note".into());
+            let next = dir.join(format!("next-{change}-{whole}"));
+            let replayed: Vec<_> = Recorder::new(scan, &next, key(&root), stamp()).collect();
+            assert_eq!(listing_map(&replayed), expected, "{change} whole={whole}");
+            settle(|| next.join(key(&root).file_name()).exists());
+            let recorded = Saved::open(&next, &key(&root)).unwrap();
+            let stream: Vec<_> = recorded.directories(&root).collect();
+            assert_eq!(listing_map(&stream), expected, "{change} whole={whole}");
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn mount_stamp(mount: &Path) -> Stamp {
+    Stamp {
+        mounts: vec![MountStamp {
+            path: mount.to_path_buf(),
+            source: "/dev/example".into(),
+            kind: "apfs".into(),
+            identity: Some((9, "other-uuid".into())),
+        }],
+        ..stamp()
+    }
+}
+
+#[test]
+fn an_excluded_mount_stays_excluded_across_events_and_recordings() {
+    let dir = temp_dir("excluded-mount");
+    for action in ["image", "left out"] {
+        let root = dir.join(action);
+        let mount = root.join("volume");
+        fs::create_dir_all(mount.join("inside")).unwrap();
+        write(&root.join("volume.dmg"), 8192);
+        write(&mount.join("inside/repeated"), 4096);
+        let identity = mount_stamp(&mount);
+        let mut cache = dir.join("cache");
+        let mut excluded = DirEntries::new(Arc::from(mount.as_path()));
+        excluded.note(action, None, "omitted volume");
+        let full = [list_std(&root).unwrap(), excluded];
+        let expected = listing_map(&full);
+        Recorder::new(full.into_iter(), &cache, key(&root), identity.clone()).count();
+        for whole in [false, true] {
+            settle(|| cache.join(key(&root).file_name()).exists());
+            let saved = Saved::open(&cache, &key(&root)).unwrap();
+            assert!(saved.header.stamp.same_volumes(&identity));
+            let mut changes = Changes::default();
+            let paths = vec!["volume".into(), "volume/inside".into()];
+            if whole {
+                changes.walked = paths;
+            } else {
+                changes.listed = paths;
+            }
+            let scan = CachedScan::new(
+                saved,
+                &root,
+                &changes,
+                &|path, _| panic!("listed excluded mount {path:?}"),
+                2,
+                Box::new(|path, _| panic!("walked excluded mount {path:?}")),
+                "note".into(),
+            );
+            cache = dir.join(format!("next-{action}-{whole}"));
+            let replayed: Vec<_> =
+                Recorder::new(scan, &cache, key(&root), identity.clone()).collect();
+            assert_eq!(listing_map(&replayed), expected);
+            assert_eq!(replayed[1].issues.examples[0].action, action);
+        }
+        settle(|| cache.join(key(&root).file_name()).exists());
+        let saved = Saved::open(&cache, &key(&root)).unwrap();
+        assert_eq!(
+            listing_map(&saved.directories(&root).collect::<Vec<_>>()),
+            expected
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn replay_near_a_mount_uses_the_original_scan_root() {
+    let dir = temp_dir("mount-boundary");
+    let root = dir.join("tree");
+    let mount = root.join("parent/volume");
+    fs::create_dir_all(mount.join("inside")).unwrap();
+    let cache = dir.join("cache");
+    let mut options = key(&root);
+    options.one_file_system = true;
+    let full = || {
+        walk_std(&root)
+            .into_iter()
+            .filter(|d| !d.path.starts_with(&mount))
+    };
+    Recorder::new(full(), &cache, options.clone(), mount_stamp(&mount)).count();
+    settle(|| cache.join(options.file_name()).exists());
+    for changes in [
+        Changes {
+            listed: vec!["parent/volume/inside".into()],
+            ..Changes::default()
+        },
+        Changes {
+            walked: vec!["parent".into()],
+            ..Changes::default()
+        },
+    ] {
+        let saved = Saved::open(&cache, &options).unwrap();
+        let scan = CachedScan::new(
+            saved,
+            &root,
+            &changes,
+            &|_, _| panic!("listed a nested volume"),
+            2,
+            Box::new(|path, depth| {
+                assert_eq!(path, root);
+                assert_eq!(depth, 0);
+                Box::new(full())
+            }),
+            "note".into(),
+        );
+        let replayed: Vec<_> = scan.collect();
+        assert_eq!(
+            listing_map(&replayed),
+            listing_map(&full().collect::<Vec<_>>())
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn replay_filters_changes_and_new_children_before_reading_past_max_depth() {
+    let dir = temp_dir("depth");
+    let root = dir.join("tree");
+    fs::create_dir_all(root.join("a/b/c")).unwrap();
+    let mut options = key(&root);
+    options.max_depth = Some(2);
+    let cache = dir.join("cache");
+    let full = || [list_std(&root).unwrap(), list_std(&root.join("a")).unwrap()];
+    Recorder::new(full().into_iter(), &cache, options.clone(), stamp()).count();
+    settle(|| cache.join(options.file_name()).exists());
+    fs::create_dir(root.join("a/new")).unwrap();
+    let changes = Changes {
+        listed: vec!["a".into(), "a/b".into(), "a/b/c".into()],
+        walked: vec!["a/b".into(), "a/b/c".into()],
+        ..Changes::default()
+    };
+    let scan = CachedScan::new(
+        Saved::open(&cache, &options).unwrap(),
+        &root,
+        &changes,
+        &|path, depth| {
+            assert_eq!(path, root.join("a"));
+            assert_eq!(depth, 1);
+            list_std(path)
+        },
+        2,
+        Box::new(|path, _| panic!("walked {path:?}")),
+        "note".into(),
+    );
+    assert_eq!(scan.relisted(), 1);
+    assert_eq!(listing_map(&scan.collect::<Vec<_>>()), listing_map(&full()));
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -834,6 +1033,23 @@ fn a_link_on_another_volume_is_not_patched() {
         .0
         .insert(77, HashMap::from([(other_device, elsewhere)]));
     assert_eq!(links(linked.patch(listing(1))), 1, "another volume");
+    // A saved scope survives both decoding and a size patch, even when the
+    // folder now reachable through that path is on another volume.
+    let mut linked = Linked::default();
+    let mut current = listing(2);
+    current.inode_space = Some(0);
+    linked.note(&current);
+    for (space, expected) in [(0, 2), (u64::MAX, 3)] {
+        let mut saved = listing(3);
+        saved.inode_space = Some(space);
+        let mut bytes = Vec::new();
+        encode_directory(&mut bytes, None, b"", &saved);
+        let record = Saved::record_at(&bytes, &mut 0).unwrap();
+        let decoded = decode_directory(record, &dir, &mut Vec::new()).unwrap();
+        let patched = linked.patch(decoded);
+        assert_eq!(patched.inode_space, Some(space));
+        assert_eq!(links(patched), expected);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -373,6 +373,8 @@ fn stdin_handler(
 ) -> impl FnOnce() + Send + 'static {
     move || {
         for evt in terminal_events {
+            // Timestamp before a full queue can delay this event past the next question.
+            let received = time::Instant::now();
             if let BackEvent::Resize(_x, _y) = evt {
                 let _ = instruction_sender.send(Instruction::ResetUiMode);
                 let _ = instruction_sender.send(Instruction::Render);
@@ -380,7 +382,10 @@ fn stdin_handler(
             }
 
             let delay = matches!(&evt, BackEvent::Key(_)) && needs_quit_delay(&evt, &keybinds);
-            if instruction_sender.send(Instruction::Keypress(evt)).is_err() {
+            if instruction_sender
+                .send(Instruction::Keypress(evt, received))
+                .is_err()
+            {
                 break;
             }
             if delay {

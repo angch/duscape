@@ -1,4 +1,5 @@
 use ::std::sync::mpsc::Receiver;
+use ::std::time::Instant;
 
 use ::ratatui::backend::Backend;
 use ratatui::crossterm::event::Event as BackEvent;
@@ -27,7 +28,7 @@ pub enum Instruction {
     RenderAndUpdateBoard,
     Render,
     ResetUiMode,
-    Keypress(BackEvent),
+    Keypress(BackEvent, Instant),
     DeletePrepared(crate::app::PreparedDelete),
     /// A preview has been read, for the request of this generation.
     PreviewReady(u64, crate::preview::Preview),
@@ -98,7 +99,7 @@ where
             Instruction::Tick => {
                 app.tick();
             }
-            Instruction::Keypress(evt) => {
+            Instruction::Keypress(evt, received) => {
                 app.note_input();
                 match &app.ui_mode {
                     UiMode::Loading | UiMode::Normal => {
@@ -107,8 +108,8 @@ where
                     UiMode::ScreenTooSmall => {
                         handle_keypress_screen_too_small(&evt, app);
                     }
-                    UiMode::PreparingDelete(_) | UiMode::DeleteFiles(_) => {
-                        handle_keypress_delete_file_mode(&evt, app);
+                    UiMode::PreparingDelete(_) | UiMode::DeleteFiles { .. } => {
+                        handle_keypress_delete_file_mode(&evt, received, app);
                     }
                     UiMode::ErrorMessage(_) => {
                         handle_keypress_error_message(&evt, app);

@@ -42,6 +42,21 @@ fn folder_made<'a>(folder: &'a mut Folder, path: &[String]) -> &'a mut Folder {
 pub struct ArchiveContents(Box<Folder>);
 
 impl ArchiveContents {
+    /// Keep the backing file number from the same handle that supplied the index.
+    pub fn read(path: &Path) -> std::io::Result<(Self, bool)> {
+        let mut file = crate::os::open_archive(path)?;
+        let stamp = crate::archive::Stamp::of(&file)?;
+        let index = crate::archive::index_from(&mut file)?;
+        if crate::archive::Stamp::of(&file)? != stamp {
+            return Err(std::io::Error::other(
+                "archive changed while reading its index",
+            ));
+        }
+        let mut contents = Self::new(&index.members);
+        contents.0.archive_stamp = Some(Box::new(stamp));
+        Ok((contents, index.truncated))
+    }
+
     #[must_use]
     pub fn new(members: &[crate::archive::Member]) -> Self {
         // A zip can name `a` a file and also hold `a/b`, or name one entry twice: a file where a
@@ -87,9 +102,15 @@ impl ArchiveContents {
 }
 
 /// Shared-block sightings a tree has put off charging: one entry per directory that held any,
-/// with the directory's ledger id, and each file's size on disk (which the ledger identifies
-/// files by) and both of its sizes (which are taken back).
+/// with its ledger id, the block identity, the directory's inode namespace and both sizes.
 type Sightings = Vec<(DirRef, Vec<(SharedBlocks, u64, Sizes)>)>;
+
+#[derive(Clone, Copy, Default)]
+struct Listing {
+    complete: bool,
+    failed: bool,
+    space: u64,
+}
 
 pub struct FileTree {
     pub current_folder_names: Vec<OsString>,
@@ -246,10 +267,12 @@ impl FileTree {
         for (dir, shared) in sightings {
             directories += 1;
             let depth = self.hard_links.depth_of(dir);
-            for (blocks, disk, sizes) in shared {
+            for (blocks, space, sizes) in shared {
                 replayed += 1;
-                if let Some(charged) = self.hard_links.charge_in(blocks, disk, dir) {
-                    taken_back += 1;
+                let charges = self.hard_links.charge_sizes(blocks, space, sizes, dir);
+                taken_back += u64::from(charges[0].0.is_some());
+                for (charged, sizes) in charges {
+                    let Some(charged) = charged else { continue };
                     // The root and the ancestors down to depth `charged` had already counted
                     // these blocks through another path.
                     amounts[DirRef::ROOT.0 as usize] += sizes;
@@ -323,15 +346,18 @@ impl FileTree {
             self.base_folder
                 .change_along(&names, |folder| folder.needs_recount = true);
             for found in present {
-                let disk = u64::try_from(found.sizes.disk).unwrap_or(u64::MAX);
-                if let Some(charged) =
-                    self.hard_links
-                        .charge_in(SharedBlocks::Extent(found.identity), disk, dir_ref)
-                {
-                    charged_files += 1;
+                let charges = self.hard_links.charge_sizes(
+                    SharedBlocks::Extent(found.identity),
+                    0,
+                    found.sizes,
+                    dir_ref,
+                );
+                charged_files += usize::from(charges[0].0.is_some());
+                for (charged, sizes) in charges {
+                    let Some(charged) = charged else { continue };
                     self.base_folder
                         .change_along(&names[..charged.min(depth)], |folder| {
-                            folder.sizes = folder.sizes.saturating_sub(found.sizes);
+                            folder.sizes = folder.sizes.saturating_sub(sizes);
                         });
                 }
             }
@@ -349,6 +375,22 @@ impl FileTree {
     pub fn get_total_descendants(&self) -> u64 {
         self.base_folder.num_descendants
     }
+    pub(crate) fn archive_stamp(&self, relative: &[OsString]) -> Option<crate::archive::Stamp> {
+        self.base_folder
+            .folder_at(relative)?
+            .archive_stamp
+            .as_deref()
+            .copied()
+    }
+
+    /// The scanned directory at a path from the root.
+    #[must_use]
+    pub fn scanned_inode(&self, relative: &[OsString]) -> Option<u64> {
+        self.base_folder
+            .folder_at(relative)
+            .map(Folder::scanned_inode)
+    }
+
     pub fn get_current_folder(&self) -> &Folder {
         self.base_folder
             .folder_at(&self.current_folder_names)
@@ -523,6 +565,10 @@ impl FileTree {
             ..
         } = rescanned;
         let old = self.base_folder.folder_at(relative)?;
+        let old_balance = old.listing_balance;
+        if new_folder.scanned_inode == 0 {
+            new_folder.scanned_inode = old.scanned_inode;
+        }
         let (old_size, old_descendants) = (old.sizes, old.num_descendants);
         let under: PathBuf = relative.iter().collect();
         self.archives.retain(|archive| !archive.starts_with(&under));
@@ -532,6 +578,7 @@ impl FileTree {
         let (new_size, new_descendants) = (new_folder.sizes, new_folder.num_descendants);
         let (last, parents) = relative.split_last()?;
         let folder = self.base_folder.change_along(parents, |folder| {
+            folder.listing_balance += new_folder.listing_balance - old_balance;
             folder.sizes = folder.sizes.saturating_sub(old_size) + new_size;
             folder.num_descendants =
                 folder.num_descendants.saturating_sub(old_descendants) + new_descendants;
@@ -706,16 +753,21 @@ impl FileTree {
     /// Resolving `dir_path` is O(depth), and doing it once for the whole directory rather than
     /// once per entry is what keeps tree building off the critical path of a fast walk.
     pub fn add_dir_entries(&mut self, mut directory: DirEntries) {
-        let failed = directory.failed != 0;
-        self.issues.merge(directory.take_issues());
         let unlisted = directory.unlisted;
+        let failed = directory.failed != 0;
+        let listing = Listing {
+            complete: !failed && unlisted.is_zero() && directory.issues.is_empty(),
+            failed,
+            space: directory.inode_space.unwrap_or(directory.extent_space),
+        };
+        self.issues.merge(directory.take_issues());
         let (dir_path, names, entries) = directory.into_parts();
         // A directory from outside the scanned tree has no place in it. Silently folding such a
         // path into the base folder, as skipping a component count would, invents entries.
         let Some(relative) = self.relative_to_root(&dir_path) else {
             return;
         };
-        self.add_relative_dir_entries(relative, names, entries, unlisted, failed);
+        self.add_relative_dir_entries(relative, names, entries, unlisted, listing);
     }
 
     /// Put the files of the folder at `dir_path` (absolute, under the root) that a saved scan
@@ -734,10 +786,19 @@ impl FileTree {
         let Some(folder) = self.base_folder.folder_at_mut(&names) else {
             return false;
         };
-        let unlisted = ::std::mem::take(&mut folder.unlisted);
-        if unlisted.is_zero() {
+        if folder.unlisted.is_zero() {
             return false;
         }
+        if listing.failed != 0 {
+            // Partial results cannot replace the saved estimate. Keep the folder
+            // eligible for retry and account for the failure even in the last batch.
+            self.failed_to_read += listing.failed;
+            self.issues.merge(listing.issues.clone());
+            self.base_folder
+                .change_along(&names, |folder| folder.needs_recount = true);
+            return true;
+        }
+        let unlisted = ::std::mem::take(&mut folder.unlisted);
         let mut missing = DirEntries::with_capacity(Arc::clone(&listing.path), listing.len(), 0);
         for (name, meta) in listing.iter() {
             if !meta.is_dir && !folder.contents.contains_key(name) {
@@ -756,7 +817,11 @@ impl FileTree {
             names_buffer,
             entries,
             crate::scan::Unlisted::ZERO,
-            false,
+            Listing {
+                complete: listing.issues.is_empty(),
+                failed: false,
+                space: listing.inode_space.unwrap_or(listing.extent_space),
+            },
         );
         true
     }
@@ -791,7 +856,13 @@ impl FileTree {
         let mut single = DirEntries::new(Arc::from(parent));
         single.push(name, meta);
         let (_, names, entries) = single.into_parts();
-        self.add_relative_dir_entries(parent, names, entries, crate::scan::Unlisted::ZERO, false);
+        self.add_relative_dir_entries(
+            parent,
+            names,
+            entries,
+            crate::scan::Unlisted::ZERO,
+            Listing::default(),
+        );
     }
     /// Add one directory's entries, given that directory's path relative to the scan root.
     ///
@@ -804,8 +875,9 @@ impl FileTree {
         names: Vec<u8>,
         entries: Vec<NamedEntry>,
         unlisted: crate::scan::Unlisted,
-        failed: bool,
+        listing: Listing,
     ) {
+        let space = listing.space;
         let depth = relative_dir.components().count();
         let Self {
             base_folder,
@@ -840,8 +912,10 @@ impl FileTree {
         let mut normal_size = Sizes::ZERO;
         let mut noted: Option<Vec<(SharedBlocks, u64, Sizes)>> = None;
         let mut sightings = 0u64;
+        let mut balance = i64::from(listing.complete);
         for entry in &entries {
             if entry.meta.is_dir {
+                balance -= 1;
                 continue;
             }
             let name = &names[entry.name_range()];
@@ -851,8 +925,6 @@ impl FileTree {
                 let name = unsafe { OsStr::from_encoded_bytes_unchecked(name) };
                 archives.push(relative_dir.join(name));
             }
-            // Both kinds go the same way: which folders a shared file is charged to depends on
-            // where else its blocks are, not on how they are measured.
             let size = Sizes::of(entry.meta.size, entry.meta.apparent);
             match entry.meta.shared_blocks() {
                 Some(shared) if deferred.is_some() => {
@@ -862,15 +934,11 @@ impl FileTree {
                     normal_size += size;
                     noted
                         .get_or_insert_with(Vec::new)
-                        .push((shared, entry.meta.size, size));
+                        .push((shared, space, size));
                 }
                 Some(shared) => {
                     sightings += 1;
-                    let charged_down_to = hard_links.charge_in(shared, entry.meta.size, this_dir);
-                    let first_uncharged = charged_down_to.map_or(0, |charged| charged + 1);
-                    for folder_size in &mut size_at_depth[first_uncharged.min(depth + 1)..] {
-                        *folder_size += size;
-                    }
+                    hard_links.add_sizes(shared, space, size, this_dir, size_at_depth);
                 }
                 None => normal_size += size,
             }
@@ -888,8 +956,16 @@ impl FileTree {
         let ledgered = started.map(|_| Instant::now());
 
         let count = entries.len() as u64 + unlisted.count;
-        let folder =
-            base_folder.descend_listing(positions, size_at_depth, count, failed || sightings != 0);
+        let folder = base_folder.descend_listing(
+            positions,
+            size_at_depth,
+            count,
+            listing.failed || sightings != 0,
+            balance,
+        );
+        if space != 0 {
+            folder.scanned_device = space;
+        }
         folder.unlisted.size += unlisted.size;
         folder.unlisted.apparent += unlisted.apparent;
         folder.unlisted.count += unlisted.count;

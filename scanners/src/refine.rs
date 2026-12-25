@@ -1,6 +1,6 @@
 //! The second pass: small files that may share their extents with another file.
 //!
-//! The walk probes a file for shared extents only from `PROBE_ABOVE_BYTES` (64 KiB) up, because a
+//! The walk probes a singly linked file for shared extents from `PROBE_ABOVE_BYTES` (64 KiB) up, because a
 //! probe is an `openat` and an `ioctl` and most files are small. But small files are most of what
 //! a btrfs snapshot holds: on `/usr` 96% of files and 13.6% of bytes are under 64 KiB, so a
 //! snapshot of `/` scanned that way is overstated by roughly an eighth of itself.
@@ -114,6 +114,22 @@ impl SmallFiles {
         let pending = self.dirs.remove(&key)?;
         self.files -= pending.sizes.len();
         Some((key, pending))
+    }
+}
+
+/// Finish the second pass for noninteractive consumers that report final totals.
+pub fn finish(tree: &mut libduscape::FileTree, small: SmallFiles, options: crate::ScanOptions) {
+    if !small.is_empty() {
+        refine(
+            small,
+            crate::thread_count(options),
+            &Focus::default(),
+            &|| true,
+            |found, _| {
+                tree.apply_found(&found);
+                true
+            },
+        );
     }
 }
 
