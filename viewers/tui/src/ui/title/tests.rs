@@ -63,13 +63,13 @@ fn scanned(path: &::std::path::PathBuf) -> crate::ui::FolderInfo<'_> {
 }
 
 /// A whole-volume scan says how much of the volume's used space it did not find, and the disk
-/// used figure is the scan's total plus that.
+/// used figure comes from the volume sample even after an estimated removal.
 #[test]
 fn title_shows_space_outside_the_scan() {
     let path = ::std::path::PathBuf::from("C:\\");
     let outside = 100u128 * 1024 * 1024 * 1024;
-    let title =
-        super::TitleLine::new(scanned(&path), scanned(&path), 0).outside_scan(Some(outside));
+    let title = super::TitleLine::new(scanned(&path), scanned(&path), 2 * outside)
+        .volume_usage(Some((4 * outside, outside)));
     let line = title_text(title, 160);
     assert!(
         line.contains("disk used: 400.0G, 100.0G outside the scan"),
@@ -118,7 +118,7 @@ fn title_shows_scan_time_when_complete() {
 fn title_hides_space_outside_the_scan_while_scanning() {
     let path = ::std::path::PathBuf::from("C:\\");
     let title = super::TitleLine::new(scanned(&path), scanned(&path), 0)
-        .outside_scan(Some(1 << 30))
+        .volume_usage(Some((400 << 30, 1 << 30)))
         .show_loading();
     assert!(!title_text(title, 160).contains("outside"));
 }
@@ -126,7 +126,8 @@ fn title_hides_space_outside_the_scan_while_scanning() {
 #[test]
 fn title_hides_space_outside_the_scan_when_there_is_none() {
     let path = ::std::path::PathBuf::from("C:\\");
-    let title = super::TitleLine::new(scanned(&path), scanned(&path), 0).outside_scan(Some(0));
+    let title =
+        super::TitleLine::new(scanned(&path), scanned(&path), 0).volume_usage(Some((300 << 30, 0)));
     assert!(!title_text(title, 160).contains("outside"));
 }
 

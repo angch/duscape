@@ -757,6 +757,42 @@ fn the_first_frame_after_a_resize_hits_and_confirms_the_row_it_draws() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn the_terminal_does_not_credit_a_surviving_alias_to_the_volume_sample() {
+    let dir = temp_app_dir("terminal-aliased-removal");
+    fs::write(dir.join("one"), [1; 8192]).unwrap();
+    fs::hard_link(dir.join("one"), dir.join("two")).unwrap();
+    let mut app = app_with_scanned_dir(&dir, 100, 30);
+    app.file_tree.shown = libduscape::model::SizeKind::Disk;
+    let size = app.file_tree.total_sizes().disk;
+    app.file_tree.volume_used = Some(size + 1024);
+    let file = libduscape::FileToDelete::unconfirmed(&app.file_tree, &["one".into()]).unwrap();
+    fs::remove_file(dir.join("one")).unwrap();
+    app.remove_file_from_ui(&file);
+    assert_eq!(app.file_tree.total_sizes().disk, size);
+    assert_eq!(app.file_tree.outside_scan(), Some(1024));
+    assert_eq!(app.file_tree.space_freed.disk, size);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_resize_breaks_a_click_pair_even_when_the_same_folder_is_hit() {
+    let (dir, mut app) = app_with_two_folders("resize_double_click");
+    let (x, y) = list_row_of(&app, "small");
+    let start = ::std::time::Instant::now();
+    app.click_at(MouseButton::Left, x, y, start);
+    app.display.resize(200, 45);
+    app.render();
+    let (x, y) = list_row_of(&app, "small");
+    let after = |ms| start + ::std::time::Duration::from_millis(ms);
+    app.click_at(MouseButton::Left, x, y, after(100));
+    assert_eq!(app.file_tree.get_current_path(), dir);
+    app.click_at(MouseButton::Left, x, y, after(200));
+    assert_eq!(app.file_tree.get_current_path(), dir.join("small"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_click_on_a_list_row_selects_its_tile() {
     let (dir, mut app) = app_with_two_folders("list_click");

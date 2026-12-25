@@ -202,9 +202,8 @@ pub struct Folder {
     /// what a saved scan trimmed away (`crate::scan::Unlisted`), until the folder is listed
     /// again and they are put in one by one (`FileTree::fill`).
     pub unlisted: crate::scan::Unlisted,
-    /// Opened directory supplying the trimmed sum, where available. At
-    /// mounts this can differ from the inode in the parent listing.
-    pub(super) fill_inode: u64,
+    /// Identity and sharing information from the listing supplying the trimmed sum.
+    pub(super) fill_fingerprint: Option<Box<FillFingerprint>>,
     /// This folder in the tree's hard-link ledger, given when a directory's entries are first
     /// resolved to it, or [`DirRef::NONE`] until then. Links found in it are charged under this
     /// id, so a folder never has to be named to the ledger by path.
@@ -217,6 +216,14 @@ pub struct Folder {
     pub(super) archive: bool,
     pub(crate) archive_stamp: Option<Box<crate::archive::Stamp>>,
 }
+#[derive(Debug, Clone, Default)]
+pub(super) struct FillFingerprint {
+    /// At mounts, this can differ from the inode in the parent listing.
+    pub inode: u64,
+    /// Retained file names with a non-default link count or known extent.
+    pub sharing: ::std::collections::HashMap<OsString, (u64, u64)>,
+}
+
 impl Default for Folder {
     fn default() -> Self {
         Self {
@@ -228,7 +235,7 @@ impl Default for Folder {
             scanned_device: 0,
             listing_balance: 0,
             unlisted: crate::scan::Unlisted::ZERO,
-            fill_inode: 0,
+            fill_fingerprint: None,
             dir: DirRef::NONE,
             needs_recount: false,
             archive: false,
@@ -550,8 +557,12 @@ impl Folder {
         self.unlisted.size += other.unlisted.size;
         self.unlisted.apparent += other.unlisted.apparent;
         self.unlisted.count += other.unlisted.count;
-        if other.fill_inode != 0 {
-            self.fill_inode = other.fill_inode;
+        if let Some(other) = other.fill_fingerprint {
+            let fingerprint = self.fill_fingerprint.get_or_insert_with(Box::default);
+            if other.inode != 0 {
+                fingerprint.inode = other.inode;
+            }
+            fingerprint.sharing.extend(other.sharing);
         }
         if other.dir != DirRef::NONE {
             if self.dir == DirRef::NONE && parent != DirRef::NONE {

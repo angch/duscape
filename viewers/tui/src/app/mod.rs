@@ -106,7 +106,7 @@ where
     scan_duration: Option<Duration>,
     /// Double clicks must land on the same row or the same tile. Use the time
     /// the input thread saw the press, even if drawing delayed both clicks.
-    last_click: Option<(MouseButton, Focus, OsString, Instant)>,
+    last_click: Option<(MouseButton, Focus, OsString, Instant, u64)>,
     /// Which panel the keyboard is on. Only [`Focus::List`] while the side panel is showing.
     focus: Focus,
     /// The list's highlighted entry, by name: the list re-sorts as a scan adds to it, and a
@@ -422,6 +422,9 @@ where
     }
     fn try_render(&mut self) -> bool {
         let resized = self.display.prepare_frame(&mut self.board);
+        if resized {
+            self.last_click = None;
+        }
         let full_screen_size = self.display.size();
         if full_screen_size.width < 50 || full_screen_size.height < 15 {
             self.cancel_preparation();
@@ -869,17 +872,17 @@ where
         };
         // Keyed on the name, not the tile index: the board is laid out again when the finished
         // tree replaces the scan's outline, and the same index can then be a different entry.
-        let double =
-            self.last_click
-                .take()
-                .is_some_and(|(last_button, last_panel, last_name, at)| {
-                    last_button == button
-                        && last_panel == clicked_in
-                        && last_name == name
-                        && received
-                            .checked_duration_since(at)
-                            .is_some_and(|elapsed| elapsed <= DOUBLE_CLICK)
-                });
+        let double = self.last_click.take().is_some_and(
+            |(last_button, last_panel, last_name, at, generation)| {
+                generation == self.board.generation()
+                    && last_button == button
+                    && last_panel == clicked_in
+                    && last_name == name
+                    && received
+                        .checked_duration_since(at)
+                        .is_some_and(|elapsed| elapsed <= DOUBLE_CLICK)
+            },
+        );
         // A plain click starts over, as in any file manager; a right click copies one path and
         // leaves a multi-selection alone.
         match button {
@@ -893,7 +896,13 @@ where
             MouseButton::Middle => return,
         }
         if !double {
-            self.last_click = Some((button, clicked_in, name.clone(), received));
+            self.last_click = Some((
+                button,
+                clicked_in,
+                name.clone(),
+                received,
+                self.board.generation(),
+            ));
         }
         self.cursor_chosen = true;
         self.select_clicked(clicked_in, tile, name);
@@ -1167,8 +1176,10 @@ where
         self.render();
     }
     fn remove_file_from_ui(&mut self, file_to_delete: &FileToDelete) {
-        self.file_tree.note_freed(file_to_delete.sizes);
+        let before = self.file_tree.total_sizes();
         self.file_tree.delete_file(file_to_delete);
+        let charge = before.saturating_sub(self.file_tree.total_sizes());
+        self.file_tree.note_removal(file_to_delete.sizes, charge);
         self.board.reset_selected_index();
     }
 }

@@ -168,7 +168,7 @@ impl Viewer {
     /// in hand: the folder shown for a top-level file, a nested file's own.
     pub fn rescan_selected(&mut self) {
         let mut relative = self.tree.current_folder_names.clone();
-        if let Some(row) = self.cursor_entry() {
+        if let Some(row) = self.sole_marked_row().or_else(|| self.cursor_entry()) {
             let keep = if row.entry.file_type == FileType::Folder {
                 row.path.len()
             } else {

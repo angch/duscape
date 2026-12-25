@@ -245,6 +245,11 @@ mod on_folders {
             live: &live,
             same_place: &same_place,
             written_over: run.written_over,
+            historical_extents: &|path| {
+                use std::os::unix::fs::MetadataExt as _;
+                let id = path.symlink_metadata().ok()?.ino();
+                Some(super::super::extents::Ranges::of(&[(id, 1)]))
+            },
         };
         let keep_going = run.keep_going;
         let keep_going = move || keep_going;
@@ -311,7 +316,7 @@ mod on_folders {
             let list = |path: &Path| {
                 let mut rows = DirEntries::new(Arc::from(path));
                 let size = match path.file_name().unwrap().to_str().unwrap() {
-                    "first" => (4096, 4000),
+                    "first" | "fifth" | "sixth" => (4096, 4000),
                     "second" | "third" => (8192, 8000),
                     "fourth" => (4096, 1000),
                     _ => return Ok(rows),
@@ -331,6 +336,16 @@ mod on_folders {
             let lookups = Lookups {
                 list: &list,
                 live: &|_| false,
+                historical_extents: &|path| {
+                    use super::super::extents::Ranges;
+                    let (start, len) = match path.parent()?.file_name()?.to_str()? {
+                        "first" | "fourth" => (0, 4096),
+                        "second" | "third" => (16384, 8192),
+                        "fifth" => (32768, 4096),
+                        _ => return None,
+                    };
+                    Some(Ranges::of(&[(start, len)]))
+                },
                 ..*pass.lookups
             };
             let pass = Pass {
@@ -340,7 +355,7 @@ mod on_folders {
             };
             // As in Fixture::new, give these snapshots a distinct mtime
             // even on a filesystem whose clock has not ticked since setup.
-            for name in ["third", "fourth"] {
+            for name in ["third", "fourth", "fifth", "sixth"] {
                 let root = fixture.dir.join(name);
                 fs::create_dir_all(&root).unwrap();
                 age(&root);
@@ -351,6 +366,9 @@ mod on_folders {
                 vec!["third", "second", "first"],
                 vec!["first", "fourth"],
                 vec!["fourth", "first"],
+                vec!["first", "fifth"],
+                vec!["fifth", "first"],
+                vec!["first", "sixth"],
             ] {
                 let snapshots = order
                     .iter()
@@ -363,7 +381,19 @@ mod on_folders {
         });
         let both = libduscape::model::Sizes::of(12288, 12000);
         let two_lengths = libduscape::model::Sizes::of(4096, 5000);
-        assert_eq!(sizes, [both, both, two_lengths, two_lengths]);
+        let disjoint = libduscape::model::Sizes::of(8192, 8000);
+        assert_eq!(
+            sizes,
+            [
+                both,
+                both,
+                two_lengths,
+                two_lengths,
+                disjoint,
+                disjoint,
+                disjoint
+            ]
+        );
     }
 
     fn changed(listed: &[&str], walked: &[&str]) -> Scope {

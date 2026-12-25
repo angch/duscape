@@ -906,6 +906,37 @@ fn toggling_the_size_keeps_the_entry_in_hand() {
 }
 
 #[test]
+fn removing_link_names_adjusts_the_volume_only_when_the_charge_leaves() {
+    let root = Path::new(ROOT);
+    let mut tree = FileTree::new(Folder::new(root), root);
+    let mut listing = libduscape::DirEntries::new(Arc::from(root));
+    listing.inode_space = Some(17);
+    for name in ["first", "last"] {
+        listing.push(
+            name.as_ref(),
+            EntryMeta {
+                inode: 42,
+                links: 2,
+                size: 4096,
+                apparent: 4000,
+                ..Default::default()
+            },
+        );
+    }
+    tree.add_dir_entries(listing);
+    tree.volume_used = Some(8192);
+    let mut viewer = Viewer::new(root, SizeKind::Disk, 1);
+    viewer.finish_scan(tree);
+    for (name, remaining) in [("first", 4096), ("last", 0)] {
+        let file = FileToDelete::unconfirmed(&viewer.tree, &[name.into()]).unwrap();
+        viewer.removed(&[file], true);
+        assert_eq!(viewer.tree.total_sizes().disk, remaining);
+        assert_eq!(viewer.tree.outside_scan(), Some(4096));
+    }
+    assert_eq!(viewer.tree.space_freed.disk, 8192);
+}
+
+#[test]
 fn removing_puts_the_next_entry_in_hand_and_counts_what_was_freed() {
     let mut viewer = viewer();
     viewer.arrow(Direction::Down, false);
@@ -2406,9 +2437,10 @@ mod carried_over {
                 &folder
             };
             let (mut viewer, rescans) = with_rescans(dir);
-            // The post-removal volume reports 1 KiB outside the scan. Whole
-            // rescans replace this sample, folder rescans leave it alone.
             viewer.tree.shown = SizeKind::Disk;
+            viewer.tree.volume_used =
+                (order == "nested").then(|| viewer.tree.total_sizes().disk + 1024);
+            viewer.tree.on_network = false;
             let with_volume = |mut reply: Outcome| {
                 if let Outcome::Scanned(tree, ..) = &mut reply {
                     tree.volume_used = Some(tree.total_sizes().disk + 1024);
@@ -2469,6 +2501,7 @@ mod carried_over {
             if order != "absent" {
                 let (next, result) = rescans.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert_ne!(next, id);
+                assert_eq!(viewer.rescans.iter().next(), Some((next, [].as_slice())));
                 viewer.rescan_done(next, with_volume(result));
             }
             assert_eq!(
@@ -2482,12 +2515,6 @@ mod carried_over {
             assert!(viewer.delete_done(delete_id, &ended).is_none());
             assert_eq!(viewer.tree.space_freed, removed, "{order}");
             assert_eq!(viewer.tree.space_freed.apparent, 3000);
-            if order == "nested" {
-                // Here the original volume sample still includes the removed file.
-                viewer.tree.volume_used =
-                    Some(viewer.tree.total_sizes().disk + removed.disk + 1024);
-                viewer.tree.on_network = false;
-            }
             assert_eq!(viewer.tree.outside_scan(), Some(1024), "{order}");
             assert_eq!(viewer.tree.counted_beyond_volume(), None, "{order}");
             fs::remove_dir_all(fixture).unwrap();
@@ -2539,6 +2566,25 @@ mod carried_over {
             viewer.wanted_preview().unwrap().1.path(),
             viewer.target_paths()[0]
         );
+    }
+
+    #[test]
+    fn rescan_follows_the_mark_left_after_toggling_off_the_cursor() {
+        let dir = on_disk("rescan-sole-mark");
+        let (mut viewer, rx) = with_rescans(&dir);
+        ctrl_click(&mut viewer, "big");
+        ctrl_click(&mut viewer, "small");
+        ctrl_click(&mut viewer, "small");
+        assert_eq!(viewer.cursor_entry().unwrap().entry.name, "small");
+        assert_eq!(viewer.shown_entry().unwrap().name, "big");
+        fs::write(dir.join("big/new"), b"new").unwrap();
+        fs::write(dir.join("small/new"), b"new").unwrap();
+        viewer.rescan_selected();
+        let (id, outcome) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        viewer.rescan_done(id, outcome);
+        assert!(viewer.tree.contains_path(&["big".into(), "new".into()]));
+        assert!(!viewer.tree.contains_path(&["small".into(), "new".into()]));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

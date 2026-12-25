@@ -781,6 +781,93 @@ paint of five Xvfb snapshots of `common/src` was 1.92 ms.
   handoff remain subject to the previous limits. A failed archive open
   without evidence of replacement leaves the row for a later rescan.
 
+## Follow-up after `6066a98`
+
+### Medium severity
+
+1. **Volume accounting after an unlink.** The viewers keep the session
+   estimate separate from the reduction in the tree's charge. Removing
+   the first of two hard links leaves the volume comparison unchanged.
+   If a desktop folder graft already changed that charge, a new whole
+   scan refreshes the volume reading. The terminal title displays the
+   recorded volume reading directly. Controlled checks cover both names
+   of a hard link, a rescan arriving before the removal reply, and a
+   session estimate larger than the observed charge.
+2. **Sharing changes during fill.** Trimmed folders remember the
+   non-default sharing metadata of their retained rows. A fresh listing
+   must agree on link counts and extent identities as well as sizes and
+   inodes. Saved-scan tests cover a new, removed, replaced and unchanged
+   clone extent and a changed link count. The cache format is unchanged.
+3. **Equal-sized historical versions.** The snapshot builder uses mapped
+   physical ranges to identify an allocation across snapshots. Equal
+   file IDs and lengths can now have separate charges. The tests inject
+   matching and disjoint allocations, reverse snapshot order and check
+   the full-charge fallback when the mapping is unavailable. Each
+   distinct apparent length still contributes once per allocation.
+4. **Canceled rescan replies.** Walk and fill results with retired IDs
+   release their payloads on the background disposal path. A regression
+   delivers both after a replacement scan starts and checks that the
+   current tree and request survive.
+5. **Deletion reconciliation.** A saved catch-up that overlaps a deletion
+   yields to a fresh whole scan. Fill skips a listing that may predate a
+   deletion and coalesces the affected parents for a worker rescan. The
+   UI thread does no filesystem queries for this reconciliation. Tests
+   deliver stale listings for absent and recreated names, including
+   intermediate and final fill batches.
+
+### Low severity
+
+6. **Desktop Rescan Selected.** The sole effective mark takes precedence
+   over the cursor. A worker test changes two folders, unmarks the one
+   under the cursor and checks that the marked folder alone is refreshed.
+7. **Terminal click pairs.** A resize clears the pending click and a new
+   board generation breaks the pair. The regression hits the same folder
+   in the same panel on both sides of the resize, then checks that the
+   next pair in the stable layout can still open it.
+
+### Verification
+
+The locked workspace build, formatting, strict all-target Clippy and
+all-feature rustdoc passed on x86-64 Linux. GNU and musl each passed
+776 workspace tests with six ignored by default. The Xvfb run passed
+all 31 Linux viewer tests. All 20 Kani harnesses and 11 Shuttle checks
+passed. Strict Clippy and rustdoc also passed for Windows GNU x86-64 and
+macOS arm64. Spelling passed, and offline cargo-deny passed with the
+existing dependency warnings.
+
+The Linux filesystem matrix passed 86 checks with no failures. The
+known unprivileged btrfs zstd limitation remains because stat reports
+uncompressed allocation. The root compression checks passed.
+
+### Measurements
+
+The five-run /usr matrices measured 306,290 entries and 14,293,610,496
+bytes before and after. Mean warm sharded and refined times were
+385.8 and 421.1 ms before, and 313.8 and 309.8 ms after. Mean cold times
+were 1.767 and 1.344 seconds before, and 1.103 and 1.149 seconds after.
+The VM also ran formal checks, so these runs do not isolate the change.
+[Before](benchmarks/angch-noble-20261225-before-round-eight.md)
+and [after](benchmarks/angch-noble-20261225-after-round-eight.md).
+
+The release layout test on `/usr/bin` at 1.5× measured first passes of
+1.00 ms at 1600 × 1000 points and 0.72 ms at 2560 × 1400. The median
+final paint of five Xvfb snapshots of `common/src` took 3.66 ms.
+
+### Remaining verification gaps
+
+- Run the historical allocation pass on a native APFS volume with real
+  snapshots. Check same-size rewrites, compressed or unmappable files
+  and large snapshot sets. Unmapped files are charged in full, and
+  distinct mappings that overlap only in part can still overcount.
+- Exercise native macOS FSEvents and fill during real deletions, and
+  measure the cost of restarting catch-up on a large saved scan.
+  The regressions deliver controlled worker replies.
+- Check physical terminal resizing and pointer input and native Windows
+  and Wayland behavior. The previously documented Windows directory-ID
+  check remains open.
+- Session deletion credit remains an estimate. The volume comparison
+  uses the observed tree charge until a new volume reading replaces it.
+
 ## Remaining queue
 
 These items are intentionally open; completion of the audit does not imply they were verified.

@@ -250,9 +250,11 @@ impl Viewer {
         let at = self.cursor_row();
         let had = self.cursor.clone();
         let mut retry = HashSet::new();
+        let mut refresh_volume = false;
         let whole_refreshed = refreshed.contains(&[] as &[OsString]);
         for file in files {
             let path = &file.path_to_file;
+            let mut charge = libduscape::model::Sizes::ZERO;
             // A rescan may have observed the successful removal before the
             // worker's report. Credit it once. If the name still exists, let
             // a fresh listing distinguish an old row from a new occupant.
@@ -260,30 +262,38 @@ impl Viewer {
                 && let Some(depth) =
                     (0..=path.len()).find(|&depth| refreshed.contains(&path[..depth]))
             {
+                if freed && !whole_refreshed && self.tree.volume_used.is_some() {
+                    // The local graft may already have changed the charge.
+                    // Measure the volume again rather than crediting the entry twice.
+                    refresh_volume = true;
+                }
                 if self.tree.contains_path(path) {
                     // Coalesce a batch under each overlapping rescan. When
                     // that folder itself went, list its parent instead.
                     retry.insert(&path[..depth.min(path.len().saturating_sub(1))]);
                 }
-            } else if !self.tree.remove_path(path) {
-                continue;
+            } else {
+                let before = self.tree.total_sizes();
+                if !self.tree.remove_path(path) {
+                    continue;
+                }
+                charge = before.saturating_sub(self.tree.total_sizes());
             }
             if freed {
-                // A whole scan has its own volume reading. Keep the session
-                // credit without applying the removal to that reading again.
-                if whole_refreshed {
-                    self.tree.note_freed_before_scan(file.sizes);
-                } else {
-                    self.tree.note_freed(file.sizes);
-                }
+                // A refreshed row has no directly observed change to charge.
+                self.tree.note_removal(file.sizes, charge);
             }
         }
         if !files.is_empty()
             && let Some(rescanner) = &self.rescanner
         {
             self.rescans.restart_under(rescanner, &self.tree, files);
-            for parent in retry {
-                self.rescans.start(rescanner, &self.tree, parent.to_vec());
+            if refresh_volume {
+                self.rescans.start(rescanner, &self.tree, Vec::new());
+            } else {
+                for parent in retry {
+                    self.rescans.start(rescanner, &self.tree, parent.to_vec());
+                }
             }
         }
         self.clear_marks();

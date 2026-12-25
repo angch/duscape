@@ -278,7 +278,19 @@ pub fn with_lookups<R>(
         live: &live,
         same_place: &same_place,
         written_over: &written_over,
+        historical_extents: &historical_extents,
     }))
+}
+
+/// Avoid opening links, special files, or iCloud placeholders for mapping.
+fn historical_extents(path: &Path) -> Option<Ranges> {
+    use ::std::os::macos::fs::MetadataExt as _;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.st_flags() & SF_DATALESS != 0 {
+        return None;
+    }
+    physical(path).ok().map(|extents| Ranges::of(&extents))
 }
 
 /// The bytes the snapshot's file at `snapshot` alone holds against the live file at `live`:

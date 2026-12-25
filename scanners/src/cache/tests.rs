@@ -1321,6 +1321,76 @@ fn a_fill_cannot_add_a_link_to_an_already_charged_file() {
     }
 }
 
+#[test]
+fn a_fill_compares_the_sharing_of_retained_rows_after_replay() {
+    use libduscape::model::{FileTree, Folder};
+
+    let dir = temp_dir("retained-sharing");
+    let root = dir.join("tree");
+    fs::create_dir_all(&root).unwrap();
+    let listing = |extent, links| {
+        let mut listing = DirEntries::new(Arc::from(root.as_path()));
+        for (i, name) in ["one", "two"].into_iter().enumerate() {
+            listing.push(
+                name.as_ref(),
+                EntryMeta {
+                    inode: i as u64 + 11,
+                    size: 2 << 20,
+                    apparent: 2 << 20,
+                    links,
+                    shared_extent: extent,
+                    ..Default::default()
+                },
+            );
+        }
+        listing.push(
+            "trimmed".as_ref(),
+            EntryMeta {
+                inode: 21,
+                size: 4096,
+                apparent: 4096,
+                links: 1,
+                ..Default::default()
+            },
+        );
+        listing
+    };
+
+    for (index, (before, after, links, accepted)) in [
+        (0, 17, 1, false),
+        (17, 0, 1, false),
+        (17, 18, 1, false),
+        (17, 17, 1, true),
+        (0, 0, 2, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cache = dir.join(format!("cache-{index}"));
+        Recorder::new(
+            [listing(before, 1)].into_iter(),
+            &cache,
+            key(&root),
+            stamp(),
+        )
+        .count();
+        settle(|| cache.join(key(&root).file_name()).exists());
+        let saved = Saved::open(&cache, &key(&root)).unwrap();
+        let mut tree = FileTree::new(Folder::new(&root), &root);
+        for rows in saved.directories(&root) {
+            tree.add_dir_entries(rows);
+        }
+        let total = tree.total_sizes();
+        assert_eq!(
+            tree.try_fill(&root, &listing(after, links)),
+            accepted.then_some(true)
+        );
+        assert_eq!(tree.total_sizes(), total);
+        assert_eq!(tree.unfilled_folders().is_empty(), accepted);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_trimmed_only_folder_still_checks_its_own_identity_on_fill() {

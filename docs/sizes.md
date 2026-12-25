@@ -183,8 +183,10 @@ What the folders cannot show, so some of a snapshot's space stays unseen:
 - A snapshot read whole (the log does not reach it): files written over in place.
 - A deleted file that was an APFS clone of one still live is counted in full, though its blocks
   are the live one's.
-- For a deleted file that changed size between snapshots, each allocation size counts once.
-  Within each such group, each distinct logical length contributes once to apparent size.
+- Deleted versions that map to the same physical ranges can share a charge. Equal-sized
+  versions with different mappings are counted separately. Each logical length contributes
+  once within the same allocation. Files without a mapping are counted in full. Distinct
+  mappings with partial overlap can count some blocks twice.
 - A live file deleted after the pass ran is held by the snapshots from then on, and shows in
   their folders only after the next scan.
 

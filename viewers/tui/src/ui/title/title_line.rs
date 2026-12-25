@@ -51,7 +51,7 @@ pub struct TitleLine<'a> {
     show_loading: bool,
     progress_indicator: u64,
     read_errors: Option<u64>,
-    outside_scan: Option<u128>,
+    volume_usage: Option<(u128, u128)>,
     flash_space: bool,
     path_error: bool,
     zoom_level: Option<usize>,
@@ -77,7 +77,7 @@ impl<'a> TitleLine<'a> {
             space_freed,
             progress_indicator: 0,
             read_errors: None,
-            outside_scan: None,
+            volume_usage: None,
             show_loading: false,
             flash_space: false,
             clipboard_flash: None,
@@ -126,10 +126,9 @@ impl<'a> TitleLine<'a> {
         }
         self
     }
-    /// Space the volume reports in use that the scan did not find. Shown only once the scan is
-    /// done, since until then most of the volume is simply not reached yet.
-    pub fn outside_scan(mut self, outside_scan: Option<u128>) -> Self {
-        self.outside_scan = outside_scan.filter(|&bytes| bytes > 0);
+    /// The recorded volume usage and the portion outside the scan, shown once it finishes.
+    pub fn volume_usage(mut self, usage: Option<(u128, u128)>) -> Self {
+        self.volume_usage = usage.filter(|&(_, outside)| outside != 0);
         self
     }
     pub fn zoom_level(mut self, zoom_level: usize) -> Self {
@@ -212,8 +211,8 @@ impl TitleLine<'_> {
                 CellSizeOpt::new(" (refining)".to_string()).style(default_style.fg(Color::Yellow)),
             ]);
         }
-        if let (false, Some(outside)) = (self.show_loading, self.outside_scan) {
-            let used = DisplaySize((self.base_path_info.size + self.space_freed + outside) as f64);
+        if let (false, Some((used, outside))) = (self.show_loading, self.volume_usage) {
+            let used = DisplaySize(used as f64);
             let outside = DisplaySize(outside as f64);
             title_telescope.append_to_left_side(vec![
                 CellSizeOpt::new(format!(", disk used: {used}, {outside} outside the scan")),

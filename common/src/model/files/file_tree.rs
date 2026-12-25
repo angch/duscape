@@ -139,25 +139,47 @@ struct Listing {
 }
 
 impl Listing {
-    fn record(self, folder: &mut Folder, unlisted: crate::scan::Unlisted) {
+    fn record(
+        self,
+        folder: &mut Folder,
+        unlisted: crate::scan::Unlisted,
+        names: &[u8],
+        entries: &[NamedEntry],
+    ) {
         if self.space != 0 {
             folder.scanned_device = self.space;
         }
         if !unlisted.is_zero() {
-            folder.fill_inode = self.opened_inode;
+            folder
+                .fill_fingerprint
+                .get_or_insert_with(Box::default)
+                .inode = self.opened_inode;
             folder.unlisted.size += unlisted.size;
             folder.unlisted.apparent += unlisted.apparent;
             folder.unlisted.count += unlisted.count;
+        }
+        if let Some(saved) = &mut folder.fill_fingerprint {
+            for entry in entries {
+                let meta = entry.meta;
+                if !meta.is_dir && (meta.links != 1 || meta.shared_extent != 0) {
+                    // SAFETY: the range is a whole name from DirEntries::push.
+                    let name =
+                        unsafe { OsStr::from_encoded_bytes_unchecked(&names[entry.name_range()]) };
+                    saved
+                        .sharing
+                        .insert(name.to_os_string(), (meta.links, meta.shared_extent));
+                }
+            }
         }
     }
 }
 
 pub struct FileTree {
     pub current_folder_names: Vec<OsString>,
-    /// Freed by deletes this session, for the title. Add to it with [`Self::note_freed`].
+    /// Estimated sizes of permanent deletions this session, for the title.
     pub space_freed: Sizes,
-    /// Freed since this tree was scanned and the volume measured, for [`Self::outside_scan`]: a
-    /// tree from a whole rescan starts at zero, though the session's total carries over.
+    /// Charge removed from the tree since the volume reading, for [`Self::outside_scan`].
+    /// A whole rescan resets this comparison and carries over the session estimate.
     freed_since_scan: Sizes,
     /// Which size the totals below report. The tree holds both; this is only which is shown.
     pub shown: SizeKind,
@@ -488,8 +510,13 @@ impl FileTree {
 
     /// Count `sizes` as freed by a delete since the volume reading.
     pub fn note_freed(&mut self, sizes: Sizes) {
-        self.note_freed_before_scan(sizes);
-        self.freed_since_scan += sizes;
+        self.note_removal(sizes, sizes);
+    }
+
+    /// Keep the session estimate separate from the charge lost from the tree.
+    pub fn note_removal(&mut self, estimate: Sizes, charge: Sizes) {
+        self.note_freed_before_scan(estimate);
+        self.freed_since_scan += charge;
     }
     pub fn delete_file(&mut self, file_to_delete: &FileToDelete) {
         self.remove_path(&file_to_delete.path_to_file);
@@ -498,11 +525,8 @@ impl FileTree {
     /// no directory lists — filesystem metadata, shadow copies, snapshots.
     ///
     /// `None` unless [`Self::volume_used`] was recorded, and zero when the scan found as much as
-    /// the volume reports. Deleting a file moves its size into `space_freed`, so the figure holds
-    /// still as files are deleted rather than growing by what was freed.
-    ///
-    /// Freed means freed since this tree's scan: a tree from a whole rescan measured the volume
-    /// after those deletes, and does not hold the files either.
+    /// the volume reports. Include the charge that has left the tree since the reading so
+    /// deletions do not change the comparison. The session estimate is reported separately.
     ///
     /// Only while sizes on disk are shown: the volume's figure is blocks, and lengths are not
     /// comparable with it.
@@ -976,16 +1000,26 @@ impl FileTree {
                     if meta.is_dir || entry.sizes() != Sizes::of(meta.size, meta.apparent) {
                         return false;
                     }
+                    let sharing = folder
+                        .fill_fingerprint
+                        .as_ref()
+                        .and_then(|saved| saved.sharing.get(name))
+                        .copied()
+                        .unwrap_or((1, 0));
+                    if sharing != (meta.links, meta.shared_extent) {
+                        return false;
+                    }
                     folder.file_inode(name)
                 }
             };
             inode == 0 || inode == meta.inode
         });
-        let expected = if folder.fill_inode == 0 {
-            folder.scanned_inode
-        } else {
-            folder.fill_inode
-        };
+        let expected = folder
+            .fill_fingerprint
+            .as_ref()
+            .map(|saved| saved.inode)
+            .filter(|&inode| inode != 0)
+            .unwrap_or(folder.scanned_inode);
         if !consistent
             || retained != folder.contents.len()
             || (expected != 0 && expected != listing.directory_inode)
@@ -997,7 +1031,7 @@ impl FileTree {
             return None;
         }
         let unlisted = ::std::mem::take(&mut folder.unlisted);
-        folder.fill_inode = 0;
+        folder.fill_fingerprint = None;
         // The sum out, along the path, then the files in.
         let taken = Sizes::of(unlisted.size, unlisted.apparent);
         self.base_folder.change_along(&names, |folder| {
@@ -1161,7 +1195,7 @@ impl FileTree {
             listing.failed || sightings != 0,
             balance,
         );
-        listing.record(folder, unlisted);
+        listing.record(folder, unlisted, &names, &entries);
         folder.place_entries(names, entries);
         if sightings != 0 && deferred.is_none() {
             hard_links.refund_duplicates(base_folder);

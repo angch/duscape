@@ -65,6 +65,8 @@ pub struct Lookups<'a> {
     /// For a file of the snapshot (its path) whose id is still live: the bytes the snapshot
     /// alone holds of it, written over in the live file since. Zero when it is the same.
     pub written_over: &'a (dyn Fn(&Path, u64) -> u64 + Sync),
+    /// Physical ranges of a deleted historical file, when the filesystem can map it.
+    pub historical_extents: &'a (dyn Fn(&Path) -> Option<extents::Ranges> + Sync),
 }
 
 /// What stays the same through a pass: the live volume's root and how it is asked, and how
@@ -163,6 +165,7 @@ struct Job {
 struct Walk<'a> {
     into: &'a Path,
     lookups: &'a Lookups<'a>,
+    allocations: &'a HistoricalAllocations,
     /// The folders the log named: compared whatever their time, files written over counted.
     named: HashSet<PathBuf>,
     /// A named folder can have another path in the snapshot. The live
@@ -174,6 +177,21 @@ struct Walk<'a> {
     /// was queued: start points and the subtrees walked from them meet, and a folder added to
     /// the tree twice would place its entries twice.
     seen: Mutex<HashMap<PathBuf, bool>>,
+}
+
+/// Assign distinct ledger identities to distinct mapped allocations.
+#[derive(Default)]
+struct HistoricalAllocations(Mutex<HashMap<extents::Ranges, u64>>);
+
+impl HistoricalAllocations {
+    fn identify(&self, ranges: Option<extents::Ranges>) -> u64 {
+        let Some(ranges) = ranges.filter(|ranges| ranges.total() != 0) else {
+            return 0;
+        };
+        let mut ids = self.0.lock().expect("allocation map is not poisoned");
+        let next = ids.len() as u64 + 1;
+        *ids.entry(ranges).or_insert(next)
+    }
 }
 
 /// Whether a folder is looked at, by what was seen of it before.
@@ -257,14 +275,30 @@ fn start(snapshot: &Path, live_root: &Path, scope: &Scope) -> Vec<Job> {
 
 /// Read the snapshot mounted at `snapshot` where `scope` says, and hand `report` a
 /// [`DirEntries`] for each folder holding what the snapshot alone keeps, at its place under
-/// `into`: files gone from the live volume, grouped by file ID and allocation
-/// across snapshots, and files written over since, each
-/// sized to the bytes the snapshot alone holds of it.
+/// `into`: files gone from the live volume and files written over since.
 pub fn gone_from_live(
     snapshot: &Path,
     into: &Path,
     scope: &Scope,
     pass: &Pass<'_>,
+    report: impl FnMut(DirEntries),
+) -> Walked {
+    walk_snapshot(
+        snapshot,
+        into,
+        scope,
+        pass,
+        &HistoricalAllocations::default(),
+        report,
+    )
+}
+
+fn walk_snapshot(
+    snapshot: &Path,
+    into: &Path,
+    scope: &Scope,
+    pass: &Pass<'_>,
+    allocations: &HistoricalAllocations,
     mut report: impl FnMut(DirEntries),
 ) -> Walked {
     let Pass {
@@ -284,6 +318,7 @@ pub fn gone_from_live(
     let walk = Walk {
         into,
         lookups,
+        allocations,
         named,
         named_live,
         failed: Mutex::new(HashSet::new()),
@@ -448,12 +483,15 @@ impl Walk<'_> {
             kept.push(
                 name,
                 EntryMeta {
-                    // This private tree has no live extent IDs. Group historical
-                    // allocations by APFS file ID, stable across mounts. The extent
-                    // ledger counts each allocation size and each logical length
-                    // within it once, independent of snapshot traversal order.
+                    // A file ID can survive a rewrite. Share the charge only
+                    // when the historical physical allocation is known.
                     links: 1,
-                    shared_extent: meta.inode,
+                    shared_extent: if meta.size == 0 {
+                        0
+                    } else {
+                        self.allocations
+                            .identify((self.lookups.historical_extents)(&job.path.join(name)))
+                    },
                     ..*meta
                 },
             );
@@ -596,6 +634,7 @@ pub fn build(
     }
     tree.add_dir_entries(top);
     let mut readings = Vec::with_capacity(snapshots.len());
+    let allocations = HistoricalAllocations::default();
     for (name, scope) in snapshots {
         if !keep_going() {
             return None;
@@ -618,10 +657,14 @@ pub fn build(
                 reading.mount = Err(why);
             }
             Ok(mounted) => {
-                reading.walked =
-                    gone_from_live(&mounted.root, &container.join(name), scope, pass, |kept| {
-                        tree.add_dir_entries(kept);
-                    });
+                reading.walked = walk_snapshot(
+                    &mounted.root,
+                    &container.join(name),
+                    scope,
+                    pass,
+                    &allocations,
+                    |kept| tree.add_dir_entries(kept),
+                );
                 tree.failed_to_read += reading.walked.failed;
             }
         }

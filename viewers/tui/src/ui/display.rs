@@ -313,7 +313,7 @@ where
                         .refining(refining)
                         .path_error(ui_effects.current_path_is_red)
                         .read_errors(file_tree.failed_to_read)
-                        .outside_scan(file_tree.outside_scan());
+                        .volume_usage(file_tree.volume_used.zip(file_tree.outside_scan()));
                 if chrome.scanning {
                     title = title
                         .progress_indicator(ui_effects.loading_progress_indicator)

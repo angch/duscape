@@ -11,7 +11,7 @@
 use ::std::collections::BTreeMap;
 
 /// Byte ranges, kept apart and merged: start to end (exclusive).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Ranges(BTreeMap<u64, u64>);
 
 impl Ranges {
@@ -112,12 +112,10 @@ pub fn physical(path: &::std::path::Path) -> ::std::io::Result<Vec<(u64, u64)>> 
             return Err(::std::io::Error::last_os_error());
         }
         let (bytes, offset) = (run.l2p_contigbytes, run.l2p_devoffset);
-        let Ok(bytes) = u64::try_from(bytes) else {
-            break;
-        };
-        if bytes == 0 {
-            break;
-        }
+        let bytes = u64::try_from(bytes)
+            .ok()
+            .filter(|&bytes| bytes != 0)
+            .ok_or(::std::io::ErrorKind::InvalidData)?;
         // A hole is offset −1: no blocks.
         if let Ok(offset) = u64::try_from(offset) {
             match extents.last_mut() {
